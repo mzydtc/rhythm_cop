@@ -4,6 +4,8 @@ import 'subdivision.dart';
 
 @immutable
 class MetronomeSettings {
+  static const maxToleranceMs = 100;
+
   const MetronomeSettings({
     required this.bpm,
     required this.subdivision,
@@ -19,6 +21,10 @@ class MetronomeSettings {
   final double calibrationMs;
   final int beatsPerBar;
   final int beatUnit;
+
+  double get beatDurationMs => 60000 / bpm * (4 / beatUnit);
+
+  double get subdivisionDurationMs => beatDurationMs * subdivision.factor;
 
   MetronomeSettings copyWith({
     double? bpm,

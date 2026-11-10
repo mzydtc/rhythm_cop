@@ -33,6 +33,9 @@ dependencies:
 
   ffi: ^2.1.2
   file_selector: ^1.0.3
+  fl_chart: ^1.1.1
+  waveform_pro: ^1.2.1
+  shadcn_ui: 0.58.0
 
 dev_dependencies:
   flutter_test:

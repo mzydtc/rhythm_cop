@@ -1,5 +1,5 @@
 # Project-level configuration.
-cmake_minimum_required(VERSION 3.14)
+cmake_minimum_required(VERSION 3.20)
 project(rhythm_cop LANGUAGES CXX)
 
 # The name of the executable created for the application. Change this to change
@@ -49,8 +49,55 @@ endfunction()
 set(FLUTTER_MANAGED_DIR "${CMAKE_CURRENT_SOURCE_DIR}/flutter")
 add_subdirectory(${FLUTTER_MANAGED_DIR})
 
+# Build the Rust audio engine with the same architecture and configuration as
+# the Flutter application. Keeping the target directory inside this build tree
+# prevents an old DLL in native/audio_core/target from entering the bundle.
+find_program(CARGO_EXECUTABLE NAMES cargo)
+if(NOT CARGO_EXECUTABLE)
+  message(FATAL_ERROR "Cargo was not found. Install Rust (MSVC toolchain) and add cargo to PATH.")
+endif()
+
+if(CMAKE_GENERATOR_PLATFORM STREQUAL "ARM64")
+  set(AUDIO_CORE_RUST_TARGET "aarch64-pc-windows-msvc")
+elseif(CMAKE_GENERATOR_PLATFORM STREQUAL "x64")
+  set(AUDIO_CORE_RUST_TARGET "x86_64-pc-windows-msvc")
+else()
+  message(FATAL_ERROR "The Windows audio engine requires an x64 or ARM64 build.")
+endif()
+
+set(AUDIO_CORE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../native/audio_core")
+set(AUDIO_CORE_TARGET_DIR "${CMAKE_CURRENT_BINARY_DIR}/audio_core/target")
+set(AUDIO_CORE_BUNDLE_DIR "${CMAKE_CURRENT_BINARY_DIR}/runner/$<CONFIG>")
+set(AUDIO_CORE_PROFILE "$<IF:$<CONFIG:Debug>,debug,release>")
+set(AUDIO_CORE_DLL
+  "${AUDIO_CORE_TARGET_DIR}/${AUDIO_CORE_RUST_TARGET}/${AUDIO_CORE_PROFILE}/audio_core.dll")
+
+# Cargo tracks its own sources and dependencies. Invoke it on every build so
+# changes to Rust source are picked up even when no C++ files have changed.
+# rtaudio-sys uses CMake internally; use this exact executable instead of
+# requiring Visual Studio's bundled CMake to also be on the user's PATH.
+add_custom_target(audio_core_build ALL
+  COMMAND "${CMAKE_COMMAND}" -E env "CMAKE=${CMAKE_COMMAND}"
+    "${CARGO_EXECUTABLE}" build
+    --manifest-path "${AUDIO_CORE_DIR}/Cargo.toml"
+    --target-dir "${AUDIO_CORE_TARGET_DIR}"
+    --target "${AUDIO_CORE_RUST_TARGET}"
+    --locked
+    "$<$<NOT:$<CONFIG:Debug>>:--release>"
+  COMMAND "${CMAKE_COMMAND}" -E make_directory "${AUDIO_CORE_BUNDLE_DIR}"
+  COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+    "${AUDIO_CORE_DLL}" "${AUDIO_CORE_BUNDLE_DIR}/audio_core.dll"
+  BYPRODUCTS "${AUDIO_CORE_DLL}"
+  COMMENT "Building the Rust audio engine"
+  COMMAND_EXPAND_LISTS
+  VERBATIM
+)
+
 # Application build; see runner/CMakeLists.txt.
 add_subdirectory("runner")
+set_target_properties(${BINARY_NAME} PROPERTIES
+  RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/runner")
+add_dependencies(${BINARY_NAME} audio_core_build)
 
 
 # Generated plugin build rules, which manage building the plugins and adding
@@ -65,9 +112,9 @@ include(flutter/generated_plugins.cmake)
 set(BUILD_BUNDLE_DIR "$<TARGET_FILE_DIR:${BINARY_NAME}>")
 # Make the "install" step default, as it's required to run.
 set(CMAKE_VS_INCLUDE_INSTALL_TO_DEFAULT_BUILD 1)
-if(CMAKE_INSTALL_PREFIX_INITIALIZED_TO_DEFAULT)
-  set(CMAKE_INSTALL_PREFIX "${BUILD_BUNDLE_DIR}" CACHE PATH "..." FORCE)
-endif()
+# Flutter launches and packages the local bundle. Always reset this prefix,
+# including after a failed configure cached CMake's Program Files default.
+set(CMAKE_INSTALL_PREFIX "${BUILD_BUNDLE_DIR}" CACHE PATH "Flutter bundle directory" FORCE)
 
 set(INSTALL_BUNDLE_DATA_DIR "${CMAKE_INSTALL_PREFIX}/data")
 set(INSTALL_BUNDLE_LIB_DIR "${CMAKE_INSTALL_PREFIX}")
@@ -79,6 +126,9 @@ install(FILES "${FLUTTER_ICU_DATA_FILE}" DESTINATION "${INSTALL_BUNDLE_DATA_DIR}
   COMPONENT Runtime)
 
 install(FILES "${FLUTTER_LIBRARY}" DESTINATION "${INSTALL_BUNDLE_LIB_DIR}"
+  COMPONENT Runtime)
+
+install(FILES "${AUDIO_CORE_DLL}" DESTINATION "${INSTALL_BUNDLE_LIB_DIR}"
   COMPONENT Runtime)
 
 if(PLUGIN_BUNDLED_LIBRARIES)

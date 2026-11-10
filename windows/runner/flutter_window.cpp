@@ -1,5 +1,7 @@
 #include "flutter_window.h"
 
+#include <flutter/standard_method_codec.h>
+
 #include <optional>
 
 #include "flutter/generated_plugin_registrant.h"
@@ -27,6 +29,31 @@ bool FlutterWindow::OnCreate() {
   RegisterPlugins(flutter_controller_->engine());
   SetChildContent(flutter_controller_->view()->GetNativeWindow());
 
+  simulated_input_channel_ =
+      std::make_unique<flutter::MethodChannel<flutter::EncodableValue>>(
+          flutter_controller_->engine()->messenger(),
+          "rhythm_cop/simulated_input_window",
+          &flutter::StandardMethodCodec::GetInstance());
+  simulated_input_channel_->SetMethodCallHandler(
+      [this](const auto& call, auto result) {
+        if (call.method_name() != "show") {
+          result->NotImplemented();
+          return;
+        }
+        const auto* show = call.arguments() ? std::get_if<bool>(call.arguments())
+                                            : nullptr;
+        if (!show) {
+          result->Error("invalid_argument");
+        } else if (*show && !ShowSimulatedInputWindow()) {
+          result->Error("window_creation_failed");
+        } else {
+          if (!*show && simulated_input_window_) {
+            DestroyWindow(simulated_input_window_);
+          }
+          result->Success();
+        }
+      });
+
   flutter_controller_->engine()->SetNextFrameCallback([&]() {
     this->Show();
   });
@@ -40,11 +67,99 @@ bool FlutterWindow::OnCreate() {
 }
 
 void FlutterWindow::OnDestroy() {
+  if (simulated_input_window_) {
+    DestroyWindow(simulated_input_window_);
+  }
+  if (simulated_input_channel_) {
+    simulated_input_channel_->SetMethodCallHandler(nullptr);
+    simulated_input_channel_.reset();
+  }
   if (flutter_controller_) {
     flutter_controller_ = nullptr;
   }
 
   Win32Window::OnDestroy();
+}
+
+bool FlutterWindow::ShowSimulatedInputWindow() {
+  if (simulated_input_window_) {
+    return true;
+  }
+  const HINSTANCE instance = GetModuleHandle(nullptr);
+  static constexpr wchar_t kWindowClass[] = L"RhythmCopSimulatedInput";
+  static const ATOM registered_class = [&]() {
+    WNDCLASSW window_class = {};
+    window_class.lpfnWndProc = SimulatedInputWindowProc;
+    window_class.hInstance = instance;
+    window_class.hCursor = LoadCursor(nullptr, IDC_HAND);
+    window_class.hbrBackground = GetSysColorBrush(COLOR_WINDOW);
+    window_class.lpszClassName = kWindowClass;
+    return RegisterClassW(&window_class);
+  }();
+  if (!registered_class) {
+    return false;
+  }
+
+  const HWND owner = GetHandle();
+  RECT bounds = {};
+  GetWindowRect(owner, &bounds);
+  const int dpi = static_cast<int>(GetDpiForWindow(owner));
+  const int width = MulDiv(320, dpi, 96);
+  const int height = MulDiv(150, dpi, 96);
+  simulated_input_window_ = CreateWindowExW(
+      WS_EX_TOOLWINDOW, kWindowClass, L"\u6A21\u62DF\u6572\u51FB",
+      WS_POPUP | WS_CAPTION | WS_SYSMENU, bounds.right - width,
+      bounds.top + MulDiv(48, dpi, 96), width, height, owner, nullptr, instance,
+      this);
+  if (!simulated_input_window_) {
+    return false;
+  }
+  ShowWindow(simulated_input_window_, SW_SHOWNOACTIVATE);
+  return true;
+}
+
+LRESULT CALLBACK FlutterWindow::SimulatedInputWindowProc(HWND window,
+                                                        UINT message,
+                                                        WPARAM wparam,
+                                                        LPARAM lparam) {
+  if (message == WM_NCCREATE) {
+    const auto* creation = reinterpret_cast<const CREATESTRUCTW*>(lparam);
+    SetWindowLongPtrW(window, GWLP_USERDATA,
+                      reinterpret_cast<LONG_PTR>(creation->lpCreateParams));
+  }
+  auto* self = reinterpret_cast<FlutterWindow*>(
+      GetWindowLongPtrW(window, GWLP_USERDATA));
+  switch (message) {
+    case WM_MOUSEACTIVATE:
+      return MA_NOACTIVATE;
+    case WM_LBUTTONDOWN:
+    case WM_LBUTTONDBLCLK:
+      if (self && self->simulated_input_channel_) {
+        self->simulated_input_channel_->InvokeMethod("hit", nullptr);
+      }
+      return 0;
+    case WM_PAINT: {
+      PAINTSTRUCT paint;
+      HDC context = BeginPaint(window, &paint);
+      RECT bounds;
+      GetClientRect(window, &bounds);
+      const auto previous_font =
+          SelectObject(context, GetStockObject(DEFAULT_GUI_FONT));
+      SetTextColor(context, GetSysColor(COLOR_WINDOWTEXT));
+      SetBkMode(context, TRANSPARENT);
+      DrawTextW(context, L"\u70B9\u51FB\u6B64\u7A97\u53E3\u6A21\u62DF\u97F3\u5934",
+                -1, &bounds, DT_SINGLELINE | DT_CENTER | DT_VCENTER);
+      SelectObject(context, previous_font);
+      EndPaint(window, &paint);
+      return 0;
+    }
+    case WM_NCDESTROY:
+      if (self && self->simulated_input_window_ == window) {
+        self->simulated_input_window_ = nullptr;
+      }
+      break;
+  }
+  return DefWindowProcW(window, message, wparam, lparam);
 }
 
 LRESULT

@@ -10,11 +10,6 @@ crate-type = ["cdylib"]
 
 [dependencies]
 once_cell = "1.19"
-miniaudio = { version = "0.11.5", default-features = false, features = [
-    "wasapi",
-    "coreaudio",
-    "asio",
-    "mp3",
-    "flac",
-    "vorbis",
-] }
+ringbuf = "0.4.8"
+rtaudio = { version = "0.3.7", features = ["asio", "wasapi", "coreaudio"] }
+symphonia = { version = "0.5.5", features = ["all"] }

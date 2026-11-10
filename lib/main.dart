@@ -1,6 +1,9 @@
-import 'package:flutter/material.dart';
+import 'package:flutter/material.dart'
+    show StatelessWidget, Widget, BuildContext, runApp, ThemeMode;
+import 'package:shadcn_ui/shadcn_ui.dart';
 
 import 'src/ui/home_page.dart';
+import 'src/ui/rhythm_theme.dart';
 
 void main() {
   runApp(const RhythmCopApp());
@@ -11,14 +14,10 @@ class RhythmCopApp extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final Color seed = Colors.blueGrey;
-    return MaterialApp(
+    return ShadApp(
       title: 'Rhythm Cop',
-      theme: ThemeData(
-        colorScheme: ColorScheme.fromSeed(seedColor: seed),
-        useMaterial3: true,
-        brightness: Brightness.light,
-      ),
+      theme: rhythmComponentTheme,
+      themeMode: ThemeMode.light,
       home: const HomePage(),
     );
   }

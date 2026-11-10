@@ -1,4 +1,1 @@
-enum InputSource {
-  liveCapture,
-  fileImport,
-}
+enum InputSource { liveCapture, fileImport }
