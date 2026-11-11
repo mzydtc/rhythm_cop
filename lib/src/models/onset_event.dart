@@ -8,12 +8,15 @@ class DetectedOnset {
   final double timestampMs;
 }
 
+enum OnsetKind { attack, missed, extra }
+
 @immutable
 class OnsetEvent {
   const OnsetEvent({
     required this.timestampMs,
     required this.deltaMs,
     required this.isOnTime,
+    this.kind = OnsetKind.attack,
     this.isMerged = false,
     this.combo = 0,
     double? rawTimestampMs,
@@ -24,13 +27,14 @@ class OnsetEvent {
   /// Capture time after subtracting the configured input latency.
   final double timestampMs;
 
-  /// Original sample time, retained so changing settings can re-score it.
+  /// Original sample time, or the window close time for a missed attack.
   final double rawTimestampMs;
 
   final double targetTimestampMs;
 
-  /// Negative means early and positive means late relative to the target.
+  /// Negative means early and positive means late for a matched attack.
   final double deltaMs;
+  final OnsetKind kind;
   final bool isOnTime;
   final bool isMerged;
   final int combo;

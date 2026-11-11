@@ -2,8 +2,10 @@ import 'dart:convert';
 import 'dart:io';
 
 import '../models/metronome_settings.dart';
+import '../models/rhythm_score.dart';
 import '../models/subdivision.dart';
 import 'rhythm_analyzer.dart';
+import 'score_loader.dart';
 
 class RecordingEntry {
   const RecordingEntry(
@@ -11,14 +13,18 @@ class RecordingEntry {
     this.recordedAt,
     this.durationMs,
     this.bpm,
-    this.statistics,
-  );
+    this.statistics, {
+    this.practiceProjectId,
+    this.practiceItemId,
+    this.practiceLabel,
+  });
 
   final Directory directory;
   final DateTime recordedAt;
   final double durationMs;
   final double bpm;
   final TimingStatistics statistics;
+  final String? practiceProjectId, practiceItemId, practiceLabel;
 
   File get audio => File.fromUri(directory.uri.resolve('recording.wav'));
 }
@@ -52,9 +58,14 @@ class RecordingHistory {
             onTime: stats['onTime'] as int,
             early: stats['early'] as int,
             late: stats['late'] as int,
+            missed: stats['missed'] as int? ?? 0,
+            extra: stats['extra'] as int? ?? 0,
             lastCombo: stats['lastCombo'] as int? ?? 0,
             bestCombo: stats['bestCombo'] as int? ?? 0,
           ),
+          practiceProjectId: data['practiceProjectId'] as String?,
+          practiceItemId: data['practiceItemId'] as String?,
+          practiceLabel: data['practiceLabel'] as String?,
         );
         if (await entry.audio.exists()) entries.add(entry);
       } on Exception {
@@ -73,20 +84,35 @@ class RecordingHistory {
     required MetronomeSettings settings,
     required double practiceStartMs,
     required TimingStatistics statistics,
+    RhythmScore? score,
+    PlaybackScoreSource? notation,
+    String? practiceProjectId,
+    String? practiceItemId,
+    String? practiceLabel,
   }) async {
     await root.create(recursive: true);
     final staging = await root.createTemp('.pending-');
     try {
       await audio.copy('${staging.path}/recording.wav');
+      if (notation != null) {
+        await File.fromUri(
+          staging.uri.resolve('score.${notation.extension}'),
+        ).writeAsBytes(notation.bytes, flush: true);
+      }
       await _write(staging, 'summary', {
         'recordedAt': recordedAt.toUtc().toIso8601String(),
         'durationMs': durationMs,
         'bpm': settings.bpm,
+        'practiceProjectId': ?practiceProjectId,
+        'practiceItemId': ?practiceItemId,
+        'practiceLabel': ?practiceLabel,
         'statistics': {
           'total': statistics.total,
           'onTime': statistics.onTime,
           'early': statistics.early,
           'late': statistics.late,
+          if (statistics.missed != 0) 'missed': statistics.missed,
+          if (statistics.extra != 0) 'extra': statistics.extra,
           'lastCombo': statistics.lastCombo,
           'bestCombo': statistics.bestCombo,
         },
@@ -99,8 +125,16 @@ class RecordingHistory {
           'calibrationMs': settings.calibrationMs,
           'beatsPerBar': settings.beatsPerBar,
           'beatUnit': settings.beatUnit,
+          if (settings.tempoChanges.isNotEmpty)
+            'tempoChanges': [
+              for (final change in settings.tempoChanges)
+                [change.timeMs, change.beat, change.bpm],
+            ],
         },
         'practiceStartMs': practiceStartMs,
+        if (score != null) 'score': score.toJson(),
+        if (notation != null)
+          'notation': [notation.extension, notation.trackIndex],
       });
       final suffix = staging.uri.pathSegments.reversed.skip(1).first;
       final committed = await staging.rename('${root.path}/take-$suffix');
@@ -110,20 +144,40 @@ class RecordingHistory {
         durationMs,
         settings.bpm,
         statistics,
+        practiceProjectId: practiceProjectId,
+        practiceItemId: practiceItemId,
+        practiceLabel: practiceLabel,
       );
     } finally {
       if (await staging.exists()) await staging.delete(recursive: true);
     }
   }
 
-  Future<({MetronomeSettings settings, double practiceStartMs})> loadParameters(
-    RecordingEntry entry,
-  ) async {
+  Future<
+    ({
+      MetronomeSettings settings,
+      double practiceStartMs,
+      RhythmScore? score,
+      PlaybackScoreSource? notation,
+    })
+  >
+  loadParameters(RecordingEntry entry) async {
     if (!await entry.audio.exists()) {
       throw const FormatException('历史录音文件不存在');
     }
     final data = await _read(entry.directory, 'snapshot');
     final settings = data['settings'] as Map<String, dynamic>;
+    final score = data['score'] as Map<String, dynamic>?;
+    PlaybackScoreSource? notation;
+    if (data['notation'] case [
+      final String extension,
+      final int trackIndex,
+    ] when notationScoreExtensions.contains(extension) && trackIndex >= 0) {
+      notation = await readPlaybackScoreSource(
+        File.fromUri(entry.directory.uri.resolve('score.$extension')),
+        trackIndex,
+      );
+    }
     return (
       settings: MetronomeSettings(
         bpm: (settings['bpm'] as num).toDouble(),
@@ -134,8 +188,18 @@ class RecordingHistory {
         calibrationMs: (settings['calibrationMs'] as num).toDouble(),
         beatsPerBar: settings['beatsPerBar'] as int,
         beatUnit: settings['beatUnit'] as int,
+        tempoChanges: List.unmodifiable([
+          for (final change in (settings['tempoChanges'] as List? ?? const []))
+            TempoChange(
+              (change[0] as num).toDouble(),
+              change[1] as num,
+              (change[2] as num).toDouble(),
+            ),
+        ]),
       ),
       practiceStartMs: (data['practiceStartMs'] as num).toDouble(),
+      score: score == null ? null : RhythmScore.fromJson(score),
+      notation: notation,
     );
   }
 

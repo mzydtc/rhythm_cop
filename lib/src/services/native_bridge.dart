@@ -5,6 +5,8 @@ import 'dart:io';
 import 'dart:isolate';
 
 import 'package:ffi/ffi.dart';
+
+import '../models/metronome_settings.dart';
 import 'package:flutter/foundation.dart';
 
 import '../models/onset_event.dart';
@@ -352,6 +354,33 @@ class NativeBridge
     if (_available) _control(key, value);
   }
 
+  void setTempoTimeline(MetronomeSettings settings, {double? endMs}) {
+    if (settings.tempoChanges.isEmpty && endMs == null) return;
+    final install = _lib!
+        .lookupFunction<
+          Bool Function(Pointer<Double>, IntPtr, Double),
+          bool Function(Pointer<Double>, int, double)
+        >('ac_tempo_timeline');
+    final changes = settings.tempoChanges;
+    final framesPerMs = sampleRate / 1000;
+    final data = changes.isEmpty
+        ? nullptr.cast<Double>()
+        : calloc<Double>(changes.length * 3);
+    try {
+      for (var i = 0; i < changes.length; i++) {
+        final change = changes[i];
+        data[i * 3] = change.timeMs * framesPerMs;
+        data[i * 3 + 1] = change.beat.toDouble();
+        data[i * 3 + 2] = settings.beatDurationAt(change.bpm) * framesPerMs;
+      }
+      if (!install(data, changes.length, (endMs ?? 0) * framesPerMs)) {
+        throw AudioBackendException(_readNativeError());
+      }
+    } finally {
+      if (changes.isNotEmpty) calloc.free(data);
+    }
+  }
+
   int _withPath(String path, int Function(Pointer<Uint8>, int) call) {
     final bytes = utf8.encode(path);
     final ptr = calloc<Uint8>(bytes.length);
@@ -476,6 +505,13 @@ class NativeBridge
   }
 
   double get currentStreamTimeMs => _position(0) * 1000 / sampleRate;
+
+  double anchorMetronome() {
+    final frame = _position(0);
+    control(9, frame);
+    return frame * 1000 / sampleRate;
+  }
+
   int get silentBeatNumber => _position(6).toInt();
   Future<void> exportWav(String source, String destination) async {
     final library = _resolvedLibraryPath!;

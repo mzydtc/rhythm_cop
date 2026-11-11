@@ -291,6 +291,7 @@ class _SessionWaveformState extends State<SessionWaveform> {
                                         widget.onsets.value,
                                         channel,
                                         widget.practiceStartMs,
+                                        widget.history.durationSeconds * 1000,
                                         playheadX,
                                         DefaultTextStyle.of(
                                           context,
@@ -331,6 +332,7 @@ class _Grid extends CustomPainter {
     this.onsets,
     this.channel,
     this.practiceStartMs,
+    this.durationMs,
     this.playheadX,
     this.fontFamily,
   );
@@ -338,7 +340,7 @@ class _Grid extends CustomPainter {
   final double scale, offset;
   final List<OnsetEvent> onsets;
   final int channel;
-  final double practiceStartMs;
+  final double practiceStartMs, durationMs;
   final double? playheadX;
   final String? fontFamily;
   @override
@@ -364,40 +366,42 @@ class _Grid extends CustomPainter {
           ),
           textDirection: TextDirection.ltr,
         )..layout();
-        label.paint(canvas, Offset(end + 3, 18));
+        label.paint(canvas, Offset(end + 3, 34));
       }
     }
-    void lines(double interval, Color color, double width) {
-      if (interval * scale < 8) return;
-      final first = ((offset / scale - practiceStartMs) / interval).ceil();
-      for (
-        var n = first;
-        (practiceStartMs + n * interval) * scale - offset < size.width;
-        n++
-      ) {
-        final x = (practiceStartMs + n * interval) * scale - offset;
-        canvas.drawLine(
-          Offset(x, 0),
-          Offset(x, size.height),
-          Paint()
-            ..color = color
-            ..strokeWidth = width,
-        );
+    void lines(double beats, Color color, double width) {
+      final paint = Paint()
+        ..color = color
+        ..strokeWidth = width;
+      final changes = settings.tempoChanges;
+      for (var i = 0; i <= changes.length; i++) {
+        final start = i == 0 ? practiceStartMs : changes[i - 1].timeMs;
+        final end = i == changes.length ? double.infinity : changes[i].timeMs;
+        if (end <= offset / scale ||
+            (i > 0 && start * scale - offset >= size.width)) {
+          continue;
+        }
+        final bpm = i == 0 ? settings.bpm : changes[i - 1].bpm;
+        final interval = beats * settings.beatDurationAt(bpm);
+        if (interval * scale < 8) continue;
+        final first = ((offset / scale - start) / interval).ceil();
+        for (var n = i == 0 ? first : math.max(0, first); ; n++) {
+          final time = start + n * interval;
+          final x = time * scale - offset;
+          if (x >= size.width || time >= end - 1e-7) break;
+          canvas.drawLine(Offset(x, 0), Offset(x, size.height), paint);
+        }
       }
     }
 
     lines(
-      settings.subdivisionDurationMs,
+      settings.subdivision.factor,
       RhythmColors.muted.withValues(alpha: .14),
       1,
     );
+    lines(1, RhythmColors.waveSecondary.withValues(alpha: .26), 1);
     lines(
-      settings.beatDurationMs,
-      RhythmColors.waveSecondary.withValues(alpha: .26),
-      1,
-    );
-    lines(
-      settings.beatDurationMs * settings.beatsPerBar,
+      settings.beatsPerBar.toDouble(),
       RhythmColors.waveSecondary.withValues(alpha: .42),
       2,
     );
@@ -461,6 +465,7 @@ class _Grid extends CustomPainter {
       textDirection: TextDirection.ltr,
     )..layout();
     label.paint(canvas, const Offset(4, 1));
+    if (channel == 0) _paintTempos(canvas, size);
     final x = playheadX;
     if (x == null || x < 0 || x > size.width || size.width < 2) return;
     final lineX = x.clamp(1.0, size.width - 1);
@@ -477,6 +482,56 @@ class _Grid extends CustomPainter {
           ..close(),
         playhead,
       );
+    }
+  }
+
+  void _paintTempos(Canvas canvas, Size size) {
+    final changes = settings.tempoChanges;
+    final separator = Paint()
+      ..color = RhythmColors.accent.withValues(alpha: .7)
+      ..strokeWidth = 1.5;
+    final background = Paint()..color = RhythmColors.surface;
+    for (var i = 0; i <= changes.length; i++) {
+      final startMs = i == 0 ? practiceStartMs : changes[i - 1].timeMs;
+      final endMs = i == changes.length
+          ? durationMs
+          : math.min(durationMs, changes[i].timeMs);
+      if (startMs >= endMs) break;
+      final start = startMs * scale - offset;
+      final end = endMs * scale - offset;
+      if (end <= 0 || start >= size.width) continue;
+      if (i > 0 && start >= 0) {
+        canvas.drawLine(
+          Offset(start, 0),
+          Offset(start, size.height),
+          separator,
+        );
+      }
+      final bpm = i == 0 ? settings.bpm : changes[i - 1].bpm;
+      final label = TextPainter(
+        text: TextSpan(
+          text: '${bpm.toStringAsFixed(bpm % 1 == 0 ? 0 : 1)} BPM',
+          style: TextStyle(
+            fontSize: 10,
+            fontWeight: FontWeight.w600,
+            color: RhythmColors.accent,
+            fontFamily: fontFamily,
+          ),
+        ),
+        textDirection: TextDirection.ltr,
+      )..layout();
+      final left = math.max(0.0, start) + 4;
+      if (left + label.width + 8 <= math.min(end, size.width)) {
+        canvas.drawRRect(
+          RRect.fromRectAndRadius(
+            Rect.fromLTWH(left, 16, label.width + 8, label.height + 4),
+            const Radius.circular(3),
+          ),
+          background,
+        );
+        label.paint(canvas, Offset(left + 4, 18));
+      }
+      label.dispose();
     }
   }
 

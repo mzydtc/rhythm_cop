@@ -23,6 +23,7 @@ pub struct Controls {
     pub click_gain: AtomicU32,
     max_silent_beats: AtomicU32,
     silent_beat_number: AtomicU64,
+    tempo_timeline_enabled: AtomicBool,
     pub playback_gain: AtomicU32,
     pub beat_frames: AtomicU64,
     pub beats_per_bar: AtomicU32,
@@ -42,6 +43,7 @@ impl Default for Controls {
             click_gain: AtomicU32::new(0.25f32.to_bits()),
             max_silent_beats: AtomicU32::new(0),
             silent_beat_number: AtomicU64::new(0),
+            tempo_timeline_enabled: AtomicBool::new(false),
             playback_gain: AtomicU32::new(0.8f32.to_bits()),
             beat_frames: AtomicU64::new(28800f64.to_bits()),
             beats_per_bar: AtomicU32::new(4),
@@ -60,6 +62,13 @@ pub enum Action {
     Finish(mpsc::Sender<(u64, Option<RecordSink>)>),
     Load(Vec<f32>, u32, u32, mpsc::Sender<Vec<f32>>),
     Anchor(mpsc::Sender<Result<u64, &'static str>>),
+    TempoTimeline(Vec<TempoStage>, f64, mpsc::Sender<Vec<TempoStage>>),
+}
+
+pub struct TempoStage {
+    frame: f64,
+    beat: f64,
+    beat_frames: f64,
 }
 static ACTIONS: Lazy<Mutex<Option<mpsc::Sender<Action>>>> = Lazy::new(|| Mutex::new(None));
 static RECORD_FAILED: AtomicBool = AtomicBool::new(false);
@@ -187,6 +196,8 @@ pub struct Mixer {
     silence_beat: Option<u64>,
     silent_streak: u32,
     silence_rng: u64,
+    tempo_timeline: Vec<TempoStage>,
+    training_end_frame: f64,
 }
 impl Mixer {
     pub fn new(
@@ -224,6 +235,8 @@ impl Mixer {
                 .unwrap_or_default()
                 .as_nanos() as u64)
                 .max(1),
+            tempo_timeline: Vec::new(),
+            training_end_frame: 0.0,
         }
     }
     pub fn apply_actions(&mut self, analysis: &mut AnalysisInput, status: &AtomicU8) {
@@ -243,13 +256,16 @@ impl Mixer {
                     let _ = reply.send(result);
                 }
                 Action::Finish(reply) => {
-                    analysis.end(self.frame);
-                    RECORD_END.store(self.frame, Ordering::Relaxed);
+                    let end = self
+                        .training_end()
+                        .map_or(self.frame, |end| self.frame.min(end));
+                    analysis.end(end);
+                    RECORD_END.store(end, Ordering::Relaxed);
                     let record = self.record.take();
                     if let Some(sink) = &record {
                         sink.done.store(true, Ordering::Release);
                     }
-                    let _ = reply.send((self.frame, record));
+                    let _ = reply.send((end, record));
                 }
                 Action::Load(samples, rate, channels, reply) => {
                     let previous = std::mem::replace(&mut self.playback, samples);
@@ -257,6 +273,11 @@ impl Mixer {
                     self.playback_channels = channels;
                     self.cursor = 0;
                     self.controls.position.store(0, Ordering::Relaxed);
+                    let _ = reply.send(previous);
+                }
+                Action::TempoTimeline(stages, end, reply) => {
+                    let previous = std::mem::replace(&mut self.tempo_timeline, stages);
+                    self.training_end_frame = end;
                     let _ = reply.send(previous);
                 }
             }
@@ -269,6 +290,27 @@ impl Mixer {
 
     pub fn beat_enabled(&self) -> bool {
         self.controls.click.load(Ordering::Relaxed)
+            && self.training_end().is_none_or(|end| self.frame < end)
+    }
+
+    fn training_end(&self) -> Option<u64> {
+        (self.training_end_frame > 0.0
+            && self.controls.tempo_timeline_enabled.load(Ordering::Relaxed))
+        .then(|| {
+            self.controls
+                .origin
+                .load(Ordering::Relaxed)
+                .saturating_add(self.training_end_frame.ceil() as u64)
+        })
+    }
+
+    pub fn take_input<'a>(&self, input: &'a [f32]) -> &'a [f32] {
+        let Some(end) = self.training_end() else {
+            return input;
+        };
+        let frames = end.saturating_sub(self.frame);
+        let frames = frames.min((input.len() / self.input_channels) as u64);
+        &input[..frames as usize * self.input_channels]
     }
 
     fn begin_take(
@@ -286,8 +328,10 @@ impl Mixer {
     }
 
     pub fn process(&mut self, input: &[f32], output: &mut [f32]) {
+        let record_input = self.take_input(input);
         if let Some(sink) = self.record.as_mut() {
-            if !sink.failed.load(Ordering::Acquire) && sink.producer.push_slice(input) < input.len()
+            if !sink.failed.load(Ordering::Acquire)
+                && sink.producer.push_slice(record_input) < record_input.len()
             {
                 sink.failed.store(true, Ordering::Release);
             }
@@ -310,6 +354,7 @@ impl Mixer {
         let valid_beat = beat.is_finite() && beat >= 1.0;
         let click = valid_beat && self.controls.click.load(Ordering::Relaxed);
         let origin = self.controls.origin.load(Ordering::Relaxed);
+        let timeline_enabled = self.controls.tempo_timeline_enabled.load(Ordering::Relaxed);
         let silence_limit = if valid_beat {
             self.controls.max_silent_beats.load(Ordering::Relaxed)
         } else {
@@ -329,8 +374,16 @@ impl Mixer {
             } else {
                 (self.frame + i as u64).saturating_sub(origin)
             };
-            let pulse = if click || (silence_limit > 0 && !playing) {
-                let (beat_index, offset) = click_position(time, beat);
+            let training_ended = timeline_enabled
+                && !playing
+                && self.training_end_frame > 0.0
+                && time as f64 >= self.training_end_frame;
+            let pulse = if !training_ended && (click || (silence_limit > 0 && !playing)) {
+                let (beat_index, offset) = if timeline_enabled {
+                    self.timeline_click_position(time, beat)
+                } else {
+                    click_position(time, beat)
+                };
                 let silent =
                     silence_limit > 0 && !playing && self.skip_beat(beat_index, silence_limit);
                 if click && !silent {
@@ -386,6 +439,31 @@ impl Mixer {
         self.controls
             .output_peak
             .store(peak.to_bits(), Ordering::Relaxed);
+    }
+    fn timeline_click_position(&self, time: u64, initial_beat: f64) -> (u64, usize) {
+        let frame = time as f64;
+        let index = self
+            .tempo_timeline
+            .partition_point(|stage| stage.frame <= frame);
+        if index == 0 {
+            return click_position(time, initial_beat);
+        }
+        let stage = &self.tempo_timeline[index - 1];
+        let beat = (stage.beat + (frame - stage.frame) / stage.beat_frames).floor();
+        // A mid-beat tempo change must preserve the pulse that already started.
+        let pulse_stage = if beat >= stage.beat {
+            index
+        } else {
+            self.tempo_timeline[..index].partition_point(|stage| stage.beat <= beat)
+        };
+        let start = if pulse_stage == 0 {
+            beat * initial_beat
+        } else {
+            let stage = &self.tempo_timeline[pulse_stage - 1];
+            stage.frame + (beat - stage.beat) * stage.beat_frames
+        }
+        .round() as u64;
+        (beat as u64, time.saturating_sub(start) as usize)
     }
     fn skip_beat(&mut self, beat: u64, limit: u32) -> bool {
         if self.silence_beat != Some(beat) {
@@ -601,7 +679,65 @@ pub extern "C" fn ac_control(key: u32, value: f64) {
         10 => c
             .max_silent_beats
             .store(value.clamp(0.0, 16.0) as u32, Ordering::Relaxed),
+        11 => c
+            .tempo_timeline_enabled
+            .store(value != 0.0, Ordering::Relaxed),
         _ => (),
+    }
+}
+
+/// Installs capture-relative tempo stages as triples of frame, beat, and beat length.
+#[no_mangle]
+pub unsafe extern "C" fn ac_tempo_timeline(
+    values: *const f64,
+    count: usize,
+    end_frame: f64,
+) -> bool {
+    let result = (|| {
+        if count > 100_000
+            || (count != 0 && values.is_null())
+            || !end_frame.is_finite()
+            || end_frame < 0.0
+        {
+            return Err("节拍器速度计划无效".into());
+        }
+        let mut stages = Vec::with_capacity(count);
+        if count != 0 {
+            let values = std::slice::from_raw_parts(values, count * 3);
+            for stage in values.chunks_exact(3) {
+                let [frame, beat, beat_frames] = [stage[0], stage[1], stage[2]];
+                if !frame.is_finite()
+                    || frame <= 0.0
+                    || !beat.is_finite()
+                    || beat <= 0.0
+                    || !beat_frames.is_finite()
+                    || beat_frames < 1.0
+                    || stages
+                        .last()
+                        .is_some_and(|prev: &TempoStage| frame <= prev.frame || beat <= prev.beat)
+                {
+                    return Err("节拍器速度计划无效".into());
+                }
+                stages.push(TempoStage {
+                    frame,
+                    beat,
+                    beat_frames,
+                });
+            }
+        }
+        let (tx, rx) = mpsc::channel();
+        send(Action::TempoTimeline(stages, end_frame, tx))?;
+        receive(rx).map(drop)
+    })();
+    match result {
+        Ok(()) => {
+            clear_error();
+            true
+        }
+        Err(e) => {
+            set_error(e);
+            false
+        }
     }
 }
 #[no_mangle]
@@ -689,6 +825,49 @@ mod tests {
             }
             assert_eq!(longest, limit);
         }
+    }
+
+    #[test]
+    fn tempo_timeline_preserves_beat_numbers_and_stops_at_the_cutoff() {
+        let mut mixer = Mixer::new(48000, 1, 1, false);
+        mixer.controls = Arc::new(Controls::default());
+        mixer.controls.click.store(true, Ordering::Relaxed);
+        mixer
+            .controls
+            .beat_frames
+            .store(24000f64.to_bits(), Ordering::Relaxed);
+        mixer
+            .controls
+            .tempo_timeline_enabled
+            .store(true, Ordering::Relaxed);
+        mixer.tempo_timeline.push(TempoStage {
+            frame: 96000.0,
+            beat: 4.0,
+            beat_frames: 19200.0,
+        });
+        mixer.training_end_frame = 172800.0;
+        assert_eq!(mixer.timeline_click_position(95999, 24000.0).0, 3);
+        assert_eq!(mixer.timeline_click_position(96000, 24000.0), (4, 0));
+        assert_eq!(mixer.timeline_click_position(115210, 24000.0), (5, 10));
+        mixer.frame = 172790;
+        assert_eq!(mixer.take_input(&[0.0; 32]).len(), 10);
+        let mut output = [0.0; 32];
+        mixer.process(&[0.0; 32], &mut output);
+        assert_eq!(output, [0.0; 32]);
+        assert!(mixer.take_input(&[0.0; 32]).is_empty());
+    }
+
+    #[test]
+    fn midbeat_tempo_change_keeps_the_metronome_on_integer_beats() {
+        let mut mixer = Mixer::new(48000, 1, 1, false);
+        mixer.tempo_timeline.push(TempoStage {
+            frame: 108000.0,
+            beat: 4.5,
+            beat_frames: 48000.0,
+        });
+        assert_eq!(mixer.timeline_click_position(108000, 24000.0), (4, 12000));
+        assert_eq!(mixer.timeline_click_position(131999, 24000.0), (4, 35999));
+        assert_eq!(mixer.timeline_click_position(132000, 24000.0), (5, 0));
     }
 
     #[test]

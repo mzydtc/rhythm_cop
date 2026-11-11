@@ -131,6 +131,45 @@ install(FILES "${FLUTTER_LIBRARY}" DESTINATION "${INSTALL_BUNDLE_LIB_DIR}"
 install(FILES "${AUDIO_CORE_DLL}" DESTINATION "${INSTALL_BUNDLE_LIB_DIR}"
   COMPONENT Runtime)
 
+# GP import and sheet preview use the locked Node.js packages installed by npm ci.
+set(SCORE_IMPORT_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../tools/score_import")
+set(ALPHATAB_DIR "${SCORE_IMPORT_DIR}/node_modules/@coderline/alphatab")
+set(SCORE_IMPORT_BUNDLE_DIR "${CMAKE_INSTALL_PREFIX}/score_import")
+if(EXISTS "${ALPHATAB_DIR}/dist/alphaTab.core.mjs")
+  install(FILES "${SCORE_IMPORT_DIR}/guitar_pro.mjs"
+    DESTINATION "${SCORE_IMPORT_BUNDLE_DIR}" COMPONENT Runtime)
+  install(FILES "${ALPHATAB_DIR}/package.json" "${ALPHATAB_DIR}/LICENSE"
+    DESTINATION "${SCORE_IMPORT_BUNDLE_DIR}/node_modules/@coderline/alphatab"
+    COMPONENT Runtime)
+  install(FILES "${ALPHATAB_DIR}/dist/alphaTab.mjs" "${ALPHATAB_DIR}/dist/alphaTab.core.mjs"
+    DESTINATION "${SCORE_IMPORT_BUNDLE_DIR}/node_modules/@coderline/alphatab/dist"
+    COMPONENT Runtime)
+endif()
+
+set(ALPHASKIA_DIR "${SCORE_IMPORT_DIR}/node_modules/@coderline/alphaskia")
+set(ALPHASKIA_WINDOWS_DIR "${SCORE_IMPORT_DIR}/node_modules/@coderline/alphaskia-windows")
+if(EXISTS "${ALPHATAB_DIR}/dist/font/Bravura.otf"
+    AND EXISTS "${ALPHASKIA_DIR}/dist/alphaskia.mjs"
+    AND EXISTS "${ALPHASKIA_WINDOWS_DIR}/lib")
+  install(FILES "${SCORE_IMPORT_DIR}/render_score.mjs" "${SCORE_IMPORT_DIR}/alphaSkia-LICENSE.txt"
+    DESTINATION "${SCORE_IMPORT_BUNDLE_DIR}" COMPONENT Runtime)
+  install(FILES "${ALPHATAB_DIR}/dist/font/Bravura.otf" "${ALPHATAB_DIR}/dist/font/Bravura-OFL.txt"
+    DESTINATION "${SCORE_IMPORT_BUNDLE_DIR}/node_modules/@coderline/alphatab/dist/font"
+    COMPONENT Runtime)
+  install(FILES "${ALPHASKIA_DIR}/package.json"
+    DESTINATION "${SCORE_IMPORT_BUNDLE_DIR}/node_modules/@coderline/alphaskia"
+    COMPONENT Runtime)
+  install(FILES "${ALPHASKIA_DIR}/dist/alphaskia.mjs"
+    DESTINATION "${SCORE_IMPORT_BUNDLE_DIR}/node_modules/@coderline/alphaskia/dist"
+    COMPONENT Runtime)
+  install(FILES "${ALPHASKIA_WINDOWS_DIR}/package.json"
+    DESTINATION "${SCORE_IMPORT_BUNDLE_DIR}/node_modules/@coderline/alphaskia-windows"
+    COMPONENT Runtime)
+  install(DIRECTORY "${ALPHASKIA_WINDOWS_DIR}/lib/"
+    DESTINATION "${SCORE_IMPORT_BUNDLE_DIR}/node_modules/@coderline/alphaskia-windows/lib"
+    COMPONENT Runtime FILES_MATCHING PATTERN "*.node")
+endif()
+
 if(PLUGIN_BUNDLED_LIBRARIES)
   install(FILES "${PLUGIN_BUNDLED_LIBRARIES}"
     DESTINATION "${INSTALL_BUNDLE_LIB_DIR}"

@@ -1,0 +1,127 @@
+import 'dart:io';
+
+import 'package:flutter_test/flutter_test.dart';
+import 'package:rhythm_cop/src/models/rhythm_draft.dart';
+import 'package:rhythm_cop/src/services/musicxml_score_loader.dart';
+import 'package:rhythm_cop/src/services/rhythm_draft_codec.dart';
+import 'package:rhythm_cop/src/services/score_loader.dart';
+import 'package:rhythm_cop/src/services/score_renderer.dart';
+
+void main() {
+  final rendererSkip =
+      !Directory(
+        'tools/score_import/node_modules/@coderline/alphaskia',
+      ).existsSync()
+      ? 'Run npm ci --prefix tools/score_import to install the renderer'
+      : false;
+  test(
+    'alphaTab engraves a MusicXML track without frets as standard notation',
+    () async {
+      final directory = await Directory.systemTemp.createTemp('score-render-');
+      addTearDown(() => directory.delete(recursive: true));
+      final file = File.fromUri(directory.uri.resolve('lead sheet.musicxml'));
+      await file.writeAsString('''
+<score-partwise version="4.0">
+  <work><work-title>Lead sheet</work-title></work>
+  <part-list><score-part id="P1"><part-name>Lead Voice</part-name></score-part></part-list>
+  <part id="P1"><measure number="1">
+    <attributes><divisions>1</divisions><time><beats>4</beats><beat-type>4</beat-type></time>
+      <clef><sign>G</sign><line>2</line></clef></attributes>
+    <note><pitch><step>C</step><octave>4</octave></pitch><duration>4</duration><type>whole</type></note>
+  </measure></part>
+</score-partwise>
+''');
+
+      final score = await const AlphaTabScoreRenderer().render(file);
+      expect(score.title, 'Lead sheet');
+      expect(score.tracks.single.name, 'Lead Voice');
+      expect(score.tracks.single.hasTab, isFalse);
+      expect(score.notation, ScoreNotation.standard);
+      expect(score.pages.single.height, greaterThan(0));
+      expect(score.pages.single.bytes.take(8), [
+        137,
+        80,
+        78,
+        71,
+        13,
+        10,
+        26,
+        10,
+      ]);
+      final source = await readPlaybackScoreSource(file, 0);
+      final rhythm = const MusicXmlScoreCompiler()
+          .parse(await file.readAsString())
+          .track(null)
+          .score;
+      final playback = await const AlphaTabScoreRenderer().renderForPlayback(
+        source!,
+        rhythm,
+      );
+      expect(playback.anchors.single.page, 0);
+      expect(playback.anchors.single.x, greaterThan(0));
+      expect(
+        playback.anchors.single.bottom,
+        lessThan(playback.pages.single.height),
+      );
+    },
+    skip: rendererSkip,
+  );
+
+  test(
+    'an edited multivoice 7/8 pattern both compiles and engraves',
+    () async {
+      const triplet = RhythmDraftEvent(
+        kind: RhythmEventKind.attack,
+        value: RhythmNoteValue.eighth,
+        actual: 3,
+        normal: 2,
+      );
+      const quintuplet = RhythmDraftEvent(
+        kind: RhythmEventKind.attack,
+        value: RhythmNoteValue.sixteenth,
+        actual: 5,
+        normal: 4,
+      );
+      final draft = RhythmDraft(
+        title: '七八拍组合',
+        bars: [
+          RhythmDraftBar(
+            groups: [2, 2, 3],
+            beatUnit: 8,
+            voices: [
+              [
+                ...List.filled(3, triplet),
+                ...List.filled(5, quintuplet),
+                const RhythmDraftEvent(kind: RhythmEventKind.rest, dots: 1),
+              ],
+              const [
+                RhythmDraftEvent(
+                  kind: RhythmEventKind.attack,
+                  value: RhythmNoteValue.half,
+                ),
+                RhythmDraftEvent(kind: RhythmEventKind.tie),
+              ],
+            ],
+          ),
+        ],
+      );
+      final xml = const RhythmDraftCodec().encode(draft);
+      final score = const MusicXmlScoreCompiler().parse(xml).track(null).score;
+      expect(score.duration, (numerator: 7, denominator: 2));
+      expect(score.measures.single.groups, [2, 2, 3]);
+      expect(score.attacks, hasLength(8));
+      expect(score.attacks[1], (numerator: 1, denominator: 3));
+      expect(score.attacks[4], (numerator: 6, denominator: 5));
+
+      final directory = await Directory.systemTemp.createTemp('rhythm-render-');
+      addTearDown(() => directory.delete(recursive: true));
+      final file = await File.fromUri(
+        directory.uri.resolve('pattern.musicxml'),
+      ).writeAsString(xml);
+      final rendered = await const AlphaTabScoreRenderer().render(file);
+      expect(rendered.notation, ScoreNotation.standard);
+      expect(rendered.pages.single.bytes, isNotEmpty);
+    },
+    skip: rendererSkip,
+  );
+}

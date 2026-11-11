@@ -1,11 +1,14 @@
+import 'dart:async';
 import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart';
+import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:shadcn_ui/shadcn_ui.dart';
 
 import '../models/metronome_settings.dart';
+import '../models/metronome_training.dart';
 import '../models/subdivision.dart';
 import '../services/audio_controller.dart';
 import 'rhythm_theme.dart';
@@ -27,184 +30,221 @@ class AudioStatusBar extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final c = controller;
-    final device = c.selectedDevice.value;
-    final settings = c.metronome.value;
-
-    return ColoredBox(
-      color: RhythmColors.surface,
-      child: SafeArea(
-        top: false,
-        child: DecoratedBox(
-          decoration: const BoxDecoration(
-            border: Border(top: BorderSide(color: RhythmColors.border)),
-          ),
-          child: Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 2),
-            child: SizedBox(
-              width: double.infinity,
-              child: Wrap(
-                alignment: WrapAlignment.end,
-                spacing: 2,
-                children: [
-                  SizedBox(
-                    width: 20,
-                    height: 28,
-                    child: Center(
-                      child: Icon(
-                        Icons.circle,
-                        key: const ValueKey('beat-indicator'),
-                        semanticLabel: '节拍灯',
-                        size: 10,
-                        color: c.beatLit
-                            ? RhythmColors.accent
-                            : RhythmColors.border,
-                      ),
-                    ),
-                  ),
-                  _item(
-                    context,
-                    'metronome-settings',
-                    Icons.timer_outlined,
-                    '节拍器',
-                    '${settings.bpm.toStringAsFixed(settings.bpm % 1 == 0 ? 0 : 1)} BPM · ${settings.beatsPerBar}/${settings.beatUnit}',
-                    (_) => _metronomeControls(),
-                    width: 540,
-                    locksWithDevice: false,
-                  ),
-                  _item(
-                    context,
-                    'audio-device',
-                    Icons.settings_input_component,
-                    '声卡',
-                    '${c.activeSampleRate} Hz · ${c.activeBufferFrames ?? c.bufferSize} 帧 · ${device ?? '未选择'}',
-                    _deviceControls,
-                    width: 540,
-                  ),
-                  _item(
-                    context,
-                    'audio-monitor',
-                    Icons.headphones,
-                    '监听',
-                    c.monitorOn
-                        ? '开启 · ${(c.monitorVolume * 100).round()}%'
-                        : '关闭',
-                    (apply) => [
-                      ShadSwitch(
-                        padding: const EdgeInsets.symmetric(vertical: 8),
-                        label: const Text('监听'),
-                        enabled: c.transport != null,
-                        value: c.monitorOn,
-                        onChanged: c.transport == null
-                            ? null
-                            : (v) => apply(() => c.setMonitor(v)),
-                      ),
-                      RhythmNumberField(
-                        label: '监听音量',
-                        value: c.monitorVolume * 100,
-                        min: 0,
-                        max: 100,
-                        unit: '%',
-                        onChanged: (v) => c.setMonitorVolume(v / 100),
-                      ),
-                      const SizedBox(height: 12),
-                      _LevelMeter(label: '输入电平', level: c.inputLevel),
-                      if (c.outputLevel != null)
-                        _LevelMeter(label: '输出电平', level: c.outputLevel!),
-                    ],
-                    locksWithDevice: false,
-                  ),
-                  _AudioStatusItem(
-                    key: const ValueKey('timing-settings'),
-                    icon: LucideIcons.timer,
-                    title: '时序',
-                    value:
-                        '±${settings.toleranceMs.toStringAsFixed(1)} / '
-                        '${settings.calibrationMs >= 0 ? '+' : ''}${settings.calibrationMs.toStringAsFixed(1)} ms',
-                    onPressed: c.settingsLocked
-                        ? null
-                        : () => _showTiming(context),
-                  ),
-                  _AudioStatusItem(
-                    key: const ValueKey('detection-gate-settings'),
-                    icon: Icons.graphic_eq,
-                    title: '检测门限',
-                    value: c.detectionGateEnabled
-                        ? '${c.detectionGateDb.toStringAsFixed(1)} dBFS'
-                        : '关闭',
-                    onPressed: c.settingsLocked
-                        ? null
-                        : () => _showDetectionGate(context),
-                  ),
-                  SizedBox(
-                    width: 208,
-                    height: 28,
-                    child: _LevelMeter(
-                      label: '输入',
-                      level: c.inputLevel,
-                      compact: true,
-                    ),
-                  ),
-                ],
-              ),
+    final clock = c.clockSettings;
+    final bpm = clock.bpmAt(c.clockMs);
+    return SizedBox(
+      width: double.infinity,
+      child: Wrap(
+        alignment: WrapAlignment.end,
+        crossAxisAlignment: WrapCrossAlignment.center,
+        spacing: 8,
+        children: [
+          Listener(
+            onPointerSignal: (event) {
+              if (event is! PointerScrollEvent ||
+                  event.scrollDelta.dy == 0 ||
+                  c.settingsLocked ||
+                  c.isPlayback) {
+                return;
+              }
+              GestureBinding.instance.pointerSignalResolver.register(event, (
+                _,
+              ) {
+                final change = event.scrollDelta.dy < 0 ? 1 : -1;
+                final value = (c.metronome.value.bpm + change).clamp(
+                  40.0,
+                  220.0,
+                );
+                if (value != c.metronome.value.bpm) {
+                  c.updateMetronome(bpm: value);
+                }
+              });
+            },
+            child: _AudioStatusItem(
+              key: const ValueKey('metronome-settings'),
+              icon: Icons.timer_outlined,
+              title: '节拍器',
+              value:
+                  '${bpm.toStringAsFixed(bpm % 1 == 0 ? 0 : 1)} BPM · ${clock.beatsPerBar}/${clock.beatUnit}',
+              onPressed: () => _showMetronome(context),
             ),
           ),
-        ),
+          _metronomeToggle(context),
+          SizedBox(
+            width: 164,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                _LevelMeter(label: '输入', level: c.inputLevel, compact: true),
+                _LevelMeter(label: '输出', level: c.outputLevel, compact: true),
+              ],
+            ),
+          ),
+        ],
       ),
     );
   }
 
-  void _showDetectionGate(BuildContext context) {
+  Future<void> showSystemSettings(BuildContext context) async {
     final c = controller;
-    var enabled = c.detectionGateEnabled;
-    var db = c.detectionGateDb;
-    showRhythmDialog<void>(
+    var tab = 0;
+    var applying = false;
+    var gateEnabled = c.detectionGateEnabled;
+    var gateDb = c.detectionGateDb;
+    final calibrate = await showRhythmDialog<bool>(
       context: context,
-      builder: (context) => StatefulBuilder(
-        builder: (context, setState) => ShadDialog(
-          title: const Text('检测门限'),
-          actions: [
-            ShadButton.ghost(
-              onPressed: () => Navigator.pop(context),
-              child: const Text('取消'),
-            ),
-            ShadButton(
-              onPressed: () {
-                c.updateDetectionGate(enabled: enabled, db: db);
-                Navigator.pop(context);
-              },
-              child: const Text('应用'),
-            ),
-          ],
-          child: SizedBox(
-            width: 300,
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                ShadSwitch(
-                  label: const Text('GATE'),
-                  value: enabled,
-                  onChanged: (value) => setState(() => enabled = value),
+      builder: (context) {
+        final timing = _timingControls(context);
+        return StatefulBuilder(
+          builder: (context, update) => AnimatedBuilder(
+            animation: Listenable.merge([c, c.isBusy, c.isCapturing]),
+            builder: (context, _) {
+              void apply(Future<void> Function() action) async {
+                if (applying || c.deviceLocked) return;
+                update(() => applying = true);
+                try {
+                  await action();
+                } finally {
+                  if (context.mounted) update(() => applying = false);
+                }
+              }
+
+              const names = ['声卡', '时序', '监听', '检测门限'];
+              const keys = [
+                'audio-device',
+                'timing-settings',
+                'audio-monitor',
+                'detection-gate-settings',
+              ];
+              final fields = switch (tab) {
+                0 => _deviceControls(apply),
+                1 => timing,
+                2 => _monitorControls(apply),
+                _ => <Widget>[
+                  ShadSwitch(
+                    label: const Text('GATE'),
+                    value: gateEnabled,
+                    onChanged: (value) => update(() => gateEnabled = value),
+                  ),
+                  const SizedBox(height: 12),
+                  Center(
+                    child: _GateKnob(
+                      db: gateDb,
+                      onAdjust: gateEnabled
+                          ? (delta) => update(() {
+                              gateDb = (gateDb + delta).clamp(
+                                AudioController.minDetectionGateDb,
+                                AudioController.maxDetectionGateDb,
+                              );
+                            })
+                          : null,
+                    ),
+                  ),
+                  const Text('开启后，只有达到门限的音头才会进入检测结果。'),
+                  ShadButton(
+                    onPressed: () =>
+                        c.updateDetectionGate(enabled: gateEnabled, db: gateDb),
+                    child: const Text('应用'),
+                  ),
+                ],
+              };
+              return ShadDialog(
+                title: const Text('系统设置'),
+                actions: [
+                  ShadButton.ghost(
+                    onPressed: applying ? null : () => Navigator.pop(context),
+                    child: const Text('完成'),
+                  ),
+                ],
+                child: SizedBox(
+                  width: 640,
+                  height: math.min(
+                    420,
+                    MediaQuery.sizeOf(context).height * .58,
+                  ),
+                  child: Row(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      SizedBox(
+                        width: 104,
+                        child: Material(
+                          type: MaterialType.transparency,
+                          child: ListView(
+                            children: [
+                              for (final (i, name) in names.indexed)
+                                ListTile(
+                                  key: ValueKey(keys[i]),
+                                  dense: true,
+                                  title: Text(name),
+                                  selected: i == tab,
+                                  onTap: applying
+                                      ? null
+                                      : () => update(() => tab = i),
+                                ),
+                            ],
+                          ),
+                        ),
+                      ),
+                      const VerticalDivider(),
+                      Expanded(
+                        child: AbsorbPointer(
+                          absorbing:
+                              applying ||
+                              c.settingsLocked ||
+                              (tab == 0 && c.deviceLocked),
+                          child: SingleChildScrollView(
+                            key: ValueKey(tab),
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.stretch,
+                              children: [
+                                Text(
+                                  '${names[tab]}设置',
+                                  style: Theme.of(
+                                    context,
+                                  ).textTheme.titleMedium,
+                                ),
+                                const SizedBox(height: 12),
+                                ...fields,
+                              ],
+                            ),
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
                 ),
-                const SizedBox(height: 12),
-                _GateKnob(
-                  db: db,
-                  onAdjust: enabled
-                      ? (delta) => setState(() {
-                          db = (db + delta).clamp(
-                            AudioController.minDetectionGateDb,
-                            AudioController.maxDetectionGateDb,
-                          );
-                        })
-                      : null,
-                ),
-                const SizedBox(height: 12),
-                const Text('上下拖动旋钮。开启后，只有达到门限的音头才会进入检测结果。'),
-              ],
-            ),
+              );
+            },
           ),
-        ),
-      ),
+        );
+      },
     );
+    if (calibrate == true && context.mounted) onCalibrate();
+  }
+
+  List<Widget> _monitorControls(_ApplySetting apply) {
+    final c = controller;
+    return [
+      ShadSwitch(
+        label: const Text('监听'),
+        enabled: c.transport != null,
+        value: c.monitorOn,
+        onChanged: c.transport == null
+            ? null
+            : (v) => apply(() => c.setMonitor(v)),
+      ),
+      RhythmNumberField(
+        label: '监听音量',
+        value: c.monitorVolume * 100,
+        min: 0,
+        max: 100,
+        unit: '%',
+        onChanged: (v) => c.setMonitorVolume(v / 100),
+      ),
+      const SizedBox(height: 12),
+      if (c.outputLevel != null)
+        _LevelMeter(label: '输出电平', level: c.outputLevel!),
+    ];
   }
 
   List<Widget> _deviceControls(_ApplySetting apply) {
@@ -284,29 +324,171 @@ class AudioStatusBar extends StatelessWidget {
     ];
   }
 
-  List<Widget> _metronomeControls() {
+  Widget _metronomeToggle(BuildContext context, {bool large = false}) {
+    final c = controller;
+    return IconButton(
+      tooltip: c.standaloneMetronome ? '停止节拍器' : '启动节拍器',
+      style: IconButton.styleFrom(
+        elevation: 0,
+        shadowColor: Colors.transparent,
+        backgroundColor: Colors.transparent,
+        side: large ? const BorderSide(color: RhythmColors.border) : null,
+        fixedSize: Size.square(large ? 52 : 28),
+        minimumSize: large ? null : const Size.square(28),
+        padding: large ? null : EdgeInsets.zero,
+        tapTargetSize: large ? null : MaterialTapTargetSize.shrinkWrap,
+      ),
+      icon: Icon(
+        c.standaloneMetronome ? Icons.stop : Icons.play_arrow,
+        size: large ? 24 : 18,
+      ),
+      onPressed: c.deviceLocked || c.transport == null
+          ? null
+          : () async {
+              final starting = !c.standaloneMetronome;
+              await c.setStandaloneMetronome(starting);
+              final error = c.errorMessage.value;
+              if (starting &&
+                  !c.standaloneMetronome &&
+                  error != null &&
+                  context.mounted) {
+                ScaffoldMessenger.of(
+                  context,
+                ).showSnackBar(SnackBar(content: Text(error)));
+              }
+            },
+    );
+  }
+
+  void _showMetronome(BuildContext context) {
+    final c = controller;
+    var advanced = false;
+    final stopwatch = Stopwatch()..start();
+    int? previousTap;
+    final intervals = <int>[];
+    void tapTempo() {
+      if (c.settingsLocked) return;
+      final now = stopwatch.elapsedMilliseconds;
+      final previous = previousTap;
+      previousTap = now;
+      if (previous == null || now - previous > 2000) {
+        intervals.clear();
+        return;
+      }
+      final interval = now - previous;
+      if (interval <= 0) return;
+      intervals.add(interval);
+      if (intervals.length > 4) intervals.removeAt(0);
+      final mean = intervals.reduce((a, b) => a + b) / intervals.length;
+      c.updateMetronome(bpm: (60000 / mean).roundToDouble().clamp(40.0, 220.0));
+    }
+
+    showRhythmDialog<void>(
+      context: context,
+      builder: (context) => StatefulBuilder(
+        builder: (context, update) => AnimatedBuilder(
+          animation: Listenable.merge([c, c.isBusy, c.isCapturing]),
+          builder: (context, _) {
+            final size = MediaQuery.sizeOf(context);
+            final sideBySide = size.width >= 720;
+            return ShadDialog(
+              title: const Text('节拍器设置'),
+              actions: [
+                ShadButton.ghost(
+                  onPressed: () => update(() => advanced = !advanced),
+                  trailing: Icon(
+                    advanced ? Icons.chevron_left : Icons.chevron_right,
+                    size: 18,
+                  ),
+                  child: const Text('高级'),
+                ),
+                ShadButton.ghost(
+                  onPressed: () => Navigator.pop(context),
+                  child: const Text('完成'),
+                ),
+              ],
+              child: SizedBox(
+                width: advanced && sideBySide ? 820 : 480,
+                child: ConstrainedBox(
+                  constraints: BoxConstraints(maxHeight: size.height * .65),
+                  child: Row(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      if (!advanced || sideBySide)
+                        Expanded(
+                          flex: 5,
+                          child: SingleChildScrollView(
+                            child: _metronomeControls(context, tapTempo),
+                          ),
+                        ),
+                      if (advanced && sideBySide) const SizedBox(width: 20),
+                      if (advanced)
+                        Expanded(
+                          flex: 4,
+                          child: SingleChildScrollView(
+                            key: const ValueKey('metronome-advanced'),
+                            child: _advancedMetronomeControls(
+                              c.metronome.value,
+                            ),
+                          ),
+                        ),
+                    ],
+                  ),
+                ),
+              ),
+            );
+          },
+        ),
+      ),
+    );
+  }
+
+  Widget _metronomeControls(BuildContext context, VoidCallback tapTempo) {
     final c = controller;
     final settings = c.metronome.value;
     final locked = c.settingsLocked;
-    return [
-      _pair(
-        RhythmNumberField(
-          label: '主拍音量',
-          value: c.clickVolume * 100,
-          min: 0,
-          max: 100,
-          unit: '%',
-          onChanged: (v) => c.setClick(volume: v / 100),
+    final signature = (settings.beatsPerBar, settings.beatUnit);
+    final signatures = {
+      for (final beats in [2, 3, 4, 5, 6, 7])
+        for (final unit in [2, 4, 8]) (beats, unit),
+      signature,
+    }.toList();
+    final clock = c.clockSettings;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        _pair(
+          RhythmNumberField(
+            label: '主拍音量',
+            value: c.clickVolume * 100,
+            min: 0,
+            max: 100,
+            unit: '%',
+            onChanged: (v) => c.setClick(volume: v / 100),
+          ),
+          _choice<(int, int)>(
+            '拍号',
+            signature,
+            signatures,
+            (value) => '${value.$1}/${value.$2}',
+            locked
+                ? null
+                : (value) => c.updateMetronome(
+                    beatsPerBar: value.$1,
+                    beatUnit: value.$2,
+                  ),
+          ),
         ),
-        Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
+        const SizedBox(height: 12),
+        Wrap(
+          spacing: 12,
+          runSpacing: 8,
           children: [
             ShadSwitch(
-              label: const Text('节拍声'),
+              label: const Text('练习节拍声'),
               value: c.metronomeOn.value,
               onChanged: (v) => c.setClick(sound: v),
             ),
-            const SizedBox(height: 8),
             ShadSwitch(
               label: const Text('节拍灯闪光'),
               value: c.flashOn,
@@ -314,56 +496,207 @@ class AudioStatusBar extends StatelessWidget {
             ),
           ],
         ),
-      ),
-      const SizedBox(height: 12),
-      _pair(
-        ShadSwitch(
-          label: const Text('随机空拍'),
-          value: c.randomSilenceOn,
-          onChanged: (v) => c.setClick(randomSilence: v),
+        _sectionDivider,
+        _pair(
+          Row(
+            children: [
+              Expanded(
+                child: RhythmNumberField(
+                  label: 'BPM',
+                  value: settings.bpm,
+                  min: 40,
+                  max: 220,
+                  enabled: !locked,
+                  style: const TextStyle(
+                    fontSize: 30,
+                    fontWeight: FontWeight.w600,
+                  ),
+                  onChanged: (v) => c.updateMetronome(bpm: v),
+                ),
+              ),
+              const SizedBox(width: 4),
+              OutlinedButton(
+                onPressed: locked ? null : tapTempo,
+                style: OutlinedButton.styleFrom(
+                  shape: const CircleBorder(),
+                  padding: EdgeInsets.zero,
+                  minimumSize: const Size.square(44),
+                ),
+                child: const Text('TAP'),
+              ),
+            ],
+          ),
+          Row(
+            children: [
+              Expanded(
+                child: _choice<Subdivision>(
+                  '分割',
+                  settings.subdivision,
+                  Subdivision.values,
+                  (v) => v.label,
+                  locked ? null : (v) => c.updateMetronome(subdivision: v),
+                ),
+              ),
+              const SizedBox(width: 8),
+              _metronomeToggle(context, large: true),
+            ],
+          ),
         ),
-        _integerField(
-          '最大连续空拍',
-          c.maxSilentBeats,
-          List.generate(AudioController.maxAllowedSilentBeats, (i) => i + 1),
-          c.randomSilenceOn ? (v) => c.setClick(silentBeatLimit: v) : null,
+        const SizedBox(height: 18),
+        Row(
+          key: const ValueKey('metronome-beats'),
+          mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+          children: [
+            for (var beat = 0; beat < clock.beatsPerBar; beat++)
+              Icon(
+                Icons.circle,
+                size: beat == 0 ? 18 : 14,
+                color: c.beatLit && c.beatIndex == beat
+                    ? RhythmColors.accent
+                    : RhythmColors.border,
+              ),
+          ],
         ),
-      ),
-      _sectionDivider,
-      _pair(
-        RhythmNumberField(
-          label: 'BPM',
-          value: settings.bpm,
-          min: 40,
-          max: 220,
-          enabled: !locked,
-          style: const TextStyle(fontSize: 30, fontWeight: FontWeight.w600),
-          onChanged: (v) => c.updateMetronome(bpm: v),
+        const SizedBox(height: 8),
+      ],
+    );
+  }
+
+  Widget _advancedMetronomeControls(MetronomeSettings settings) {
+    final c = controller;
+    final rule = c.training;
+    final locked = c.settingsLocked;
+    final ramp = rule.mode == TrainingMode.ramp;
+    final free = rule.mode == TrainingMode.free;
+    final duration = '${rule.amount} ${rule.unit.suffix}';
+    final error = rule.validationError(settings.bpm);
+    final summary = [
+      if (ramp) '每 $duration +${rule.step} BPM，至 ${rule.target} BPM',
+      if (rule.mode == TrainingMode.stop)
+        rule.unit == TrainingUnit.time
+            ? '$duration 到点后收完小节'
+            : '练满 $duration 后结束',
+      if (c.randomSilenceOn) '随机空拍',
+    ].join(' · ');
+    final plan = ramp
+        ? rule.plan(settings, settings.beatDurationMs * settings.beatsPerBar)
+        : null;
+    final speeds = [
+      settings.bpm,
+      ...?plan?.settings.tempoChanges.map((change) => change.bpm),
+    ].map((bpm) => bpm.toStringAsFixed(bpm % 1 == 0 ? 0 : 1)).toList();
+    final speedPreview = speeds.length <= 6
+        ? speeds.join(' → ')
+        : '${speeds.take(3).join(' → ')} → … → ${speeds.last}';
+
+    Widget number(
+      String label,
+      int value,
+      int min,
+      int max,
+      String unit,
+      ValueChanged<int> change, {
+      Key? key,
+    }) => RhythmNumberField(
+      key: key,
+      label: label,
+      value: value.toDouble(),
+      min: min.toDouble(),
+      max: max.toDouble(),
+      unit: unit,
+      enabled: !locked,
+      integerOnly: true,
+      onChanged: (v) => change(v.toInt()),
+    );
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        const Text('高级设置', style: TextStyle(fontWeight: FontWeight.w600)),
+        if (summary.isNotEmpty) Text(summary, style: _labelStyle),
+        const SizedBox(height: 8),
+        _choice<TrainingMode>(
+          '训练模式',
+          rule.mode,
+          TrainingMode.values,
+          (mode) => mode.label,
+          locked ? null : (mode) => c.updateTraining(rule.copyWith(mode: mode)),
         ),
-        _choice<Subdivision>(
-          '分割',
-          settings.subdivision,
-          Subdivision.values,
-          (v) => v.label,
-          locked ? null : (v) => c.updateMetronome(subdivision: v),
+        if (!free) ...[
+          const SizedBox(height: 12),
+          _pair(
+            _choice<TrainingUnit>(
+              '计量方式',
+              rule.unit,
+              TrainingUnit.values,
+              (unit) => unit.label,
+              locked
+                  ? null
+                  : (unit) => c.updateTraining(rule.copyWith(unit: unit)),
+            ),
+            number(
+              ramp ? '每档练习量' : '练习总量',
+              rule.amount,
+              1,
+              rule.unit == TrainingUnit.time ? 3600 : 999,
+              rule.unit.suffix,
+              (value) => c.updateTraining(rule.copyWith(amount: value)),
+              key: ValueKey(rule.unit),
+            ),
+          ),
+          if (ramp) ...[
+            const SizedBox(height: 12),
+            _pair(
+              number(
+                '每次增加',
+                rule.step,
+                1,
+                180,
+                'BPM',
+                (value) => c.updateTraining(rule.copyWith(step: value)),
+              ),
+              number(
+                '目标速度',
+                rule.target,
+                40,
+                220,
+                'BPM',
+                (value) => c.updateTraining(rule.copyWith(target: value)),
+              ),
+            ),
+          ],
+          const SizedBox(height: 8),
+          Text(
+            error ??
+                (ramp
+                    ? '$speedPreview BPM\n达到目标后再练 $duration 并结束。'
+                          '${rule.unit == TrainingUnit.time ? ' 每档到点后，完成当前小节再换速或结束。' : ''}'
+                    : '从正式练习开始计量，练满 $duration 后'
+                          '${rule.unit == TrainingUnit.time ? '完成当前小节再' : ''}结束。'),
+            style: error == null
+                ? _labelStyle
+                : _labelStyle.copyWith(color: RhythmColors.danger),
+          ),
+        ],
+        _sectionDivider,
+        _pair(
+          ShadSwitch(
+            label: const Text('随机空拍'),
+            value: c.randomSilenceOn,
+            enabled: !locked,
+            onChanged: (v) => c.setClick(randomSilence: v),
+          ),
+          _integerField(
+            '最大连续空拍',
+            c.maxSilentBeats,
+            List.generate(AudioController.maxAllowedSilentBeats, (i) => i + 1),
+            !locked && c.randomSilenceOn
+                ? (v) => c.setClick(silentBeatLimit: v)
+                : null,
+          ),
         ),
-      ),
-      const SizedBox(height: 12),
-      _pair(
-        _integerField(
-          '每小节拍数',
-          settings.beatsPerBar,
-          [2, 3, 4, 5, 6, 7],
-          locked ? null : (v) => c.updateMetronome(beatsPerBar: v),
-        ),
-        _integerField(
-          '拍号分母',
-          settings.beatUnit,
-          [2, 4, 8],
-          locked ? null : (v) => c.updateMetronome(beatUnit: v),
-        ),
-      ),
-    ];
+      ],
+    );
   }
 
   static const _labelStyle = TextStyle(fontSize: 12, color: RhythmColors.muted);
@@ -432,73 +765,55 @@ class AudioStatusBar extends StatelessWidget {
     ],
   );
 
-  Future<void> _showTiming(BuildContext context) async {
+  List<Widget> _timingControls(BuildContext context) {
     final c = controller;
     final settings = c.metronome.value;
     final form = GlobalKey<ShadFormState>();
     var tolerance = settings.toleranceMs;
     var offset = settings.calibrationMs;
-    final calibrate = await showRhythmDialog<bool>(
-      context: context,
-      builder: (context) {
-        void apply() {
-          if (c.settingsLocked || !form.currentState!.validate()) return;
-          form.currentState!.save();
-          c.updateMetronome(toleranceMs: tolerance, calibrationMs: offset);
-          Navigator.pop(context, false);
-        }
+    void apply() {
+      if (c.settingsLocked || !form.currentState!.validate()) return;
+      form.currentState!.save();
+      c.updateMetronome(toleranceMs: tolerance, calibrationMs: offset);
+    }
 
-        return ShadDialog(
-          title: const Text('时序设置'),
-          actions: [
-            ShadButton.ghost(
-              onPressed: () => Navigator.pop(context),
-              child: const Text('取消'),
+    return [
+      ShadForm(
+        key: form,
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            _timingField(
+              'tolerance',
+              '判定精度',
+              tolerance,
+              2,
+              MetronomeSettings.maxToleranceMs,
+              (value) => tolerance = value,
+              apply,
+            ),
+            const SizedBox(height: 12),
+            _timingField(
+              'offset',
+              '延迟补偿',
+              offset,
+              -250,
+              250,
+              (value) => offset = value,
+              apply,
+            ),
+            _sectionDivider,
+            ShadButton.outline(
+              enabled: c.transport != null && !c.settingsLocked,
+              onPressed: () => Navigator.pop(context, true),
+              leading: const Icon(LucideIcons.timer, size: 15),
+              child: const Text('延迟校准'),
             ),
             ShadButton(onPressed: apply, child: const Text('应用')),
           ],
-          child: SizedBox(
-            width: 360,
-            child: ShadForm(
-              key: form,
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  _timingField(
-                    'tolerance',
-                    '判定精度',
-                    tolerance,
-                    2,
-                    MetronomeSettings.maxToleranceMs,
-                    (value) => tolerance = value,
-                    apply,
-                  ),
-                  const SizedBox(height: 12),
-                  _timingField(
-                    'offset',
-                    '延迟补偿',
-                    offset,
-                    -250,
-                    250,
-                    (value) => offset = value,
-                    apply,
-                  ),
-                  _sectionDivider,
-                  ShadButton.outline(
-                    enabled: c.transport != null && !c.settingsLocked,
-                    onPressed: () => Navigator.pop(context, true),
-                    leading: const Icon(LucideIcons.timer, size: 15),
-                    child: const Text('延迟校准'),
-                  ),
-                ],
-              ),
-            ),
-          ),
-        );
-      },
-    );
-    if (calibrate == true && context.mounted) onCalibrate();
+        ),
+      ),
+    ];
   }
 
   Widget _timingField(
@@ -539,83 +854,6 @@ class AudioStatusBar extends StatelessWidget {
       commitOnSubmit: commitOnSubmit,
       unit: unit,
       onChanged: change == null ? null : (v) => change(v.toInt()),
-    );
-  }
-
-  Widget _item(
-    BuildContext context,
-    String id,
-    IconData icon,
-    String title,
-    String value,
-    List<Widget> Function(_ApplySetting apply) content, {
-    bool locksWithDevice = true,
-    double width = 360,
-  }) {
-    final c = controller;
-    return _AudioStatusItem(
-      key: ValueKey(id),
-      icon: icon,
-      title: title,
-      value: value,
-      onPressed: !locksWithDevice || !c.deviceLocked
-          ? () {
-              var applying = false;
-              showRhythmDialog<void>(
-                context: context,
-                builder: (context) => StatefulBuilder(
-                  builder: (context, setState) => AnimatedBuilder(
-                    animation: Listenable.merge([
-                      c,
-                      c.devices,
-                      c.selectedDevice,
-                      c.isBusy,
-                      c.isCapturing,
-                    ]),
-                    builder: (context, _) => ShadDialog(
-                      title: Text('$title设置'),
-                      actions: [
-                        ShadButton.ghost(
-                          enabled: !applying,
-                          onPressed: applying
-                              ? null
-                              : () => Navigator.pop(context),
-                          child: const Text('完成'),
-                        ),
-                      ],
-                      child: SizedBox(
-                        width: width,
-                        child: SingleChildScrollView(
-                          child: AbsorbPointer(
-                            absorbing:
-                                applying || (locksWithDevice && c.deviceLocked),
-                            child: Column(
-                              mainAxisSize: MainAxisSize.min,
-                              crossAxisAlignment: CrossAxisAlignment.stretch,
-                              children: content((action) async {
-                                if (applying ||
-                                    (locksWithDevice && c.deviceLocked)) {
-                                  return;
-                                }
-                                setState(() => applying = true);
-                                try {
-                                  await action();
-                                } finally {
-                                  if (context.mounted) {
-                                    setState(() => applying = false);
-                                  }
-                                }
-                              }),
-                            ),
-                          ),
-                        ),
-                      ),
-                    ),
-                  ),
-                ),
-              );
-            }
-          : null,
     );
   }
 
@@ -662,8 +900,8 @@ class _AudioStatusItem extends StatelessWidget {
     builder: (_) => Text('$title · $value'),
     child: ShadButton.ghost(
       size: ShadButtonSize.sm,
-      height: 28,
-      padding: const EdgeInsets.symmetric(horizontal: 7),
+      height: 26,
+      padding: const EdgeInsets.symmetric(horizontal: 5),
       gap: 4,
       enabled: onPressed != null,
       onPressed: onPressed,
@@ -681,7 +919,7 @@ class _AudioStatusItem extends StatelessWidget {
   );
 }
 
-class _LevelMeter extends StatelessWidget {
+class _LevelMeter extends StatefulWidget {
   const _LevelMeter({
     required this.label,
     required this.level,
@@ -689,43 +927,138 @@ class _LevelMeter extends StatelessWidget {
   });
 
   final String label;
-  final ValueListenable<double> level;
+  final ValueListenable<double>? level;
   final bool compact;
 
   @override
-  Widget build(BuildContext context) => ValueListenableBuilder<double>(
-    valueListenable: level,
-    builder: (context, value, _) {
-      final db = value > 0
-          ? 20 * math.log(value) / math.ln10
-          : double.negativeInfinity;
-      final text = db.isFinite ? '${db.toStringAsFixed(1)} dBFS' : '−∞ dBFS';
-      return Padding(
-        padding: const EdgeInsets.symmetric(vertical: 4),
-        child: Row(
-          children: [
-            Text(label, style: compact ? const TextStyle(fontSize: 12) : null),
-            const SizedBox(width: 8),
-            Expanded(
-              child: ShadProgress(
-                value: ((db + 90) / 90).clamp(0.0, 1.0),
-                color: value > .95 ? RhythmColors.danger : null,
-              ),
-            ),
-            const SizedBox(width: 8),
-            SizedBox(
-              width: 82,
-              child: Text(
-                text,
-                textAlign: TextAlign.end,
-                style: compact ? const TextStyle(fontSize: 12) : null,
-              ),
-            ),
-          ],
+  State<_LevelMeter> createState() => _LevelMeterState();
+}
+
+class _LevelMeterState extends State<_LevelMeter>
+    with SingleTickerProviderStateMixin {
+  static const _holdDuration = Duration(seconds: 3);
+  static const _fullScaleReleaseMs = 2500;
+  static const _minimumSilenceReleaseMs = 650;
+
+  late final _bar = AnimationController(vsync: this);
+  Timer? _hold;
+  double _peak = 0;
+
+  double get _sample => widget.level?.value ?? 0;
+  double _db(double sample) =>
+      sample > 0 ? 20 * math.log(sample) / math.ln10 : double.negativeInfinity;
+  double _position(double sample) => ((_db(sample) + 90) / 90).clamp(0, 1);
+
+  @override
+  void initState() {
+    super.initState();
+    widget.level?.addListener(_updateLevel);
+    _updateLevel();
+  }
+
+  @override
+  void didUpdateWidget(covariant _LevelMeter oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.level == widget.level) return;
+    oldWidget.level?.removeListener(_updateLevel);
+    widget.level?.addListener(_updateLevel);
+    _hold?.cancel();
+    _hold = null;
+    _peak = 0;
+    _bar.value = 0;
+    _updateLevel();
+  }
+
+  void _updateLevel() {
+    final sample = _sample;
+    final position = _position(sample);
+    if (position >= _bar.value) {
+      _bar.value = position;
+    } else {
+      final releaseMs = ((_bar.value - position) * _fullScaleReleaseMs).ceil();
+      _bar.animateTo(
+        position,
+        duration: Duration(
+          milliseconds: position == 0
+              ? math.max(_minimumSilenceReleaseMs, releaseMs)
+              : releaseMs,
         ),
       );
-    },
-  );
+    }
+    if (sample > 0 && sample >= _peak) {
+      setState(() => _peak = sample);
+      _hold?.cancel();
+      _hold = null;
+    }
+    if (_peak > 0) {
+      _hold ??= Timer(_holdDuration, () {
+        _hold = null;
+        setState(() => _peak = _sample);
+      });
+    }
+  }
+
+  @override
+  void dispose() {
+    _hold?.cancel();
+    widget.level?.removeListener(_updateLevel);
+    _bar.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final style = widget.compact
+        ? const TextStyle(fontSize: 11, height: 1.15)
+        : null;
+    final peakDb = _db(_peak);
+    final text = widget.level == null
+        ? '— dBFS'
+        : peakDb.isFinite
+        ? '${peakDb.toStringAsFixed(1)} dBFS'
+        : '−∞ dBFS';
+    return Padding(
+      padding: EdgeInsets.symmetric(vertical: widget.compact ? 1 : 4),
+      child: Row(
+        children: [
+          Text(widget.label, style: style),
+          SizedBox(width: widget.compact ? 5 : 8),
+          Expanded(
+            child: AnimatedBuilder(
+              animation: _bar,
+              builder: (context, _) => Stack(
+                alignment: Alignment.centerLeft,
+                children: [
+                  ShadProgress(
+                    key: ValueKey('${widget.label}-level-bar'),
+                    value: _bar.value,
+                    minHeight: widget.compact ? 4 : null,
+                    color: _bar.value > .995 ? RhythmColors.danger : null,
+                  ),
+                  if (_peak > 0)
+                    Align(
+                      alignment: Alignment(_position(_peak) * 2 - 1, 0),
+                      child: Container(
+                        width: 2,
+                        height: widget.compact ? 7 : 10,
+                        color: _peak >= 1
+                            ? RhythmColors.danger
+                            : RhythmColors.ink,
+                      ),
+                    ),
+                ],
+              ),
+            ),
+          ),
+          SizedBox(width: widget.compact ? 5 : 8),
+          SizedBox(
+            width: widget.compact ? 72 : 82,
+            child: Text(text, textAlign: TextAlign.end, style: style),
+          ),
+        ],
+      ),
+    );
+  }
 }
 
 class _GateKnob extends StatelessWidget {

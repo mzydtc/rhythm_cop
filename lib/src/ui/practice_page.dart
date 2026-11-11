@@ -1,426 +1,1040 @@
-import 'package:fl_chart/fl_chart.dart';
 import 'package:flutter/material.dart';
 
+import '../models/practice_plan.dart';
 import '../services/audio_controller.dart';
+import '../services/global_practice_data.dart';
 import '../services/practice_log.dart';
+import 'global_practice_statistics.dart';
+import 'practice_schedule.dart';
+
+import 'practice_history.dart';
+import 'practice_tree.dart';
 import 'rhythm_theme.dart';
+import 'practice_score.dart';
+import 'practice_plan_dialog.dart';
+
+typedef PracticeLaunch = ({
+  PracticeProject project,
+  PracticeItem? item,
+  PracticePlan? plan,
+});
 
 class PracticePage extends StatefulWidget {
-  const PracticePage({super.key, required this.controller});
+  const PracticePage({
+    super.key,
+    required this.controller,
+    required this.onStart,
+    required this.onLibraryChanged,
+    required this.onSelection,
+    required this.onItemsMoved,
+  });
 
   final AudioController controller;
+  final ValueChanged<List<PracticeLaunch>> onStart;
+  final VoidCallback onLibraryChanged;
+  final void Function(List<PracticeItemDrag>, PracticeProject) onItemsMoved;
+  final void Function(PracticeProject?, PracticeItem?) onSelection;
 
   @override
-  State<PracticePage> createState() => _PracticePageState();
+  State<PracticePage> createState() => PracticePageState();
 }
 
-class _PracticePageState extends State<PracticePage> {
-  PracticeLog get _log => widget.controller.practiceLog;
-  late Future<List<PracticeProject>> _projects = _log.projects();
-  PracticeProject? _viewed;
-  Future<List<PracticeSession>>? _sessions;
-  bool _saving = false;
-  String? _saveError;
+typedef _PracticeData = ({
+  List<PracticeSession> sessions,
+  PracticeAgenda agenda,
+  List<PracticeItem> items,
+  Map<String, PracticeAgenda> itemAgendas,
+});
 
-  void _view(PracticeProject project) {
-    _viewed = project;
-    _sessions = _log.sessions(project);
+class PracticePageState extends State<PracticePage> {
+  AudioController get _controller => widget.controller;
+  PracticeLog get _log => _controller.practiceLog;
+  late PracticeProject? _project = _controller.practiceProject;
+  late PracticeItem? _item = _controller.practiceItem;
+  late Future<_PracticeData>? _data = _load();
+  ({
+    Future<List<GlobalPracticeEntry>> entries,
+    PracticeProject? project,
+    PracticeItem? item,
+  })?
+  _statistics;
+  Future<Map<PracticeProject, List<PracticeItem>>>? _overview;
+  PracticeLocation? _overviewLocation;
+  bool _saving = false;
+  bool _information = true;
+  bool _showSchedule = false;
+  DateTime _scheduleDate = DateUtils.dateOnly(DateTime.now());
+  late Future<List<PracticeScheduleEntry>> _schedule = _log.schedule(
+    _scheduleDate,
+  );
+  DateTime _day = DateUtils.dateOnly(DateTime.now());
+  String? _error;
+  Future<_PracticeData>? _load() {
+    final project = _project;
+    return project == null ? null : _loadScope(project, _item);
   }
 
-  Future<void> _edit([PracticeProject? project]) async {
-    final form = GlobalKey<FormState>();
-    var name = project?.name ?? '';
-    var current = project?.currentBpm ?? 80;
-    var target = project?.targetBpm ?? 100;
-
-    Widget bpm(String label, int initial, ValueChanged<int> save) =>
-        TextFormField(
-          initialValue: '$initial',
-          decoration: InputDecoration(labelText: label, suffixText: 'BPM'),
-          keyboardType: TextInputType.number,
-          validator: (value) {
-            final speed = int.tryParse(value?.trim() ?? '');
-            return speed == null || speed <= 0 || speed > 999
-                ? '请输入 1–999 的整数'
-                : null;
-          },
-          onSaved: (value) => save(int.parse(value!.trim())),
-        );
-
-    final confirmed = await showDialog<bool>(
-      context: context,
-      builder: (context) => AlertDialog(
-        title: Text(project == null ? '新建练习项目' : '编辑练习项目'),
-        content: SingleChildScrollView(
-          child: SizedBox(
-            width: 360,
-            child: Form(
-              key: form,
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  TextFormField(
-                    initialValue: name,
-                    autofocus: true,
-                    maxLength: 60,
-                    decoration: const InputDecoration(
-                      labelText: '项目名称',
-                      hintText: '例如 Legato 练习 A',
-                    ),
-                    validator: (value) =>
-                        (value?.trim() ?? '').isEmpty ? '请输入项目名称' : null,
-                    onSaved: (value) => name = value!.trim(),
-                  ),
-                  bpm('当前机能速度', current, (value) => current = value),
-                  bpm('目标速度', target, (value) => target = value),
-                ],
-              ),
-            ),
-          ),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(context),
-            child: const Text('取消'),
-          ),
-          FilledButton(
-            onPressed: () {
-              if (!form.currentState!.validate()) return;
-              form.currentState!.save();
-              Navigator.pop(context, true);
-            },
-            child: const Text('保存项目'),
-          ),
-        ],
-      ),
+  Future<_PracticeData> _loadScope(
+    PracticeProject project,
+    PracticeItem? item,
+  ) async {
+    final sessions = await _log.sessions(project);
+    final items = await _log.items(project);
+    return (
+      sessions: item == null
+          ? sessions
+          : sessions.where((s) => s.itemId == item.id).toList(),
+      agenda: await _log.agenda(project, item),
+      items: items,
+      itemAgendas: {
+        if (item == null)
+          for (final child in items)
+            if (!child.state.deleted)
+              child.id: await _log.agenda(project, child),
+      },
     );
-    if (confirmed != true || !mounted) return;
+  }
+
+  void showScope(PracticeProject project, PracticeItem? item, {DateTime? day}) {
+    final data = _loadScope(project, item);
+    setState(() {
+      _project = project;
+      _item = item;
+      _data = data;
+      _overview = null;
+      _statistics = null;
+      _showSchedule = false;
+      _information = true;
+      _error = null;
+      _day = day ?? DateUtils.dateOnly(DateTime.now());
+    });
+    widget.onSelection(project, item);
+  }
+
+  void showOverview(
+    Future<Map<PracticeProject, List<PracticeItem>>> projects,
+    PracticeLocation? location,
+  ) {
+    setState(() {
+      _overview = projects;
+      _overviewLocation = location;
+      _project = null;
+      _item = null;
+      _data = null;
+      _statistics = null;
+      _showSchedule = false;
+      _error = null;
+    });
+  }
+
+  void showStatistics() => _showStatistics(
+    _project ?? _controller.practiceProject,
+    _project == null ? _controller.practiceItem : _item,
+  );
+
+  void showScopeStatistics(PracticeProject? project, PracticeItem? item) =>
+      _showStatistics(project, item);
+
+  void _showStatistics(PracticeProject? project, PracticeItem? item) {
+    final entries = loadGlobalPracticeEntries(
+      _log,
+      project: project,
+      item: item,
+    );
+    setState(() {
+      _statistics = (entries: entries, project: project, item: item);
+      if (project != null) {
+        _project = project;
+        _item = item;
+      }
+    });
+  }
+
+  void showSchedule(DateTime date) {
+    final schedule = _log.schedule(date);
+    setState(() {
+      _error = null;
+      _overview = null;
+      _statistics = null;
+      _schedule = schedule;
+      _scheduleDate = date;
+      _showSchedule = true;
+    });
+  }
+
+  void showHistory() {
+    final project = _project ?? _controller.practiceProject;
+    if (project != null) {
+      showScope(project, _project == null ? _controller.practiceItem : _item);
+    }
+    setState(() {
+      _statistics = null;
+      _showSchedule = false;
+      _information = false;
+    });
+  }
+
+  void _reloadScope() {
+    if (!mounted) return;
+    final data = _load();
+    setState(() {
+      _data = data;
+    });
+  }
+
+  Future<void> _save(Future<void> Function() action) async {
+    if (_saving) return;
     setState(() {
       _saving = true;
-      _saveError = null;
+      _error = null;
     });
     try {
-      final saved = await _log.saveProject(
-        project: project,
-        name: name,
-        currentBpm: current,
-        targetBpm: target,
-      );
-      if (!mounted) return;
-      if (project == null ||
-          widget.controller.practiceProject?.id == saved.id) {
-        widget.controller.selectPracticeProject(saved);
-      }
-      setState(() {
-        _projects = _log.projects();
-        _view(saved);
-      });
+      await action();
+      if (mounted) widget.onLibraryChanged();
     } catch (error) {
-      if (mounted) setState(() => _saveError = '项目保存失败：$error');
+      if (mounted) setState(() => _error = '操作失败：$error');
     } finally {
       if (mounted) setState(() => _saving = false);
     }
   }
 
-  @override
-  Widget build(BuildContext context) => Scaffold(
-    backgroundColor: RhythmColors.canvas,
-    appBar: AppBar(
-      title: const Text('练习项目与统计'),
-      actions: [
-        TextButton.icon(
-          onPressed: _saving ? null : () => _edit(),
-          icon: const Icon(Icons.add),
-          label: const Text('新建项目'),
-        ),
-        const SizedBox(width: 12),
-      ],
-    ),
-    body: FutureBuilder(
-      future: _projects,
-      builder: (context, snapshot) {
-        if (snapshot.hasError) {
-          return Center(child: Text('无法读取项目：${snapshot.error}'));
+  Future<void> _editProject([
+    PracticeProject? project,
+    bool nameOnly = false,
+  ]) async {
+    var name = project?.name ?? '';
+    final confirmed = await _showForm(
+      project == null
+          ? '新建练习项目'
+          : nameOnly
+          ? '重命名项目'
+          : '编辑练习项目',
+      [_nameField('项目名称', name, (value) => name = value)],
+    );
+    if (!confirmed || !mounted) return;
+    await _save(() async {
+      final saved = await _log.saveProject(
+        project: project,
+        name: name,
+        currentBpm: project?.currentBpm ?? 80,
+        targetBpm: project?.targetBpm ?? 100,
+      );
+      if (!mounted) return;
+      if (_controller.practiceProject?.id == saved.id) {
+        _controller.selectPracticeProject(
+          saved,
+          item: _controller.practiceItem,
+        );
+      }
+      showScope(saved, null);
+    });
+  }
+
+  Future<void> moveItem(
+    PracticeItemDrag source,
+    PracticeProject destination,
+    PracticeItem? target,
+  ) async {
+    if (_saving || _controller.settingsLocked) return;
+    final groupWith = destination.hasProjectLabel ? null : target;
+    if (groupWith == null && source.project.id == destination.id) return;
+    await _save(() async {
+      final entries = [
+        source,
+        if (groupWith != null) (project: destination, item: groupWith),
+      ];
+      var targetProject = destination;
+      if (groupWith != null) {
+        var name = groupWith.name;
+        final confirmed = await _showForm('将两个条目归入新项目', [
+          _nameField('项目名称', name, (value) => name = value),
+        ]);
+        if (!confirmed || !mounted || _controller.settingsLocked) return;
+        targetProject = await _log.saveProject(
+          name: name,
+          currentBpm: 80,
+          targetBpm: 100,
+        );
+      }
+      try {
+        await _log.moveItems(entries, targetProject);
+      } catch (_) {
+        if (groupWith != null) {
+          await _log.saveProject(
+            project: targetProject,
+            name: targetProject.name,
+            currentBpm: targetProject.currentBpm,
+            targetBpm: targetProject.targetBpm,
+            state: targetProject.state.copyWith(deleted: true),
+          );
         }
-        final projects = snapshot.data;
-        if (projects == null) {
-          return const Center(child: CircularProgressIndicator());
+        rethrow;
+      }
+      if (!mounted) return;
+      for (final entry in entries) {
+        if (_controller.practiceProject?.id == entry.project.id &&
+            _controller.practiceItem?.id == entry.item.id) {
+          _controller.selectPracticeProject(targetProject, item: entry.item);
         }
-        final active = widget.controller.practiceProject;
-        final project =
-            _viewed ??
-            projects.where((item) => item.id == active?.id).firstOrNull ??
-            projects.firstOrNull;
-        if (project != null && _viewed == null) _view(project);
-        final isActive = project != null && project.id == active?.id;
-        return ListView(
-          padding: const EdgeInsets.all(20),
-          children: [
-            if (_saving) const LinearProgressIndicator(),
-            if (_saveError case final error?)
-              Text(error, style: const TextStyle(color: RhythmColors.danger)),
-            if (project == null)
-              const Text('创建练习项目后，选中它即可记录实时练习并查看进展。')
-            else ...[
-              Wrap(
-                spacing: 12,
-                runSpacing: 8,
-                crossAxisAlignment: WrapCrossAlignment.center,
-                children: [
-                  DropdownMenu<String>(
-                    key: ValueKey(project.id),
-                    width: 260,
-                    label: const Text('查看项目'),
-                    initialSelection: project.id,
-                    enabled: !_saving,
-                    dropdownMenuEntries: [
-                      for (final item in projects)
-                        DropdownMenuEntry(value: item.id, label: item.name),
-                    ],
-                    onSelected: (id) {
-                      if (id == null) return;
-                      setState(
-                        () => _view(projects.firstWhere((p) => p.id == id)),
-                      );
-                    },
-                  ),
-                  FilledButton.tonal(
-                    onPressed: _saving
-                        ? null
-                        : () => setState(() {
-                            widget.controller.selectPracticeProject(
-                              isActive ? null : project,
-                            );
-                          }),
-                    child: Text(isActive ? '取消练习关联' : '设为当前练习'),
-                  ),
-                  OutlinedButton(
-                    onPressed: _saving ? null : () => _edit(project),
-                    child: const Text('编辑项目'),
-                  ),
-                ],
+      }
+      widget.onItemsMoved(entries, targetProject);
+      showScope(targetProject, source.item);
+      widget.onLibraryChanged();
+      final previousProjects = {
+        for (final entry in entries)
+          if (entry.project.hasProjectLabel &&
+              entry.project.id != targetProject.id)
+            entry.project.id: entry.project,
+      };
+      for (final project in previousProjects.values) {
+        if ((await _log.items(project)).any((item) => !item.state.deleted) ||
+            !mounted) {
+          continue;
+        }
+        final remove = await showDialog<bool>(
+          context: context,
+          builder: (context) => AlertDialog(
+            title: const Text('移除空项目？'),
+            content: Text('「${project.name}」已没有条目，是否移到回收站？'),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(context, false),
+                child: const Text('保留项目'),
               ),
-              const SizedBox(height: 12),
-              Text('当前练习项目：${active?.name ?? '未选择'}'),
-              Text(
-                '当前机能 ${project.currentBpm} BPM  ·  目标 ${project.targetBpm} BPM',
-              ),
-              const Text('实时练习结束后自动记录到当前项目。模拟输入与导入音频不计入。'),
-              const SizedBox(height: 16),
-              FutureBuilder(
-                key: ValueKey(project.id),
-                future: _sessions,
-                builder: (context, snapshot) {
-                  if (snapshot.hasError) {
-                    return Text('无法读取练习统计：${snapshot.error}');
-                  }
-                  final sessions = snapshot.data;
-                  if (sessions == null) return const LinearProgressIndicator();
-                  if (sessions.isEmpty) return const Text('这个项目还没有练习记录。');
-                  return _PracticeDashboard(sessions: sessions);
-                },
+              FilledButton(
+                onPressed: () => Navigator.pop(context, true),
+                child: const Text('移到回收站'),
               ),
             ],
-          ],
+          ),
         );
-      },
-    ),
-  );
-}
+        if (remove != true) continue;
+        if ((await _log.items(project)).any((item) => !item.state.deleted)) {
+          continue;
+        }
+        await _log.saveProject(
+          project: project,
+          name: project.name,
+          currentBpm: project.currentBpm,
+          targetBpm: project.targetBpm,
+          state: project.state.copyWith(deleted: true),
+        );
+        if (_controller.practiceProject?.id == project.id) {
+          _controller.selectPracticeProject(null);
+        }
+      }
+    });
+  }
 
-class _PracticeDashboard extends StatelessWidget {
-  const _PracticeDashboard({required this.sessions});
+  Future<void> manage(
+    PracticeTreeAction action,
+    PracticeProject? project,
+    PracticeItem? item,
+  ) async {
+    if (_saving) return;
+    if (action == PracticeTreeAction.addProject) {
+      await _editProject();
+      return;
+    }
+    if (action == PracticeTreeAction.addStandalone) {
+      await _editItem(standalonePractice);
+      return;
+    }
+    if (project == null) return;
+    if (project.isQuickStart) return;
+    if (action == PracticeTreeAction.removeFromProject && item != null) {
+      await moveItem((project: project, item: item), standalonePractice, null);
+      return;
+    }
+    if (action == PracticeTreeAction.addItem) {
+      await _editItem(project);
+      return;
+    }
+    if (action == PracticeTreeAction.rename) {
+      if (item == null) {
+        await _editProject(project, true);
+      } else {
+        await _editItem(project, item);
+      }
+      return;
+    }
+    if (action == PracticeTreeAction.purge) {
+      final confirmed = await showDialog<bool>(
+        context: context,
+        builder: (context) => AlertDialog(
+          title: const Text('彻底删除？'),
+          content: Text('将永久删除「${item?.name ?? project.name}」及其计划、练习记录和打卡。'),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(context),
+              child: const Text('取消'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(context, true),
+              child: const Text('彻底删除'),
+            ),
+          ],
+        ),
+      );
+      if (confirmed != true || !mounted) return;
+      await _save(() async {
+        await _log.purge(project, item);
+        if (!mounted) return;
+        if (item != null && project.hasProjectLabel) {
+          showScope(project, null);
+        } else {
+          setState(() {
+            _project = null;
+            _item = null;
+            _data = null;
+            _showSchedule = false;
+          });
+          widget.onSelection(null, null);
+        }
+      });
+      return;
+    }
+    final state = item?.state ?? project.state;
+    final next = switch (action) {
+      PracticeTreeAction.pin => state.copyWith(pinned: !state.pinned),
+      PracticeTreeAction.archive => state.copyWith(archived: true),
+      PracticeTreeAction.trash => state.copyWith(deleted: true),
+      PracticeTreeAction.restore =>
+        state.deleted
+            ? state.copyWith(deleted: false)
+            : state.copyWith(archived: false),
+      _ => state,
+    };
+    await _save(() async {
+      final updatedProject = item == null
+          ? await _log.saveProject(
+              project: project,
+              name: project.name,
+              currentBpm: project.currentBpm,
+              targetBpm: project.targetBpm,
+              state: next,
+            )
+          : project;
+      final updatedItem = item == null
+          ? null
+          : await _log.saveItem(project, item.name, item: item, state: next);
+      if (!mounted) return;
+      final selectedItem = _controller.practiceItem;
+      if (_controller.practiceProject?.id == project.id &&
+          (item == null || item.id == selectedItem?.id)) {
+        final active =
+            updatedProject.state.active && (updatedItem?.state.active ?? true);
+        _controller.selectPracticeProject(
+          active ? updatedProject : null,
+          item: item == null ? selectedItem : updatedItem,
+        );
+      }
+      showScope(updatedProject, updatedItem);
+    });
+  }
 
-  final List<PracticeSession> sessions;
+  void _startPlan(
+    PracticeProject project,
+    PracticeItem? item,
+    PracticePlan? plan,
+  ) {
+    widget.onStart([(project: project, item: item, plan: plan)]);
+  }
+
+  Future<void> _editItem(PracticeProject project, [PracticeItem? item]) async {
+    var name = item?.name ?? '';
+    final confirmed = await _showForm(item == null ? '新建练习条目' : '编辑练习条目', [
+      _nameField('条目名称', name, (value) => name = value),
+    ]);
+    if (!confirmed || !mounted) return;
+    await _save(() async {
+      final saved = await _log.saveItem(project, name, item: item);
+      if (!mounted) return;
+      if (_controller.practiceProject?.id == project.id &&
+          _controller.practiceItem?.id == saved.id) {
+        _controller.selectPracticeProject(project, item: saved);
+      }
+      showScope(project, saved);
+    });
+  }
+
+  Widget _nameField(String label, String initial, ValueChanged<String> save) =>
+      TextFormField(
+        initialValue: initial,
+        autofocus: true,
+        maxLength: 60,
+        decoration: InputDecoration(labelText: label),
+        validator: (value) => (value?.trim() ?? '').isEmpty ? '请输入名称' : null,
+        onSaved: (value) => save(value!.trim()),
+      );
+
+  Future<bool> _showForm(
+    String title,
+    List<Widget> fields, {
+    void Function(FormState)? beforeValidate,
+  }) async {
+    final key = GlobalKey<FormState>();
+    return await showDialog<bool>(
+          context: context,
+          builder: (context) => AlertDialog(
+            title: Text(title),
+            content: SingleChildScrollView(
+              child: SizedBox(
+                width: 360,
+                child: Form(
+                  key: key,
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: fields,
+                  ),
+                ),
+              ),
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(context),
+                child: const Text('取消'),
+              ),
+              FilledButton(
+                onPressed: () {
+                  final form = key.currentState!;
+                  beforeValidate?.call(form);
+                  if (!form.validate()) return;
+                  form.save();
+                  Navigator.pop(context, true);
+                },
+                child: const Text('保存'),
+              ),
+            ],
+          ),
+        ) ??
+        false;
+  }
 
   @override
   Widget build(BuildContext context) {
-    final recent = sessions.length > 30
-        ? sessions.sublist(sessions.length - 30)
-        : sessions;
-    final totalMs = sessions.fold(0.0, (sum, s) => sum + s.durationMs);
-    final bars = sessions.fold(0, (sum, s) => sum + s.bars);
-    double? rate(PracticeSession s, int Function(PracticeSession) count) {
-      final total = s.timing?.total ?? 0;
-      return total == 0 ? null : count(s) * 100 / total;
+    if (_statistics case final statistics?) {
+      final project = statistics.project;
+      final item = statistics.item;
+      return GlobalPracticeStatistics(
+        entries: statistics.entries,
+        scope: (project?.id, item?.id),
+        title: project == null
+            ? '全局统计'
+            : '${item?.name ?? project.name} · 统计分析',
+        onScopeDetails: project == null ? null : () => showScope(project, item),
+      );
     }
+    if (_overview case final projects?) return _overviewPage(projects);
+    return _information && !_showSchedule && _project != null
+        ? _informationPage()
+        : _content();
+  }
 
-    final charts = [
-      _TrendChart('速度 · BPM', recent, [
-        ('节拍器', RhythmColors.wave, (s) => s.settings.bpm),
-        ('当前机能', RhythmColors.waveSecondary, (s) => s.currentBpm.toDouble()),
-        ('目标', RhythmColors.warning, (s) => s.targetBpm.toDouble()),
-      ]),
-      _TrendChart('节奏 · %', recent, [
-        ('准时', RhythmColors.wave, (s) => rate(s, (s) => s.timing!.onTime)),
-        ('提前', RhythmColors.warning, (s) => rate(s, (s) => s.timing!.early)),
-        (
-          '滞后',
-          RhythmColors.waveSecondary,
-          (s) => rate(s, (s) => s.timing!.late),
-        ),
-      ], maxY: 100),
-      _TrendChart('练习时长 · 秒', recent, [
-        ('时长', RhythmColors.wave, (s) => s.durationMs / 1000),
-      ]),
-      _TrendChart('完整小节 · 个', recent, [
-        ('小节', RhythmColors.waveSecondary, (s) => s.bars.toDouble()),
-      ]),
-    ];
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        Text(
-          '累计 ${sessions.length} 次  ·  ${_duration(totalMs)}  ·  $bars 个完整小节',
-          style: Theme.of(context).textTheme.titleLarge,
-        ),
-        const Text('时长扣除预备拍，小节按经过的完整小节计算。节奏百分比基于检测到的击弦。'),
-        const SizedBox(height: 12),
-        Text('最近 ${recent.length} 次练习 · 从左到右按练习顺序排列'),
-        const SizedBox(height: 8),
-        LayoutBuilder(
-          builder: (context, constraints) {
-            final width = constraints.maxWidth;
-            return Wrap(
-              spacing: 12,
-              runSpacing: 12,
-              children: [
-                for (final chart in charts)
-                  SizedBox(
-                    width: width >= 760 ? (width - 12) / 2 : width,
-                    child: chart,
-                  ),
-              ],
-            );
-          },
-        ),
-        const SizedBox(height: 16),
-        Text('练习明细', style: Theme.of(context).textTheme.titleLarge),
-        for (final session in recent.reversed)
-          ListTile(
-            title: Text(
-              '${_date(session.endedAt)}  ·  ${_duration(session.durationMs)}  ·  ${session.bars} 小节',
-            ),
-            subtitle: Text(
-              '节拍器 ${session.settings.bpm.toStringAsFixed(0)} / 机能 ${session.currentBpm} / 目标 ${session.targetBpm} BPM'
-              '\n${session.settings.subdivision.label} · ${session.settings.beatsPerBar}/${session.settings.beatUnit} 拍 · ±${session.settings.toleranceMs.toStringAsFixed(0)} ms'
-              '\n${_timing(session)}',
-            ),
-          ),
-      ],
+  Widget _overviewPage(
+    Future<Map<PracticeProject, List<PracticeItem>>> projects,
+  ) => FutureBuilder(
+    future: projects,
+    builder: (context, snapshot) {
+      final entries = snapshot.data;
+      final rows = <Widget>[];
+      if (entries != null) {
+        for (final MapEntry(key: project, value: items) in entries.entries) {
+          if (project.hasProjectLabel) {
+            if (_overviewRow(project, null) case final row?) rows.add(row);
+          }
+          for (final item in items) {
+            if (_overviewRow(project, item) case final row?) rows.add(row);
+          }
+        }
+      }
+      return ListView(
+        key: ValueKey(_overviewLocation),
+        padding: const EdgeInsets.fromLTRB(20, 18, 20, 22),
+        children: [
+          Text(switch (_overviewLocation) {
+            null => '全部练习',
+            PracticeLocation.active => '使用中的练习',
+            PracticeLocation.archive => '已归档的练习',
+            PracticeLocation.trash => '回收站',
+          }, style: Theme.of(context).textTheme.headlineSmall),
+          if (_saving) const LinearProgressIndicator(),
+          if (_error case final error?)
+            Text(error, style: const TextStyle(color: RhythmColors.danger)),
+          if (snapshot.hasError)
+            const Text('无法读取练习项目')
+          else if (entries == null)
+            const LinearProgressIndicator()
+          else if (rows.isEmpty)
+            const Text('这里还没有练习项目或条目。')
+          else
+            ...rows,
+        ],
+      );
+    },
+  );
+
+  Widget? _overviewRow(PracticeProject project, PracticeItem? item) {
+    final location = project.state.deleted || item?.state.deleted == true
+        ? PracticeLocation.trash
+        : project.state.archived || item?.state.archived == true
+        ? PracticeLocation.archive
+        : PracticeLocation.active;
+    if (_overviewLocation != null && _overviewLocation != location) {
+      return null;
+    }
+    return ListTile(
+      leading: Icon(
+        project.isQuickStart
+            ? Icons.bolt
+            : item == null
+            ? Icons.folder_outlined
+            : Icons.music_note,
+      ),
+      title: Text(project.scopeName(item)),
+      subtitle: switch (location) {
+        PracticeLocation.active => null,
+        PracticeLocation.archive => const Text('已归档'),
+        PracticeLocation.trash => const Text('在回收站中'),
+      },
+      trailing: const Icon(Icons.chevron_right),
+      onTap: () => showScope(project, item),
     );
   }
 
-  String _timing(PracticeSession session) {
-    final stats = session.timing;
-    if (stats == null) return '检测结果不完整';
-    if (stats.total == 0) return '未检测到有效击弦';
-    return '准时 ${stats.accuracyPercent.toStringAsFixed(1)}%  ·  '
-        '提前 ${stats.early} 次  ·  滞后 ${stats.late} 次  ·  最长连击 ${stats.bestCombo}';
-  }
-}
-
-typedef _Series = (String, Color, double? Function(PracticeSession));
-
-class _TrendChart extends StatelessWidget {
-  const _TrendChart(this.title, this.sessions, this.series, {this.maxY});
-
-  final String title;
-  final List<PracticeSession> sessions;
-  final List<_Series> series;
-  final double? maxY;
-
-  @override
-  Widget build(BuildContext context) {
-    final lines = <LineChartBarData>[];
-    var peak = 0.0;
-    for (final (_, color, value) in series) {
-      final spots = <FlSpot>[];
-      for (final (index, session) in sessions.indexed) {
-        final y = value(session);
-        if (y == null) {
-          if (spots.isNotEmpty && spots.last != FlSpot.nullSpot) {
-            spots.add(FlSpot.nullSpot);
-          }
-          continue;
-        }
-        if (y > peak) peak = y;
-        spots.add(FlSpot(index.toDouble(), y));
-      }
-      if (spots.isEmpty) continue;
-      if (spots.last == FlSpot.nullSpot) spots.removeLast();
-      lines.add(LineChartBarData(spots: spots, color: color, barWidth: 2));
-    }
-    return Card(
-      margin: EdgeInsets.zero,
-      child: Padding(
-        padding: const EdgeInsets.all(14),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            Text(title, style: Theme.of(context).textTheme.titleMedium),
-            Wrap(
-              spacing: 12,
-              children: [
-                for (final (label, color, _) in series)
-                  Text('● $label', style: TextStyle(color: color)),
-              ],
-            ),
-            const SizedBox(height: 12),
-            SizedBox(
-              height: 150,
-              child: lines.isEmpty
-                  ? const Center(child: Text('暂无有效检测数据'))
-                  : LineChart(
-                      LineChartData(
-                        minX: sessions.length == 1 ? -1 : 0,
-                        maxX: sessions.length == 1
-                            ? 1
-                            : (sessions.length - 1).toDouble(),
-                        minY: 0,
-                        maxY: maxY ?? (peak == 0 ? 1 : peak * 1.1),
-                        lineBarsData: lines,
-                        borderData: FlBorderData(show: false),
-                        gridData: const FlGridData(drawVerticalLine: false),
-                        titlesData: const FlTitlesData(
-                          topTitles: AxisTitles(),
-                          rightTitles: AxisTitles(),
-                          bottomTitles: AxisTitles(),
-                          leftTitles: AxisTitles(
-                            sideTitles: SideTitles(
-                              showTitles: true,
-                              reservedSize: 48,
-                            ),
-                          ),
-                        ),
-                      ),
-                    ),
-            ),
-            Row(
-              mainAxisAlignment: sessions.length == 1
-                  ? MainAxisAlignment.center
-                  : MainAxisAlignment.spaceBetween,
-              children: [
-                Text(_date(sessions.first.endedAt, time: false)),
-                if (sessions.length > 1)
-                  Text(_date(sessions.last.endedAt, time: false)),
-              ],
-            ),
-          ],
+  Future<void> _planSettings(PracticeProject project) async {
+    final item = _item;
+    try {
+      final agenda = await _log.agenda(project, item);
+      if (!mounted) return;
+      final saved = await showDialog<bool>(
+        context: context,
+        barrierDismissible: false,
+        builder: (context) => PracticePlanDialog(
+          name: item?.name ?? project.name,
+          agenda: agenda,
+          onSave: (enabled, plans) async {
+            for (final plan in plans) {
+              await _log.savePlan(project, item, plan);
+            }
+            await _log.setPlanEnabled(project, item, enabled);
+          },
         ),
+      );
+      if (saved == true && mounted) {
+        _reloadScope();
+        widget.onLibraryChanged();
+      }
+    } catch (error) {
+      if (mounted) setState(() => _error = '无法读取练习计划：$error');
+    }
+  }
+
+  Widget _informationPage() {
+    final project = _project!;
+    final item = _item;
+    final editable = _location == PracticeLocation.active;
+    return Padding(
+      padding: const EdgeInsets.all(20),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          _scopeTitle(project, item, editable && !project.isQuickStart),
+          if (_saving) const LinearProgressIndicator(),
+          if (_error != null)
+            Text(_error!, style: const TextStyle(color: RhythmColors.danger)),
+          FutureBuilder<_PracticeData>(
+            future: _data,
+            builder: (context, snapshot) {
+              final agenda = snapshot.data?.agenda;
+              final plan = agenda?.enabled == true
+                  ? agenda?.planFor(DateTime.now())
+                  : null;
+              return Row(
+                children: [
+                  Expanded(
+                    child: Wrap(
+                      spacing: 8,
+                      crossAxisAlignment: WrapCrossAlignment.center,
+                      children: [
+                        Text(
+                          snapshot.hasError
+                              ? '无法读取练习计划'
+                              : project.isQuickStart
+                              ? '按当前节拍器设置直接练习，自动记录历史与统计。'
+                              : plan == null
+                              ? '今日未设置练习计划'
+                              : practicePlanSummary(plan),
+                        ),
+                        if (editable && !project.isQuickStart)
+                          TextButton(
+                            onPressed: _saving
+                                ? null
+                                : () => _planSettings(project),
+                            child: const Text('设置计划'),
+                          ),
+                      ],
+                    ),
+                  ),
+                  if (editable)
+                    FilledButton(
+                      onPressed: _saving || !snapshot.hasData
+                          ? null
+                          : () => _startPlan(project, item, plan),
+                      child: const Text('开始练习'),
+                    ),
+                ],
+              );
+            },
+          ),
+          const SizedBox(height: 12),
+          if (!project.isQuickStart)
+            Align(
+              alignment: Alignment.centerLeft,
+              child: TextButton(
+                onPressed: showHistory,
+                child: const Text('练习历史与打卡'),
+              ),
+            ),
+          Expanded(
+            child: project.isQuickStart
+                ? Center(
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        const Icon(Icons.bolt, size: 56),
+                        const SizedBox(height: 12),
+                        const Text('随时开始一段练习'),
+                        const SizedBox(height: 12),
+                        Wrap(
+                          spacing: 12,
+                          children: [
+                            OutlinedButton(
+                              onPressed: showHistory,
+                              child: const Text('练习历史'),
+                            ),
+                            OutlinedButton(
+                              onPressed: showStatistics,
+                              child: const Text('统计分析'),
+                            ),
+                          ],
+                        ),
+                      ],
+                    ),
+                  )
+                : item == null
+                ? _projectItems(project)
+                : PracticeScore(
+                    key: ValueKey((project.id, item.id)),
+                    log: _log,
+                    project: project,
+                    item: item,
+                    editable: editable && !project.isQuickStart,
+                  ),
+          ),
+        ],
       ),
     );
   }
+
+  Widget _projectItems(PracticeProject project) => FutureBuilder<_PracticeData>(
+    future: _data,
+    builder: (context, snapshot) {
+      if (snapshot.hasError) return const Text('无法读取练习条目');
+      final data = snapshot.data;
+      if (data == null) return const Center(child: CircularProgressIndicator());
+      final items = data.items.where((item) => !item.state.deleted).toList();
+      final today = DateTime.now();
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Text('练习条目', style: Theme.of(context).textTheme.titleMedium),
+          if (items.isEmpty) const Text('还没有练习条目。'),
+          Expanded(
+            child: ListView.builder(
+              itemCount: items.length,
+              itemBuilder: (context, index) {
+                final item = items[index];
+                final agenda = data.itemAgendas[item.id];
+                final archived = project.state.archived || item.state.archived;
+                final plan = agenda?.enabled == true
+                    ? agenda?.planFor(today)
+                    : null;
+                return ListTile(
+                  title: Text(item.name),
+                  subtitle: Text(
+                    archived
+                        ? '已归档'
+                        : plan == null
+                        ? '今日无生效计划'
+                        : practicePlanSummary(plan),
+                  ),
+                  trailing: const Icon(Icons.chevron_right),
+                  onTap: () => showScope(project, item),
+                );
+              },
+            ),
+          ),
+        ],
+      );
+    },
+  );
+
+  PracticeLocation get _location {
+    final project = _project;
+    final item = _item;
+    if (project?.state.deleted == true || item?.state.deleted == true) {
+      return PracticeLocation.trash;
+    }
+    if (project?.state.archived == true || item?.state.archived == true) {
+      return PracticeLocation.archive;
+    }
+    return PracticeLocation.active;
+  }
+
+  Widget _content() {
+    final project = _project;
+    final item = _item;
+    final editable = _location == PracticeLocation.active;
+    return ListView(
+      key: ValueKey((
+        _showSchedule,
+        _showSchedule ? _scheduleDate : project?.id,
+        _showSchedule ? null : item?.id,
+      )),
+      padding: const EdgeInsets.fromLTRB(20, 18, 20, 22),
+      children: [
+        if (_saving) const LinearProgressIndicator(),
+        if (_error case final error?)
+          Text(error, style: const TextStyle(color: RhythmColors.danger)),
+        if (_showSchedule) ...[
+          Text(
+            DateUtils.isSameDay(_scheduleDate, DateTime.now())
+                ? '今日练习'
+                : '练习日程',
+            style: Theme.of(context).textTheme.headlineSmall,
+          ),
+          const SizedBox(height: 4),
+          Text(
+            practiceDateKey(_scheduleDate),
+            style: Theme.of(
+              context,
+            ).textTheme.bodyMedium?.copyWith(color: RhythmColors.muted),
+          ),
+          const SizedBox(height: 14),
+          PracticeSchedule(
+            entries: _schedule,
+            canStart: DateUtils.isSameDay(_scheduleDate, DateTime.now()),
+            onView: (entry) =>
+                showScope(entry.project, entry.item, day: _scheduleDate),
+            onStart: (entry) =>
+                _startPlan(entry.project, entry.item, entry.plan),
+            onStartAll: (entries) => widget.onStart([
+              for (final entry in entries)
+                (project: entry.project, item: entry.item, plan: entry.plan),
+            ]),
+          ),
+        ] else if (project == null) ...[
+          const Text('在左侧选择项目，或先创建一个练习项目。'),
+          Align(
+            alignment: Alignment.centerLeft,
+            child: TextButton.icon(
+              onPressed: _saving ? null : _editProject,
+              icon: const Icon(Icons.add),
+              label: const Text('新建项目'),
+            ),
+          ),
+        ] else ...[
+          Wrap(
+            spacing: 12,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              Text(
+                '${item?.name ?? project.name} · 练习历史',
+                style: Theme.of(context).textTheme.headlineSmall,
+              ),
+              TextButton(
+                onPressed: () => showScope(project, item),
+                child: const Text('返回详情'),
+              ),
+            ],
+          ),
+          const SizedBox(height: 4),
+          const SizedBox(height: 8),
+          if (!editable)
+            Text(_location == PracticeLocation.trash ? '在回收站中' : '已归档'),
+          const SizedBox(height: 8),
+          FutureBuilder(
+            key: ValueKey((project.id, item?.id)),
+            future: _data,
+            builder: (context, snapshot) {
+              if (snapshot.hasError) return Text('无法读取练习数据：${snapshot.error}');
+              final data = snapshot.data;
+              if (data == null) return const LinearProgressIndicator();
+              return PracticeHistory(
+                day: _day,
+                agenda: data.agenda,
+                sessions: data.sessions,
+                onDay: (day) => setState(() => _day = day),
+                onCheckIn: _saving || !editable
+                    ? null
+                    : () => _save(() async {
+                        await _log.checkIn(project, item, _day);
+                        _reloadScope();
+                      }),
+              );
+            },
+          ),
+        ],
+      ],
+    );
+  }
+
+  Widget _scopeTitle(
+    PracticeProject project,
+    PracticeItem? item,
+    bool editable,
+  ) => editable
+      ? _EditableItemTitle(
+          key: ValueKey((project.id, item?.id)),
+          projectName: item == null || !project.hasProjectLabel
+              ? null
+              : project.name,
+          name: item?.name ?? project.name,
+          enabled: !_saving,
+          onSave: (name) => _save(() async {
+            if (item == null) {
+              final saved = await _log.saveProject(
+                project: project,
+                name: name,
+                currentBpm: project.currentBpm,
+                targetBpm: project.targetBpm,
+              );
+              if (!mounted) return;
+              if (_controller.practiceProject?.id == saved.id) {
+                _controller.selectPracticeProject(
+                  saved,
+                  item: _controller.practiceItem,
+                );
+              }
+              if (_project?.id == project.id && _item == null) {
+                showScope(saved, null);
+              }
+              return;
+            }
+            final saved = await _log.saveItem(project, name, item: item);
+            if (!mounted) return;
+            if (_controller.practiceProject?.id == project.id &&
+                _controller.practiceItem?.id == saved.id) {
+              _controller.selectPracticeProject(project, item: saved);
+            }
+            if (_project?.id == project.id && _item?.id == item.id) {
+              showScope(project, saved);
+            }
+          }),
+        )
+      : Text(
+          project.scopeName(item),
+          style: Theme.of(context).textTheme.headlineSmall,
+        );
 }
 
-String _duration(double ms) {
-  final seconds = (ms / 1000).round();
-  return '${seconds ~/ 60} 分 ${seconds % 60} 秒';
+class _EditableItemTitle extends StatefulWidget {
+  const _EditableItemTitle({
+    super.key,
+    required this.projectName,
+    required this.name,
+    required this.enabled,
+    required this.onSave,
+  });
+
+  final String? projectName;
+  final String name;
+  final bool enabled;
+  final ValueChanged<String> onSave;
+
+  @override
+  State<_EditableItemTitle> createState() => _EditableItemTitleState();
 }
 
-String _date(DateTime date, {bool time = true}) {
-  final local = date.toLocal();
-  final day = '${local.year}/${local.month}/${local.day}';
-  if (!time) return day;
-  return '$day ${local.hour.toString().padLeft(2, '0')}:${local.minute.toString().padLeft(2, '0')}';
+class _EditableItemTitleState extends State<_EditableItemTitle> {
+  late final _text = TextEditingController(text: widget.name);
+  final _focus = FocusNode();
+  bool _editing = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _focus.addListener(_commit);
+  }
+
+  void _commit() {
+    if (_focus.hasFocus || !_editing) return;
+    final name = _text.text.trim();
+    setState(() => _editing = false);
+    if (name.isNotEmpty && name != widget.name) widget.onSave(name);
+  }
+
+  @override
+  void dispose() {
+    _focus.removeListener(_commit);
+    _focus.dispose();
+    _text.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final style = Theme.of(context).textTheme.headlineSmall;
+    return Row(
+      children: [
+        if (widget.projectName != null)
+          Text('${widget.projectName} / ', style: style),
+        Flexible(
+          child: _editing
+              ? ValueListenableBuilder<TextEditingValue>(
+                  valueListenable: _text,
+                  builder: (context, value, _) {
+                    final painter = TextPainter(
+                      text: TextSpan(
+                        text: value.text.isEmpty ? ' ' : value.text,
+                        style: DefaultTextStyle.of(context).style.merge(style),
+                      ),
+                      textDirection: Directionality.of(context),
+                      textScaler: MediaQuery.textScalerOf(context),
+                      maxLines: 1,
+                    )..layout();
+                    final width = painter.width + 32;
+                    painter.dispose();
+                    return SizedBox(
+                      width: width,
+                      child: TextField(
+                        controller: _text,
+                        focusNode: _focus,
+                        autofocus: true,
+                        style: style,
+                        decoration: const InputDecoration(isDense: true),
+                        onTapOutside: (_) => _focus.unfocus(),
+                        onSubmitted: (_) => _focus.unfocus(),
+                      ),
+                    );
+                  },
+                )
+              : InkWell(
+                  onTap: widget.enabled
+                      ? () {
+                          _text.text = widget.name;
+                          _text.selection = TextSelection(
+                            baseOffset: 0,
+                            extentOffset: _text.text.length,
+                          );
+                          setState(() => _editing = true);
+                        }
+                      : null,
+                  child: Text(widget.name, style: style),
+                ),
+        ),
+      ],
+    );
+  }
 }

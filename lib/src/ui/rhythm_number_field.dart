@@ -12,6 +12,7 @@ class RhythmNumberField extends StatefulWidget {
     required this.max,
     this.step = 1,
     this.allowedValues,
+    this.integerOnly = false,
     this.unit,
     this.style,
     this.enabled = true,
@@ -27,6 +28,7 @@ class RhythmNumberField extends StatefulWidget {
   final double max;
   final double step;
   final List<int>? allowedValues;
+  final bool integerOnly;
   final String? unit;
   final TextStyle? style;
   final bool enabled;
@@ -55,7 +57,8 @@ class _RhythmNumberFieldState extends State<RhythmNumberField> {
     if (value == null ||
         !value.isFinite ||
         value < widget.min ||
-        value > widget.max) {
+        value > widget.max ||
+        (widget.integerOnly && value != value.truncateToDouble())) {
       return null;
     }
     final allowed = widget.allowedValues;
@@ -147,13 +150,16 @@ class _RhythmNumberFieldState extends State<RhythmNumberField> {
       style: widget.style,
       keyboardType: TextInputType.numberWithOptions(
         signed: widget.min < 0,
-        decimal: widget.allowedValues == null,
+        decimal: !widget.integerOnly && widget.allowedValues == null,
       ),
       textInputAction: TextInputAction.done,
       autovalidateMode: AutovalidateMode.onUserInteraction,
       validator: (text) {
         if (!widget.enabled || _parse(text) != null) return null;
         final allowed = widget.allowedValues;
+        if (widget.integerOnly) {
+          return '请输入 ${_format(widget.min)} 到 ${_format(widget.max)} 的整数';
+        }
         return allowed != null
             ? '可用值：${allowed.join(' / ')}'
             : '请输入 ${_format(widget.min)} 到 ${_format(widget.max)}';

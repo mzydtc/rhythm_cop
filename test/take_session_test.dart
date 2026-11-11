@@ -1,12 +1,18 @@
 import 'dart:async';
 import 'dart:io';
-import 'package:flutter/foundation.dart';
+import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:shadcn_ui/shadcn_ui.dart';
+import 'package:rhythm_cop/src/models/metronome_training.dart';
 import 'package:rhythm_cop/src/models/onset_event.dart';
+import 'package:rhythm_cop/src/models/practice_plan.dart';
+import 'package:rhythm_cop/src/models/rhythm_score.dart';
 import 'package:rhythm_cop/src/models/subdivision.dart';
 import 'package:rhythm_cop/src/services/audio_backend.dart';
 import 'package:rhythm_cop/src/services/audio_controller.dart';
 import 'package:rhythm_cop/src/services/session_backend.dart';
+import 'package:rhythm_cop/src/ui/home_page.dart';
+import 'package:rhythm_cop/src/ui/rhythm_theme.dart';
 import 'support/fake_audio_backend.dart';
 
 class FakeDuplex extends FakeAudioBackend
@@ -111,6 +117,259 @@ void main() {
     await Future<void>.delayed(Duration.zero);
   }
 
+  testWidgets('the practice panel shares playback across waveform and score', (
+    tester,
+  ) async {
+    await tester.runAsync(() async {
+      await c.start(
+        score: RhythmScore(
+          attacks: [
+            (numerator: 0, denominator: 1),
+            (numerator: 1, denominator: 1),
+          ],
+          duration: (numerator: 2, denominator: 1),
+        ),
+      );
+      await attack(2400);
+      await attack(3035);
+      b.streamTimeMs.value = 3600;
+      await c.stop();
+    });
+    await tester.pumpWidget(
+      ShadApp(
+        theme: rhythmComponentTheme,
+        materialThemeBuilder: rhythmMaterialTheme,
+        home: HomePage(controller: c),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    final waveform = find.byKey(const Key('wave-canvas'));
+    final pages = find.byKey(const Key('session-score-pages'));
+    expect(waveform, findsOneWidget);
+    await tester.tap(find.text('谱例'));
+    await tester.pumpAndSettle();
+    expect(pages, findsOneWidget);
+    expect(
+      tester.widget<Icon>(find.byKey(const Key('score-mark-0'))).color,
+      RhythmColors.success,
+    );
+    expect(
+      tester.widget<Icon>(find.byKey(const Key('score-mark-1'))).color,
+      RhythmColors.danger,
+    );
+
+    await tester.tap(find.byTooltip('播放'));
+    await tester.pumpAndSettle();
+    expect(c.state, SessionState.playback);
+    b.playbackTimeMs.value = 2450;
+    await tester.pump();
+    expect(find.byKey(const Key('score-cursor-0')), findsOneWidget);
+    b.playbackTimeMs.value = 3000;
+    await tester.pump();
+    expect(find.byKey(const Key('score-cursor-1')), findsOneWidget);
+
+    await tester.tap(find.text('波形'));
+    await tester.pumpAndSettle();
+    expect(waveform, findsOneWidget);
+    expect(c.state, SessionState.playback);
+    expect(c.playbackMs, 3000);
+    await tester.tap(find.text('谱例'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byTooltip('暂停'));
+    await tester.pumpAndSettle();
+    expect(c.state, SessionState.paused);
+    expect(find.byKey(const Key('score-cursor-1')), findsOneWidget);
+  });
+
+  test(
+    'standalone metronome plays and changes tempo without recording',
+    () async {
+      c.setClick(sound: false);
+      await c.setStandaloneMetronome(true);
+      expect(c.standaloneMetronome, isTrue);
+      expect(b.controls[2], 1);
+      expect(c.isCapturing.value, isFalse);
+      expect(b.path, isNull);
+      c.updateMetronome(bpm: 120);
+      expect(b.controls[4], 24000);
+      await c.setStandaloneMetronome(false);
+      expect(c.standaloneMetronome, isFalse);
+      expect(b.controls[2], 0);
+    },
+  );
+
+  test('logs a live item once using its actual ramp timeline', () async {
+    final project = await c.practiceLog.saveProject(
+      name: 'Legato',
+      currentBpm: 90,
+      targetBpm: 120,
+    );
+    final item = await c.practiceLog.saveItem(project, '换弦');
+    c.applyPracticePlan(
+      project,
+      item,
+      PracticePlan(
+        period: PracticePeriod.week,
+        date: DateTime.now(),
+        dailyMinutes: 15,
+        bpm: 100,
+        method: PracticeMethod.ramp,
+        accuracyGoal: 80,
+      ),
+    );
+    await c.start();
+    expect(c.practiceStartMs, 2400);
+    expect(c.historyEnabled, isFalse);
+    await attack(2400);
+    final secondStage = c.takeSettings!.tempoChanges.first;
+    await attack(secondStage.timeMs - 8);
+    await attack(secondStage.timeMs + 2);
+    b.streamTimeMs.value =
+        secondStage.timeMs +
+        c.takeSettings!.beatDurationAt(secondStage.bpm) * 4;
+    await Future.wait([c.stop(), c.stop()]);
+
+    final session = (await c.practiceLog.sessions(project)).single;
+    expect(session.itemId, item.id);
+    expect(session.bars, 5);
+    expect(session.currentBpm, 90);
+    expect(session.targetBpm, 120);
+    expect(session.endBpm, 105);
+    expect(session.method, PracticeMethod.ramp);
+    expect(session.timing!.onTime, 2);
+    expect(session.timingByBpm.keys, unorderedEquals([100.0, 105.0]));
+    expect(session.timingByBpm[100]!.total, 1);
+    final faster = session.timingByBpm[105]!;
+    expect(faster.total, 1);
+    expect(faster.onTime, 1);
+    expect(faster.early, 1);
+    expect(faster.meanMs, closeTo(-8, .001));
+    expect(faster.countInBin(-1), 1);
+    expect(await c.listHistory(), isEmpty);
+
+    c.discard();
+    b.fileSupported = true;
+    await c.importAudio('existing.wav');
+    await attack(600);
+    await c.stop();
+    expect(await c.practiceLog.sessions(project), hasLength(1));
+
+    await c.shutdown();
+    c.dispose();
+    c = AudioController(
+      backend: b,
+      settingsFile: File('${directory.path}/settings.json'),
+    );
+    await c.start();
+    expect(c.practiceProject?.id, project.id);
+    expect(c.practiceItem?.id, item.id);
+  });
+
+  for (final unit in TrainingUnit.values) {
+    test('auto stop measures ${unit.name} after count-in', () async {
+      c.updateTraining(
+        MetronomeTraining(
+          mode: TrainingMode.stop,
+          unit: unit,
+          seconds: 1,
+          bars: 1,
+        ),
+      );
+      await c.start();
+      expect(c.isCapturing.value, isTrue);
+      if (unit == TrainingUnit.time) {
+        b.streamTimeMs.value = c.practiceStartMs + 1000;
+        expect(c.trainingStatus, '完成当前小节后停止');
+        expect(c.isCapturing.value, isTrue);
+      }
+      final end = c.practiceStartMs + 2400;
+      b.streamTimeMs.value = end - 1;
+      expect(c.isCapturing.value, isTrue);
+      b.streamTimeMs.value = end;
+      await c.stop();
+      expect(c.state, SessionState.review);
+      expect(c.trainingStatus, '已练满 1 ${unit.suffix}');
+    });
+
+    test(
+      'tempo ramp uses the ${unit.name} boundary and completes the target stage',
+      () async {
+        c.updateTraining(
+          MetronomeTraining(
+            mode: TrainingMode.ramp,
+            unit: unit,
+            seconds: 1,
+            bars: 1,
+            step: 15,
+            target: 110,
+          ),
+        );
+        await c.start();
+        expect(c.isCapturing.value, isTrue);
+        final changeAt = c.practiceStartMs + 2400;
+        if (unit == TrainingUnit.time) {
+          b.streamTimeMs.value = c.practiceStartMs + 1000;
+          expect(c.trainingStatus, contains('完成当前小节后提速'));
+          expect(c.clockSettings.bpmAt(c.clockMs), 100);
+        }
+        b.streamTimeMs.value = changeAt - 1;
+        expect(c.clockSettings.bpmAt(c.clockMs), 100);
+        b.streamTimeMs.value = changeAt;
+        expect(c.clockSettings.bpmAt(c.clockMs), 110);
+        expect(c.beatIndex, 0);
+        expect(c.isCapturing.value, isTrue);
+        await attack(changeAt);
+        await attack(changeAt + 60000 / 110);
+        if (unit == TrainingUnit.time) {
+          b.streamTimeMs.value = changeAt + 1000;
+          expect(c.trainingStatus, contains('完成当前小节后停止'));
+          expect(c.isCapturing.value, isTrue);
+        }
+        final end = changeAt + 4 * 60000 / 110;
+        b.streamTimeMs.value = end - 1;
+        expect(c.isCapturing.value, isTrue);
+        b.streamTimeMs.value = end;
+        await c.stop();
+        expect(c.trainingStatus, '已完成 110 BPM 目标档');
+        expect(c.originalStatistics.onTime, 2);
+        c.updateMetronome(bpm: 120);
+        c.reanalyze();
+        expect(c.analysisSettings!.bpm, 100);
+        expect(c.analysisSettings!.bpmAt(changeAt), 110);
+        expect(c.analysisStatistics.value!.onTime, 2);
+      },
+    );
+  }
+
+  test(
+    'starting at target BPM runs one full stage and preserves the rule',
+    () async {
+      const rule = MetronomeTraining(
+        mode: TrainingMode.ramp,
+        unit: TrainingUnit.time,
+        seconds: 2,
+        target: 100,
+      );
+      c.updateTraining(rule);
+      await c.shutdown();
+      final settings = c.settingsFile;
+      c.dispose();
+      c = AudioController(backend: b, settingsFile: settings);
+      await c.refreshDevices();
+      expect(c.training.seconds, 2);
+      expect(c.training.mode, TrainingMode.ramp);
+      await c.start();
+      expect(c.isCapturing.value, isTrue);
+      expect(c.clockSettings.tempoChanges, isEmpty);
+      b.streamTimeMs.value = c.practiceStartMs + 2000;
+      expect(c.isCapturing.value, isTrue);
+      b.streamTimeMs.value = c.practiceStartMs + 2400;
+      await c.stop();
+      expect(c.trainingStatus, '已完成 100 BPM 目标档');
+    },
+  );
+
   test('calibration follows the device and buffer across restarts', () async {
     c.updateMetronome(calibrationMs: 18);
     await c.configureDevice(buffer: 1024);
@@ -205,6 +464,13 @@ void main() {
     () async {
       expect(c.historyEnabled, isFalse);
       c.setHistoryEnabled(true);
+      final project = await c.practiceLog.saveProject(
+        name: 'Legato',
+        currentBpm: 100,
+        targetBpm: 120,
+      );
+      final item = await c.practiceLog.saveItem(project, '换把');
+      c.selectPracticeProject(project, item: item);
       await c.start();
       b.audioChunk.value = AudioChunk(
         List.filled(480, .5),
@@ -227,6 +493,9 @@ void main() {
       c.setHistoryEnabled(false);
       c.updateMetronome(bpm: 120);
       final entry = (await c.listHistory()).single;
+      expect(entry.practiceProjectId, project.id);
+      expect(entry.practiceItemId, item.id);
+      expect(entry.practiceLabel, 'Legato / 换把');
       b.fileSupported = true;
       expect(await c.loadHistory(entry), isTrue);
       expect(c.takePath, archivedPath);
@@ -257,6 +526,49 @@ void main() {
       expect(b.loaded, archivedPath);
       c.discard();
       expect(await entry.audio.exists(), isTrue);
+    },
+  );
+
+  test(
+    'recording history restores the rhythm score and error counts',
+    () async {
+      final score = RhythmScore(
+        attacks: [
+          (numerator: 1, denominator: 3),
+          (numerator: 3, denominator: 2),
+        ],
+        duration: (numerator: 2, denominator: 1),
+      );
+      c.setHistoryEnabled(true);
+      await c.start(score: score);
+      await attack(2600);
+      await attack(3000);
+      b.streamTimeMs.value = 3600;
+      await c.stop();
+
+      final entry = (await c.listHistory()).single;
+      expect(entry.statistics.missed, 1);
+      expect(entry.statistics.extra, 1);
+      c.updateMetronome(bpm: 120);
+      b.fileSupported = true;
+      expect(await c.loadHistory(entry), isTrue);
+      expect(c.takeSettings!.bpm, 100);
+      expect(c.takeScore?.toJson(), score.toJson());
+
+      b.audioChunk.value = AudioChunk(
+        List.filled(480, .25),
+        1,
+        48000,
+        3600 - 1000 / 48000,
+      );
+      await attack(2600);
+      await attack(3000);
+      b.completion.add(null);
+      await Future<void>.delayed(Duration.zero);
+      await c.stop();
+      expect(c.originalStatistics.onTime, 1);
+      expect(c.originalStatistics.missed, 1);
+      expect(c.originalStatistics.extra, 1);
     },
   );
 
@@ -329,6 +641,134 @@ void main() {
       expect(c.waveform.binCount, 2500);
     },
   );
+
+  test(
+    'score matching reuses capture, combo playback and reanalysis',
+    () async {
+      const captureOrigin = 1000.0;
+      final score = RhythmScore(
+        attacks: [
+          (numerator: 0, denominator: 1),
+          (numerator: 1, denominator: 3),
+          (numerator: 5, denominator: 4),
+          (numerator: 2, denominator: 1),
+        ],
+        duration: (numerator: 3, denominator: 1),
+      );
+      b.streamTimeMs.value = captureOrigin;
+      await c.start(score: score);
+      await attack(captureOrigin + 2100);
+      expect(c.statistics.value.total, 0);
+
+      await attack(captureOrigin + 2415);
+      await attack(captureOrigin + 3165);
+      b.streamTimeMs.value = captureOrigin + 4300;
+      expect(c.statistics.value.onTime, 2);
+      expect(c.statistics.value.missed, 1);
+      b.drainAtEnd = () => attack(captureOrigin + 3625);
+      await c.stop();
+
+      final original = c.originalEvents;
+      expect(original.map((event) => event.kind), [
+        OnsetKind.attack,
+        OnsetKind.missed,
+        OnsetKind.attack,
+        OnsetKind.attack,
+      ]);
+      expect(original.last.rawTimestampMs, 3625);
+      expect(c.originalStatistics.missed, 1);
+      expect(c.originalStatistics.late, 1);
+
+      c.seek(2500);
+      expect(c.combo, 1);
+      await c.play();
+      expect(c.state, SessionState.playback);
+      b.playbackTimeMs.value = 2800;
+      expect(c.combo, 0);
+      c.seek(3300);
+      expect(c.combo, 1);
+      c.pause();
+
+      c.updateMetronome(bpm: 120, calibrationMs: 15);
+      c.reanalyze();
+      expect(c.originalEvents, same(original));
+      expect(c.originalStatistics.onTime, 2);
+      expect(c.analysisSettings!.bpm, 100);
+      expect(c.analysisEvents.last.deltaMs, 10);
+      expect(c.analysisStatistics.value!.onTime, 3);
+      expect(c.analysisStatistics.value!.missed, 1);
+      expect(c.analysisStatistics.value!.extra, 0);
+    },
+  );
+
+  test(
+    'start uses the exercise’s selected score and follows its tempo map',
+    () async {
+      final file = File('${directory.path}/exercise.MUSICXML');
+      await file.writeAsString('''
+<score-partwise version="4.0">
+  <part-list>
+    <score-part id="P1"><part-name>Guide</part-name></score-part>
+    <score-part id="P2"><part-name>Lead Guitar</part-name></score-part>
+  </part-list>
+  <part id="P1"><measure number="1"><note><rest/><duration>4</duration></note></measure></part>
+  <part id="P2"><measure number="1">
+    <attributes><divisions>6</divisions><time><beats>4</beats><beat-type>4</beat-type></time></attributes>
+    <sound tempo="120"/>
+    <note><pitch><step>E</step><octave>4</octave></pitch><duration>2</duration></note>
+    <note><pitch><step>F</step><octave>4</octave></pitch><duration>1</duration></note>
+    <sound tempo="60"/>
+    <forward><duration>3</duration></forward>
+    <note><pitch><step>G</step><octave>4</octave></pitch><duration>6</duration></note>
+    <note><rest/><duration>12</duration></note>
+  </measure></part>
+</score-partwise>
+''');
+      await c.start(scorePath: file.path, scoreTrackId: 'unknown');
+      expect(b.startCalls, 0);
+      expect(c.errorMessage.value, contains('unknown'));
+
+      final project = await c.practiceLog.saveProject(
+        name: 'Score practice',
+        currentBpm: 100,
+        targetBpm: 120,
+      );
+      final item = await c.practiceLog.saveItem(project, 'Guitar');
+      final stored = await c.practiceLog.addNotationScore(project, item, file);
+      await c.practiceLog.selectNotationScore(
+        project,
+        item,
+        file: stored,
+        trackIndex: 1,
+        trackName: 'Lead\u00a0Guitar',
+      );
+      c.selectPracticeProject(project, item: item);
+      c.setHistoryEnabled(true);
+      await c.start();
+      expect(b.startCalls, 1);
+      expect(c.takeNotation?.trackIndex, 1);
+      final notationBytes = c.takeNotation!.bytes;
+      expect(c.takeSettings!.tempoChanges.single.beat, 4.5);
+      expect(c.takeSettings!.tempoChanges.single.bpm, 50);
+      expect(b.controls[11], 1);
+      await attack(2400);
+      await attack(2600);
+      await attack(3300);
+      b.streamTimeMs.value = 7000;
+      await c.stop();
+      expect(c.originalStatistics.onTime, 3);
+      expect(c.scoreCorrect, isTrue);
+
+      final archived = (await c.listHistory()).single;
+      await stored.delete();
+      b.fileSupported = true;
+      expect(await c.loadHistory(archived), isTrue);
+      expect(c.takeNotation?.trackIndex, 1);
+      expect(c.takeNotation?.bytes, notationBytes);
+      await c.stop();
+    },
+  );
+
   test('a preview gap leaves capture and final scoring intact', () async {
     await c.start();
     b.issues.add(

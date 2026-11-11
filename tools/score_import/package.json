@@ -1,0 +1,10 @@
+{
+  "name": "rhythm-cop-score-import",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@coderline/alphaskia": "4.0.157",
+    "@coderline/alphatab": "1.9.0"
+  }
+}

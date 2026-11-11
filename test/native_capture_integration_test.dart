@@ -2,12 +2,109 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:rhythm_cop/src/models/metronome_training.dart';
 import 'package:rhythm_cop/src/services/audio_backend.dart';
 import 'package:rhythm_cop/src/services/audio_controller.dart';
 import 'package:rhythm_cop/src/services/native_bridge.dart';
 
 void main() {
   final libraryPath = Platform.environment['RHYTHM_COP_AUDIO_DLL'];
+  test(
+    'standalone metronome outputs beats on consecutive starts',
+    () async {
+      final bridge = NativeBridge(libraryPath: libraryPath);
+      final controller = AudioController(backend: bridge);
+      addTearDown(() async {
+        await controller.shutdown();
+        controller.dispose();
+      });
+      await controller.refreshDevices();
+      final device = controller.devices.value.singleWhere(
+        bridge.isSimulatedDevice,
+      );
+      await controller.configureDevice(device: device);
+      final output = Platform.environment['RHYTHM_COP_SIMULATED_OUTPUT'];
+      if (output != null) await controller.configureDevice(output: output);
+      controller.updateMetronome(bpm: 180);
+      for (var attempt = 1; attempt <= 2; attempt++) {
+        await controller.setStandaloneMetronome(true);
+        expect(
+          controller.standaloneMetronome,
+          isTrue,
+          reason: 'Attempt $attempt: ${controller.errorMessage.value}',
+        );
+        final deadline = Stopwatch()..start();
+        while (bridge.outputLevel.value == 0 &&
+            deadline.elapsed < const Duration(seconds: 2)) {
+          await Future<void>.delayed(const Duration(milliseconds: 8));
+        }
+        expect(
+          bridge.outputLevel.value,
+          greaterThan(0),
+          reason: 'Attempt $attempt',
+        );
+        expect(controller.takePath, isNull);
+        await controller.setStandaloneMetronome(false);
+        await Future<void>.delayed(const Duration(milliseconds: 100));
+      }
+    },
+    skip: libraryPath == null ? 'Set RHYTHM_COP_AUDIO_DLL.' : false,
+  );
+  test(
+    'timed tempo training records through the final bar on simulated input',
+    () async {
+      final bridge = NativeBridge(libraryPath: libraryPath);
+      final controller = AudioController(backend: bridge);
+      addTearDown(() async {
+        await controller.shutdown();
+        controller.dispose();
+      });
+      await controller.refreshDevices();
+      final device = controller.devices.value.singleWhere(
+        bridge.isSimulatedDevice,
+      );
+      await controller.configureDevice(device: device);
+      final output = Platform.environment['RHYTHM_COP_SIMULATED_OUTPUT'];
+      if (output != null) await controller.configureDevice(output: output);
+      controller.setClick(sound: false);
+      controller.updateMetronome(bpm: 200, beatsPerBar: 2);
+      controller.updateTraining(
+        const MetronomeTraining(
+          mode: TrainingMode.ramp,
+          unit: TrainingUnit.time,
+          seconds: 1,
+          step: 20,
+          target: 220,
+        ),
+      );
+      await controller.start();
+      expect(
+        controller.isCapturing.value,
+        isTrue,
+        reason: controller.errorMessage.value,
+      );
+      final deadline = Stopwatch()..start();
+      while (controller.isCapturing.value &&
+          deadline.elapsed < const Duration(seconds: 5)) {
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+      }
+      expect(controller.trainingStatus, '已完成 220 BPM 目标档');
+      expect(controller.state, SessionState.review);
+      expect(controller.errorMessage.value, isNull);
+      final wav = ByteData.sublistView(
+        await File(controller.takePath!).readAsBytes(),
+      );
+      final rate = wav.getUint32(24, Endian.little);
+      final blockAlign = wav.getUint16(32, Endian.little);
+      final frames = wav.getUint32(40, Endian.little) ~/ blockAlign;
+      final expectedFrames = ((1.8 + 4 * 60 / 220) * rate).ceil();
+      expect(frames, expectedFrames);
+    },
+    skip: libraryPath == null
+        ? 'Set RHYTHM_COP_AUDIO_DLL and connect audio output.'
+        : false,
+  );
+
   test(
     'Realtek ASIO fails safely before opening a duplex stream',
     () async {

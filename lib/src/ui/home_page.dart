@@ -4,7 +4,9 @@ import 'dart:ui' show FontFeature, AppExitResponse;
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:multi_split_view/multi_split_view.dart';
 import 'package:shadcn_ui/shadcn_ui.dart';
+import 'package:window_manager/window_manager.dart';
 import '../models/input_source.dart';
 import '../models/metronome_settings.dart';
 import '../models/subdivision.dart';
@@ -15,14 +17,36 @@ import '../services/rhythm_analyzer.dart';
 import 'audio_status_bar.dart';
 import 'combo_celebration.dart';
 import 'practice_page.dart';
+import 'practice_sidebar.dart';
+import 'practice_tree.dart';
+import '../services/practice_log.dart';
 import 'rhythm_number_field.dart';
 import 'rhythm_select.dart';
 import 'rhythm_theme.dart';
+import 'session_score.dart';
 import 'session_waveform.dart';
 
+enum _WorkspacePage {
+  live('', Icons.bolt),
+  practice('练习', Icons.music_note),
+  calendar('日历', Icons.calendar_month_outlined),
+  board('看板', Icons.view_kanban_outlined),
+  statistics('统计分析', Icons.insights),
+  history('录音历史', Icons.history);
+
+  const _WorkspacePage(this.tooltip, this.icon);
+  final String tooltip;
+  final IconData icon;
+}
+
+enum _PracticeDisplay { waveform, score }
+
+typedef _RecordingScope = (String?, String?);
+
 class HomePage extends StatefulWidget {
-  const HomePage({super.key, this.controller});
+  const HomePage({super.key, this.controller, this.customWindowFrame = false});
   final AudioController? controller;
+  final bool customWindowFrame;
   @override
   State<HomePage> createState() => _HomePageState();
 }
@@ -34,14 +58,84 @@ class _HomePageState extends State<HomePage> {
   late final AudioController c;
   late final AppLifecycleListener lifecycle;
   final _scaffoldKey = GlobalKey<ScaffoldState>();
-  Future<List<RecordingEntry>>? _historyEntries;
+  final _historyEntries = ValueNotifier<Future<List<RecordingEntry>>?>(null);
+  final _practiceKey = GlobalKey<PracticePageState>();
+  final _page = ValueNotifier(_WorkspacePage.live);
+  final _leftChanges = ValueNotifier(0);
+  final _queueChanges = ValueNotifier(0);
+  late final _audioStatusBar = AudioStatusBar(
+    controller: c,
+    onCalibrate: _calibrate,
+  );
+  late final _livePanel = _buildLivePanel();
+  late final _managementPanel = PracticePage(
+    key: _practiceKey,
+    controller: c,
+    onStart: _beginPractice,
+    onLibraryChanged: _refreshLeft,
+    onSelection: _selectScope,
+    onItemsMoved: _updateMovedQueue,
+  );
+  PracticeProject? _viewedProject;
+  PracticeItem? _viewedItem;
+  List<PracticeLaunch> _queue = const [];
+  int _queueIndex = 0;
+  bool _queueLaunching = false, _leftOpen = false;
+  static const _dividerWidth = 10.0;
+  static const _minSidebarWidth = 200.0;
+  final _panes = MultiSplitViewController();
+  double _leftWidth = 232;
+  late final _centerArea = Area(
+    id: 'center',
+    builder: (context, area) => RhythmGlass(
+      child: Material(
+        type: MaterialType.transparency,
+        child: ValueListenableBuilder(
+          valueListenable: _page,
+          builder: (context, page, _) => IndexedStack(
+            index: switch (page) {
+              _WorkspacePage.live => 0,
+              _WorkspacePage.board => 2,
+              _WorkspacePage.history => 3,
+              _ => 1,
+            },
+            sizing: StackFit.expand,
+            children: [
+              _livePanel,
+              _managementPanel,
+              if (page == _WorkspacePage.board)
+                _buildBoardPanel()
+              else
+                const SizedBox.shrink(),
+              if (page == _WorkspacePage.history)
+                _historyPanel()
+              else
+                const SizedBox.shrink(),
+            ],
+          ),
+        ),
+      ),
+    ),
+  );
+  Future<Map<PracticeProject, List<PracticeItem>>>? _practiceTree;
+  PracticeLocation? _practiceLocation;
+  PracticeProject? _statisticsProject;
+  PracticeItem? _statisticsItem;
+  PracticeItemStatus? _boardStatus;
+  DateTime? _historyDate;
+  _RecordingScope? _historyScope;
+  DateTime _practiceDate = DateUtils.dateOnly(DateTime.now());
+  Future<List<PracticeStatusEntry>>? _practiceStatuses;
   bool _handlingExit = false;
   bool _resetting = false;
+  _PracticeDisplay _practiceDisplay = _PracticeDisplay.waveform;
+  List<double>? _viewedScoreTargets;
   @override
   void initState() {
     super.initState();
     c = widget.controller ?? AudioController();
     c.confirmReplacement = _confirmReplacement;
+    c.historyRevision.addListener(_refreshHistory);
     if (defaultTargetPlatform == TargetPlatform.windows) {
       _simulatedInputWindow.setMethodCallHandler((call) async {
         if (call.method == 'hit') c.simulateHit();
@@ -66,6 +160,12 @@ class _HomePageState extends State<HomePage> {
   }
 
   @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _syncPanes();
+  }
+
+  @override
   void dispose() {
     if (defaultTargetPlatform == TargetPlatform.windows) {
       c.selectedDevice.removeListener(_syncSimulatedInputWindow);
@@ -73,6 +173,12 @@ class _HomePageState extends State<HomePage> {
       if (c.usesSimulatedInput) unawaited(_showSimulatedInputWindow(false));
     }
     lifecycle.dispose();
+    c.historyRevision.removeListener(_refreshHistory);
+    _historyEntries.dispose();
+    _page.dispose();
+    _leftChanges.dispose();
+    _queueChanges.dispose();
+    _panes.dispose();
     c.confirmReplacement = null;
     if (widget.controller == null) c.dispose();
     super.dispose();
@@ -128,8 +234,598 @@ class _HomePageState extends State<HomePage> {
     }
   }
 
+  bool get _wide => MediaQuery.sizeOf(context).width >= 1050;
+
+  static const _navigationWidth = 41.4;
+
+  void _syncPanes() {
+    final showLeft = _wide && _leftOpen;
+    final width = MediaQuery.sizeOf(context).width;
+    final limit = (width - 20 - _navigationWidth - 2 * _dividerWidth - 480)
+        .clamp(_minSidebarWidth, 420.0);
+    _panes.areas = [
+      if (showLeft)
+        Area(
+          id: 'left',
+          size: _leftWidth.clamp(_minSidebarWidth, limit),
+          min: _minSidebarWidth,
+          max: limit,
+          builder: (context, area) => RhythmGlass(
+            key: const ValueKey('project-pane'),
+            child: _practiceSidebar(),
+          ),
+        ),
+      _centerArea,
+    ];
+  }
+
+  void _rememberPaneWidths(int divider) {
+    if (_leftOpen) _leftWidth = _panes.areas.first.size ?? _leftWidth;
+  }
+
+  Future<Map<PracticeProject, List<PracticeItem>>> get _library =>
+      _practiceTree ??= c.practiceLog.tree();
+
+  void _refreshLeft() {
+    if (_practiceTree != null) _practiceTree = c.practiceLog.tree();
+    if (_practiceStatuses != null) _loadStatuses();
+    if (_page.value == _WorkspacePage.practice && _viewedProject == null) {
+      _practiceKey.currentState?.showOverview(_library, _practiceLocation);
+    }
+    _leftChanges.value++;
+  }
+
+  void _loadStatuses() {
+    _practiceStatuses = c.practiceLog.itemStatuses(
+      DateUtils.dateOnly(DateTime.now()),
+    );
+  }
+
+  void _selectScope(PracticeProject? project, PracticeItem? item) {
+    _viewedProject = project;
+    _viewedItem = item;
+    _practiceLocation = null;
+    _page.value = _WorkspacePage.practice;
+    if (project == null) _showPracticeOverview();
+    _leftChanges.value++;
+  }
+
+  void _showDetails(PracticeProject project, PracticeItem? item) {
+    if (!_wide) _scaffoldKey.currentState?.closeDrawer();
+    _practiceKey.currentState?.showScope(project, item);
+  }
+
+  void _showPracticeOverview([PracticeLocation? location]) {
+    _viewedProject = null;
+    _viewedItem = null;
+    _practiceLocation = location;
+    _practiceKey.currentState?.showOverview(_library, location);
+    _page.value = _WorkspacePage.practice;
+    _leftChanges.value++;
+  }
+
+  void _showSchedule(DateTime date) {
+    if (!_wide) _scaffoldKey.currentState?.closeDrawer();
+    _practiceDate = date;
+    _practiceKey.currentState?.showSchedule(date);
+    _page.value = _WorkspacePage.calendar;
+    _leftChanges.value++;
+  }
+
+  void _showStatistics(PracticeProject? project, PracticeItem? item) {
+    if (!_wide) _scaffoldKey.currentState?.closeDrawer();
+    _statisticsProject = project;
+    _statisticsItem = item;
+    _practiceKey.currentState?.showScopeStatistics(project, item);
+    _page.value = _WorkspacePage.statistics;
+    _leftChanges.value++;
+  }
+
+  void _openPage(_WorkspacePage page) {
+    if (_wide && !_leftOpen) {
+      setState(() => _leftOpen = true);
+      _syncPanes();
+    }
+    if (page == _page.value) return;
+    switch (page) {
+      case _WorkspacePage.live:
+        _page.value = page;
+      case _WorkspacePage.practice:
+        if (_viewedProject case final project?) {
+          _showDetails(project, _viewedItem);
+        } else {
+          _showPracticeOverview(_practiceLocation);
+        }
+      case _WorkspacePage.calendar:
+        _showSchedule(_practiceDate);
+      case _WorkspacePage.board:
+        _loadStatuses();
+        _page.value = page;
+        _leftChanges.value++;
+      case _WorkspacePage.statistics:
+        _showStatistics(_statisticsProject, _statisticsItem);
+      case _WorkspacePage.history:
+        _historyEntries.value ??= c.listHistory();
+        _page.value = page;
+    }
+  }
+
+  void _showToday() {
+    final today = DateUtils.dateOnly(DateTime.now());
+    if (_page.value == _WorkspacePage.calendar) {
+      _showSchedule(today);
+      return;
+    }
+    _practiceDate = today;
+    _openPage(_WorkspacePage.calendar);
+  }
+
+  void _manage(
+    PracticeTreeAction action,
+    PracticeProject? project,
+    PracticeItem? item,
+  ) {
+    if (!_wide) _scaffoldKey.currentState?.closeDrawer();
+    _openPage(_WorkspacePage.practice);
+    unawaited(_practiceKey.currentState?.manage(action, project, item));
+  }
+
+  void _toggleLeft() {
+    if (!_wide) {
+      final scaffold = _scaffoldKey.currentState;
+      if (scaffold?.isDrawerOpen == true) {
+        scaffold?.closeDrawer();
+      } else {
+        scaffold?.openDrawer();
+      }
+      return;
+    }
+    setState(() => _leftOpen = !_leftOpen);
+    _syncPanes();
+  }
+
+  void _refreshHistory() {
+    if (_historyEntries.value != null) _historyEntries.value = c.listHistory();
+  }
+
+  void _updateMovedQueue(
+    List<PracticeItemDrag> entries,
+    PracticeProject destination,
+  ) {
+    if (_queue.isEmpty) return;
+    final moved = {
+      for (final entry in entries) (entry.project.id, entry.item.id),
+    };
+    _queue = [
+      for (final entry in _queue)
+        if (moved.contains((entry.project.id, entry.item?.id)))
+          (project: destination, item: entry.item, plan: entry.plan)
+        else
+          entry,
+    ];
+    _queueChanges.value++;
+  }
+
+  void _beginPractice(List<PracticeLaunch> entries) {
+    if (entries.isEmpty || _queueLaunching || c.settingsLocked) return;
+    _queue = entries;
+    _queueIndex = 0;
+    unawaited(_launchCurrent());
+  }
+
+  Future<void> _launchCurrent() async {
+    if (_queueLaunching || c.settingsLocked) return;
+    _queueLaunching = true;
+    _page.value = _WorkspacePage.live;
+    _queueChanges.value++;
+    final entry = _queue[_queueIndex];
+    try {
+      final plan = entry.plan;
+      if (plan == null) {
+        c.selectPracticeProject(entry.project, item: entry.item);
+      } else {
+        c.applyPracticePlan(entry.project, entry.item, plan);
+      }
+      await c.start(source: InputSource.liveCapture);
+    } catch (error) {
+      if (mounted) c.errorMessage.value = '无法开始练习：$error';
+    } finally {
+      _queueLaunching = false;
+      if (mounted) _queueChanges.value++;
+    }
+  }
+
+  void _advanceQueue() {
+    if (_queueLaunching || c.settingsLocked) return;
+    if (_queueIndex + 1 == _queue.length) {
+      _queue = const [];
+      _queueChanges.value++;
+      _showToday();
+      return;
+    }
+    _queueIndex++;
+    unawaited(_launchCurrent());
+  }
+
+  Widget _practiceSidebar() => AnimatedBuilder(
+    animation: Listenable.merge([_page, _leftChanges, c.isBusy, c.isCapturing]),
+    builder: (context, _) {
+      final page = _page.value;
+      final content = switch (page) {
+        _WorkspacePage.calendar => PracticeSidebarCalendar(
+          key: const ValueKey('schedule-date-filter'),
+          date: _practiceDate,
+          onDate: c.settingsLocked ? null : _showSchedule,
+        ),
+        _WorkspacePage.board => PracticeSidebarStatuses(
+          entries: _practiceStatuses!,
+          selected: _boardStatus,
+          onSelect: (status) {
+            _boardStatus = status;
+            _leftChanges.value++;
+            if (!_wide) _scaffoldKey.currentState?.closeDrawer();
+          },
+        ),
+        _WorkspacePage.history => _historyFilters(),
+        _ => _projectFilters(page),
+      };
+      return Material(
+        type: MaterialType.transparency,
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Row(
+              children: [
+                const SizedBox(width: 12, height: 40),
+                Expanded(
+                  child: Text(switch (page) {
+                    _WorkspacePage.calendar => '日期',
+                    _WorkspacePage.history => '历史筛选',
+                    _WorkspacePage.board => '状态',
+                    _ => '项目',
+                  }, style: Theme.of(context).textTheme.titleSmall),
+                ),
+              ],
+            ),
+            Expanded(child: content),
+          ],
+        ),
+      );
+    },
+  );
+
+  void _filterHistory(DateTime? date) {
+    _historyDate = date;
+    _applyHistoryFilters();
+  }
+
+  void _filterHistoryScope(_RecordingScope? scope) {
+    _historyScope = scope;
+    _applyHistoryFilters();
+  }
+
+  void _applyHistoryFilters() {
+    _leftChanges.value++;
+    if (!_wide) _scaffoldKey.currentState?.closeDrawer();
+  }
+
+  Map<_RecordingScope, List<RecordingEntry>> _recordingGroups(
+    List<RecordingEntry> entries,
+  ) {
+    final groups = <_RecordingScope, List<RecordingEntry>>{};
+    for (final entry in entries) {
+      // An item keeps its ID when moved to another project.
+      final scope = entry.practiceItemId == null
+          ? (entry.practiceProjectId, null)
+          : (null, entry.practiceItemId);
+      (groups[scope] ??= []).add(entry);
+    }
+    return groups;
+  }
+
+  String _recordingGroupLabel(RecordingEntry entry) {
+    final label = entry.practiceLabel;
+    if (entry.practiceItemId != null) return label ?? '练习条目';
+    if (entry.practiceProjectId != null) {
+      return label == null ? '项目练习' : '$label · 项目练习';
+    }
+    return '未关联条目';
+  }
+
+  Widget _historyFilters() => ValueListenableBuilder(
+    valueListenable: _historyEntries,
+    builder: (context, entries, _) => FutureBuilder(
+      future: entries,
+      builder: (context, snapshot) {
+        final groups = _recordingGroups(snapshot.data ?? const []);
+        return PracticeSidebarCalendar(
+          key: const ValueKey('recording-date-filter'),
+          date: _historyDate,
+          onDate: _filterHistory,
+          onClear: () => _filterHistory(null),
+          trailing: [
+            const Divider(),
+            ListTile(
+              dense: true,
+              title: const Text('全部条目'),
+              selected: _historyScope == null,
+              onTap: () => _filterHistoryScope(null),
+            ),
+            for (final MapEntry(key: scope, value: recordings)
+                in groups.entries)
+              ListTile(
+                dense: true,
+                title: Text(_recordingGroupLabel(recordings.first)),
+                selected: _historyScope == scope,
+                onTap: () => _filterHistoryScope(scope),
+              ),
+          ],
+        );
+      },
+    ),
+  );
+
+  Widget _projectFilters(_WorkspacePage page) {
+    final statistics = page == _WorkspacePage.statistics;
+    final project = statistics ? _statisticsProject : _viewedProject;
+    final item = statistics ? _statisticsItem : _viewedItem;
+    final location =
+        project?.state.deleted == true || item?.state.deleted == true
+        ? PracticeLocation.trash
+        : project?.state.archived == true || item?.state.archived == true
+        ? PracticeLocation.archive
+        : statistics
+        ? PracticeLocation.active
+        : _practiceLocation ?? PracticeLocation.active;
+    return PracticeTree(
+      key: ValueKey(statistics),
+      data: _library,
+      projectId: project?.id,
+      itemId: item?.id,
+      location: location,
+      onSelectAll: c.settingsLocked
+          ? null
+          : () {
+              if (statistics) {
+                _showStatistics(null, null);
+              } else {
+                if (!_wide) _scaffoldKey.currentState?.closeDrawer();
+                _showPracticeOverview();
+              }
+            },
+      onSelect: c.settingsLocked
+          ? null
+          : statistics
+          ? _showStatistics
+          : _showDetails,
+      onLocation: statistics || c.settingsLocked ? null : _showPracticeOverview,
+      onAction: statistics || c.settingsLocked ? null : _manage,
+      onDrop: statistics || c.settingsLocked ? null : _movePracticeItem,
+    );
+  }
+
+  void _movePracticeItem(
+    PracticeItemDrag source,
+    PracticeProject destination,
+    PracticeItem? target,
+  ) {
+    if (destination.hasProjectLabel && destination.id == source.project.id) {
+      return;
+    }
+    _openPage(_WorkspacePage.practice);
+    unawaited(_practiceKey.currentState?.moveItem(source, destination, target));
+  }
+
+  Widget _outsideProjectDropTarget(Widget child) =>
+      DragTarget<PracticeItemDrag>(
+        onWillAcceptWithDetails: (details) =>
+            !c.settingsLocked && details.data.project.hasProjectLabel,
+        onAcceptWithDetails: (details) =>
+            _movePracticeItem(details.data, standalonePractice, null),
+        builder: (context, candidates, rejected) => child,
+      );
+
+  Widget _buildBoardPanel() => AnimatedBuilder(
+    animation: _leftChanges,
+    builder: (context, _) => PracticeBoard(
+      entries: _practiceStatuses!,
+      status: _boardStatus,
+      onSelect: _showDetails,
+    ),
+  );
+
+  Widget _sidebarLogo({required bool expanded}) => AnimatedBuilder(
+    animation: Listenable.merge([c.isBusy, c.isCapturing]),
+    builder: (context, _) => IconButton(
+      tooltip: expanded ? '收起项目栏' : '展开项目栏',
+      onPressed: c.settingsLocked ? null : _toggleLeft,
+      icon: const Icon(
+        LucideIcons.audioLines,
+        key: ValueKey('workspace-logo'),
+        semanticLabel: 'Rhythm Cop',
+        size: 20,
+      ),
+    ),
+  );
+
   @override
-  Widget build(BuildContext context) => AnimatedBuilder(
+  Widget build(BuildContext context) {
+    final wide = _wide;
+    return Scaffold(
+      key: _scaffoldKey,
+      backgroundColor: RhythmColors.canvas,
+      drawer: wide
+          ? null
+          : Drawer(
+              backgroundColor: Colors.transparent,
+              child: SafeArea(
+                child: _outsideProjectDropTarget(
+                  RhythmGlass(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Padding(
+                          padding: const EdgeInsets.only(left: 20, top: 10),
+                          child: SizedBox(
+                            height: 32,
+                            child: _sidebarLogo(expanded: true),
+                          ),
+                        ),
+                        Expanded(child: _practiceSidebar()),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+            ),
+      drawerEnableOpenDragGesture: false,
+      body: RhythmBackdrop(
+        child: SafeArea(
+          child: Padding(
+            padding: const EdgeInsets.all(10),
+            child: Column(
+              children: [
+                SizedBox(
+                  key: const ValueKey('workspace-header'),
+                  height: 32,
+                  child: _workspaceHeader(),
+                ),
+                const SizedBox(height: 10),
+                Expanded(
+                  child: _outsideProjectDropTarget(
+                    Row(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        SizedBox(
+                          width: _navigationWidth,
+                          child: _workspaceNavigation(),
+                        ),
+                        const SizedBox(width: _dividerWidth),
+                        Expanded(
+                          child: MultiSplitViewTheme(
+                            data: MultiSplitViewThemeData(
+                              dividerThickness: _dividerWidth,
+                              dividerPainter: DividerPainters.grooved2(
+                                count: 3,
+                                highlightedCount: 5,
+                                color: RhythmColors.border,
+                                highlightedColor: RhythmColors.accent,
+                              ),
+                            ),
+                            child: MultiSplitView(
+                              controller: _panes,
+                              onDividerDragEnd: _rememberPaneWidths,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+                AnimatedBuilder(
+                  animation: Listenable.merge([c, c.isBusy, c.isCapturing]),
+                  builder: (context, _) =>
+                      AudioStatusBar(controller: c, onCalibrate: _calibrate),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _workspaceHeader() => Padding(
+    padding: const EdgeInsets.only(left: 10, right: 4),
+    child: Row(
+      children: [
+        _sidebarLogo(expanded: _wide && _leftOpen),
+        Expanded(
+          child: widget.customWindowFrame
+              ? const DragToMoveArea(
+                  key: ValueKey('workspace-drag-area'),
+                  child: ColoredBox(
+                    color: Colors.transparent,
+                    child: SizedBox.expand(),
+                  ),
+                )
+              : const SizedBox.shrink(),
+        ),
+        if (widget.customWindowFrame)
+          const SizedBox(
+            width: 158,
+            height: 32,
+            child: WindowCaption(brightness: Brightness.light),
+          ),
+      ],
+    ),
+  );
+
+  Widget _workspaceNavigation() => AnimatedBuilder(
+    animation: Listenable.merge([_page, c.isBusy, c.isCapturing]),
+    builder: (context, _) => Column(
+      children: [
+        Expanded(
+          child: ListView(
+            key: const ValueKey('workspace-navigation'),
+            padding: const EdgeInsets.symmetric(vertical: 4),
+            children: [
+              _workspaceAction(
+                tooltip: '快速开始',
+                icon: Icons.bolt,
+                onPressed: c.settingsLocked ? null : _quickStart,
+              ),
+              _workspaceAction(
+                tooltip: '今日练习',
+                icon: Icons.today_outlined,
+                onPressed: c.settingsLocked ? null : _showToday,
+              ),
+              const Divider(height: 16, indent: 6, endIndent: 6),
+              for (final page in _WorkspacePage.values.skip(1))
+                _workspaceAction(
+                  tooltip: page.tooltip,
+                  icon: page.icon,
+                  selected: _page.value == page,
+                  onPressed: c.settingsLocked ? null : () => _openPage(page),
+                ),
+            ],
+          ),
+        ),
+        _workspaceAction(
+          tooltip: '设置',
+          icon: Icons.settings_outlined,
+          onPressed: c.settingsLocked
+              ? null
+              : () => _audioStatusBar.showSystemSettings(context),
+        ),
+      ],
+    ),
+  );
+
+  void _quickStart() {
+    c.selectPracticeProject(quickStartProject, item: quickStartItem);
+    _queue = const [];
+    _queueIndex = 0;
+    _queueChanges.value++;
+    _page.value = _WorkspacePage.live;
+  }
+
+  Widget _workspaceAction({
+    required String tooltip,
+    required IconData icon,
+    required VoidCallback? onPressed,
+    bool selected = false,
+  }) => IconButton(
+    isSelected: selected,
+    style: selected
+        ? IconButton.styleFrom(backgroundColor: RhythmColors.mint)
+        : null,
+    tooltip: tooltip,
+    icon: Icon(icon, size: 20),
+    onPressed: onPressed,
+  );
+
+  Widget _buildLivePanel() => AnimatedBuilder(
     animation: Listenable.merge([
       c,
       c.isCapturing,
@@ -140,105 +836,92 @@ class _HomePageState extends State<HomePage> {
       c.inputSource,
       c.analysisComplete,
       c.metronome,
+      _queueChanges,
     ]),
-    builder: (context, _) => Scaffold(
-      key: _scaffoldKey,
-      backgroundColor: RhythmColors.canvas,
-      endDrawer: _historyDrawer(),
-      endDrawerEnableOpenDragGesture: false,
-      body: ComboCelebration(
-        combo:
-            c.isCapturing.value &&
-                c.inputSource.value == InputSource.liveCapture
-            ? c.combo
-            : 0,
-        child: SafeArea(
-          child: Column(
-            children: [
-              Expanded(
-                child: Padding(
-                  padding: const EdgeInsets.fromLTRB(16, 12, 16, 12),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.stretch,
-                    children: [
-                      Row(
-                        children: [
-                          Expanded(
-                            child: Wrap(
-                              spacing: 24,
-                              runSpacing: 10,
-                              alignment: WrapAlignment.spaceBetween,
-                              crossAxisAlignment: WrapCrossAlignment.center,
-                              children: [_brand(), _toolbar()],
-                            ),
+    builder: (context, _) => ComboCelebration(
+      combo:
+          c.isCapturing.value && c.inputSource.value == InputSource.liveCapture
+          ? c.combo
+          : 0,
+      child: Column(
+        children: [
+          Expanded(
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(16, 8, 16, 12),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  _toolbar(),
+                  const SizedBox(height: 8),
+                  if (_queue.length > 1) ...[
+                    Row(
+                      children: [
+                        Expanded(
+                          child: Text(
+                            '队列 ${_queueIndex + 1}/${_queue.length} · ${_queue[_queueIndex].item?.name ?? _queue[_queueIndex].project.name}',
                           ),
-                          const SizedBox(width: 8),
-                          IconButton(
-                            tooltip: '练习项目与统计',
-                            icon: const Icon(Icons.insights),
-                            onPressed: c.settingsLocked
-                                ? null
-                                : () => Navigator.of(context).push<void>(
-                                    MaterialPageRoute(
-                                      builder: (_) =>
-                                          PracticePage(controller: c),
-                                    ),
-                                  ),
-                          ),
-                          IconButton(
-                            tooltip: '录音历史',
-                            icon: const Icon(Icons.history),
-                            onPressed: c.isBusy.value
-                                ? null
-                                : () {
-                                    final entries = c.listHistory();
-                                    setState(() {
-                                      _historyEntries = entries;
-                                    });
-                                    _scaffoldKey.currentState?.openEndDrawer();
-                                  },
-                          ),
-                        ],
-                      ),
-                      const SizedBox(height: 12),
-                      if (c.errorMessage.value case final error?) ...[
-                        ShadAlert.destructive(
-                          key: const Key('audio-error'),
-                          icon: const Icon(LucideIcons.circleAlert),
-                          description: Text(error),
                         ),
-                        const SizedBox(height: 10),
+                        TextButton(
+                          onPressed: c.settingsLocked || _queueLaunching
+                              ? null
+                              : _advanceQueue,
+                          child: Text(
+                            _queueIndex + 1 == _queue.length ? '返回今日练习' : '下一项',
+                          ),
+                        ),
                       ],
-                      Expanded(
-                        child: c.isFileAnalyzing
-                            ? _fileProgress()
-                            : _workspace(),
-                      ),
-                    ],
+                    ),
+                  ],
+                  if (c.trainingStatus case final status?) ...[
+                    Text(
+                      status,
+                      key: const ValueKey('training-status'),
+                      style: const TextStyle(color: RhythmColors.accent),
+                    ),
+                    const SizedBox(height: 8),
+                  ],
+                  if (c.errorMessage.value case final error?) ...[
+                    ShadAlert.destructive(
+                      key: const Key('audio-error'),
+                      icon: const Icon(LucideIcons.circleAlert),
+                      description: Text(error),
+                    ),
+                    const SizedBox(height: 10),
+                  ],
+                  Expanded(
+                    child: c.isFileAnalyzing ? _fileProgress() : _workspace(),
                   ),
-                ),
+                ],
               ),
-              if (!c.isFileAnalyzing)
-                AudioStatusBar(controller: c, onCalibrate: _calibrate),
-            ],
+            ),
           ),
-        ),
+        ],
       ),
     ),
   );
 
-  Widget _historyDrawer() => Drawer(
-    backgroundColor: RhythmColors.canvas,
-    child: SafeArea(
+  Widget _historyPanel() => AnimatedBuilder(
+    animation: Listenable.merge([
+      _historyEntries,
+      _leftChanges,
+      c.isBusy,
+      c.isCapturing,
+      c.historyRevision,
+    ]),
+    builder: (context, _) => Material(
+      type: MaterialType.transparency,
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           ListTile(
-            title: const Text('录音历史'),
-            trailing: IconButton(
-              tooltip: '关闭录音历史',
-              icon: const Icon(Icons.close),
-              onPressed: () => _scaffoldKey.currentState?.closeEndDrawer(),
+            leading: const Icon(Icons.history, color: RhythmColors.accent),
+            title: Text('录音历史', style: Theme.of(context).textTheme.titleLarge),
+            subtitle: Text(
+              _historyDate == null
+                  ? (_historyScope == null ? '全部录音' : '全部日期')
+                  : MaterialLocalizations.of(
+                      context,
+                    ).formatFullDate(_historyDate!),
             ),
           ),
           SwitchListTile(
@@ -250,7 +933,7 @@ class _HomePageState extends State<HomePage> {
           const Divider(),
           Expanded(
             child: FutureBuilder<List<RecordingEntry>>(
-              future: _historyEntries,
+              future: _historyEntries.value,
               builder: (context, snapshot) {
                 if (snapshot.connectionState == ConnectionState.waiting) {
                   return const Center(child: CircularProgressIndicator());
@@ -258,37 +941,54 @@ class _HomePageState extends State<HomePage> {
                 if (snapshot.hasError) {
                   return const Center(child: Text('无法读取录音历史'));
                 }
-                final entries = snapshot.data ?? const <RecordingEntry>[];
-                if (entries.isEmpty) {
-                  return const Center(child: Text('暂无录音历史'));
+                final groups = _recordingGroups(snapshot.data ?? const []);
+                final rows = <(String?, RecordingEntry)>[];
+                for (final MapEntry(key: scope, value: recordings)
+                    in groups.entries) {
+                  if (_historyScope != null && _historyScope != scope) continue;
+                  String? heading = _recordingGroupLabel(recordings.first);
+                  for (final entry in recordings) {
+                    if (_historyDate != null &&
+                        !DateUtils.isSameDay(
+                          entry.recordedAt.toLocal(),
+                          _historyDate,
+                        )) {
+                      continue;
+                    }
+                    rows.add((heading, entry));
+                    heading = null;
+                  }
+                }
+                if (rows.isEmpty) {
+                  return Center(
+                    child: Text(
+                      _historyScope != null
+                          ? '当前条目在所选范围内暂无录音'
+                          : _historyDate == null
+                          ? '暂无录音历史'
+                          : '当天暂无录音',
+                    ),
+                  );
                 }
                 return ListView.builder(
-                  itemCount: entries.length,
+                  key: const ValueKey('recording-history-list'),
+                  itemCount: rows.length,
                   itemBuilder: (context, index) {
-                    final entry = entries[index];
-                    final date = entry.recordedAt.toLocal();
-                    final locale = MaterialLocalizations.of(context);
-                    final stats = entry.statistics;
-                    final accuracy = stats.total == 0
-                        ? '—'
-                        : '${stats.accuracyPercent.toStringAsFixed(1)}%';
-                    return ListTile(
-                      selected: c.takePath == entry.audio.path,
-                      enabled: !c.settingsLocked,
-                      title: Text(
-                        '${locale.formatShortDate(date)} '
-                        '${locale.formatTimeOfDay(TimeOfDay.fromDateTime(date))}',
-                      ),
-                      subtitle: Text(
-                        '${entry.bpm.toStringAsFixed(0)} BPM · '
-                        '${_time(entry.durationMs)} · 准确率 $accuracy',
-                      ),
-                      onTap: c.settingsLocked
-                          ? null
-                          : () async {
-                              _scaffoldKey.currentState?.closeEndDrawer();
-                              await c.loadHistory(entry);
-                            },
+                    final (heading, entry) = rows[index];
+                    final tile = _recordingTile(context, entry);
+                    if (heading == null) return tile;
+                    return Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        Padding(
+                          padding: const EdgeInsets.fromLTRB(16, 14, 16, 0),
+                          child: Text(
+                            heading,
+                            style: Theme.of(context).textTheme.titleSmall,
+                          ),
+                        ),
+                        tile,
+                      ],
                     );
                   },
                 );
@@ -300,14 +1000,32 @@ class _HomePageState extends State<HomePage> {
     ),
   );
 
-  Widget _brand() => Row(
-    mainAxisSize: MainAxisSize.min,
-    children: [
-      const ShadBadge.secondary(child: Icon(LucideIcons.audioLines, size: 20)),
-      const SizedBox(width: 10),
-      Text('Rhythm Cop', style: ShadTheme.of(context).textTheme.h4),
-    ],
-  );
+  Widget _recordingTile(BuildContext context, RecordingEntry entry) {
+    final date = entry.recordedAt.toLocal();
+    final locale = MaterialLocalizations.of(context);
+    final stats = entry.statistics;
+    final accuracy = stats.total == 0
+        ? '—'
+        : '${stats.accuracyPercent.toStringAsFixed(1)}%';
+    return ListTile(
+      selected: c.takePath == entry.audio.path,
+      enabled: !c.settingsLocked,
+      title: Text(
+        '${locale.formatShortDate(date)} '
+        '${locale.formatTimeOfDay(TimeOfDay.fromDateTime(date))}',
+      ),
+      subtitle: Text(
+        '${entry.bpm.toStringAsFixed(0)} BPM · '
+        '${_time(entry.durationMs)} · 准确率 $accuracy',
+      ),
+      onTap: c.settingsLocked
+          ? null
+          : () {
+              _page.value = _WorkspacePage.live;
+              unawaited(c.loadHistory(entry));
+            },
+    );
+  }
 
   Widget _toolbar() => Wrap(
     spacing: 12,
@@ -344,9 +1062,9 @@ class _HomePageState extends State<HomePage> {
               : '开始练习',
         ),
       ),
-      if (c.practiceProject case final project?)
+      if ((c.practiceProject, c.practiceItem) case (final project?, final item))
         ShadBadge.secondary(
-          child: Text(project.name, overflow: TextOverflow.ellipsis),
+          child: Text(project.scopeName(item), overflow: TextOverflow.ellipsis),
         ),
       if (c.hasTake && !c.isCapturing.value && !c.isFileAnalyzing) ...[
         ShadButton.outline(
@@ -564,54 +1282,69 @@ class _HomePageState extends State<HomePage> {
               ),
               const SizedBox(height: 12),
             ],
-            Wrap(
-              spacing: 24,
-              runSpacing: 10,
-              crossAxisAlignment: WrapCrossAlignment.center,
+            Row(
               children: [
-                Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    const Text(
-                      '连击',
-                      style: TextStyle(color: RhythmColors.muted),
-                    ),
-                    AnimatedSwitcher(
-                      duration: MediaQuery.disableAnimationsOf(context)
-                          ? Duration.zero
-                          : const Duration(milliseconds: 140),
-                      child: Text(
-                        '${c.combo}',
-                        key: ValueKey(c.combo),
-                        style: TextStyle(
-                          fontSize: 26,
-                          fontWeight: FontWeight.w700,
-                          color: comboColor,
+                Expanded(
+                  child: Wrap(
+                    spacing: 24,
+                    runSpacing: 10,
+                    crossAxisAlignment: WrapCrossAlignment.center,
+                    children: [
+                      Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          const Text(
+                            '连击',
+                            style: TextStyle(color: RhythmColors.muted),
+                          ),
+                          AnimatedSwitcher(
+                            duration: MediaQuery.disableAnimationsOf(context)
+                                ? Duration.zero
+                                : const Duration(milliseconds: 140),
+                            child: Text(
+                              '${c.combo}',
+                              key: ValueKey(c.combo),
+                              style: TextStyle(
+                                fontSize: 26,
+                                fontWeight: FontWeight.w700,
+                                color: comboColor,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                      if (latest != null)
+                        _metric(
+                          latest.isMerged
+                              ? '合并'
+                              : latest.isOnTime
+                              ? '准时'
+                              : latest.deltaMs < 0
+                              ? '偏早'
+                              : '偏晚',
+                          '${latest.deltaMs >= 0 ? '+' : ''}${latest.deltaMs.toStringAsFixed(1)} ms',
+                          latest.isOnTime
+                              ? RhythmColors.success
+                              : latest.deltaMs < 0
+                              ? RhythmColors.warning
+                              : RhythmColors.danger,
+                        ),
+                      ValueListenableBuilder<TimingStatistics>(
+                        valueListenable: c.statistics,
+                        builder: (context, stats, _) => _timingMetrics(
+                          reviewing ? c.originalStatistics : stats,
                         ),
                       ),
-                    ),
-                  ],
-                ),
-                if (latest != null)
-                  _metric(
-                    latest.isMerged
-                        ? '合并'
-                        : latest.isOnTime
-                        ? '准时'
-                        : latest.deltaMs < 0
-                        ? '偏早'
-                        : '偏晚',
-                    '${latest.deltaMs >= 0 ? '+' : ''}${latest.deltaMs.toStringAsFixed(1)} ms',
-                    latest.isOnTime
-                        ? RhythmColors.success
-                        : latest.deltaMs < 0
-                        ? RhythmColors.warning
-                        : RhythmColors.danger,
+                    ],
                   ),
-                ValueListenableBuilder<TimingStatistics>(
-                  valueListenable: c.statistics,
-                  builder: (context, stats, _) =>
-                      _timingMetrics(reviewing ? c.originalStatistics : stats),
+                ),
+                const SizedBox(width: 12),
+                Icon(
+                  Icons.circle,
+                  key: const ValueKey('beat-indicator'),
+                  semanticLabel: '节拍灯',
+                  size: 10,
+                  color: c.beatLit ? RhythmColors.accent : RhythmColors.border,
                 ),
               ],
             ),
@@ -714,9 +1447,37 @@ class _HomePageState extends State<HomePage> {
     ],
   );
 
-  Widget _waveformPanel(bool reviewing) {
+  Widget _waveformPanel(bool reviewing) => StatefulBuilder(
+    builder: (context, setPanelState) =>
+        _practiceTimeline(reviewing, setPanelState),
+  );
+
+  Widget _practiceTimeline(bool reviewing, StateSetter setPanelState) {
     final running = c.isCapturing.value;
     final playbackAvailable = reviewing && c.hasTakeAudio;
+    final score = c.takeScore;
+    final timeline = c.takeScoreTimeline;
+    final scoreAvailable = score != null && timeline != null;
+    final showScore =
+        scoreAvailable && _practiceDisplay == _PracticeDisplay.score;
+    final onSeek = playbackAvailable && !c.settingsLocked ? c.seek : null;
+    final toolbar = [
+      if (scoreAvailable)
+        SegmentedButton<_PracticeDisplay>(
+          key: const Key('practice-display'),
+          showSelectedIcon: false,
+          segments: const [
+            ButtonSegment(value: _PracticeDisplay.waveform, label: Text('波形')),
+            ButtonSegment(value: _PracticeDisplay.score, label: Text('谱例')),
+          ],
+          selected: {_practiceDisplay},
+          onSelectionChanged: (selection) => setPanelState(() {
+            _practiceDisplay = selection.single;
+            _viewedScoreTargets = timeline.targetsMs;
+          }),
+        ),
+      if (playbackAvailable) ..._playbackControls(),
+    ];
     return ShadCard(
       key: const ValueKey('waveform-panel'),
       padding: EdgeInsets.zero,
@@ -725,15 +1486,54 @@ class _HomePageState extends State<HomePage> {
       backgroundColor: RhythmColors.waveSurface,
       child: Padding(
         padding: const EdgeInsets.all(10),
-        child: SessionWaveform(
-          history: c.waveform,
-          toolbarActions: playbackAvailable ? _playbackControls() : const [],
-          settings: c.displaySettings,
-          onsets: c.allOnsets,
-          recording: running && c.inputSource.value == InputSource.liveCapture,
-          practiceStartMs: c.practiceStartMs,
-          playbackPositionMs: playbackAvailable ? c.playbackMs : null,
-          onSeek: playbackAvailable && !c.settingsLocked ? c.seek : null,
+        child: IndexedStack(
+          index: showScore ? 1 : 0,
+          sizing: StackFit.expand,
+          children: [
+            SessionWaveform(
+              history: c.waveform,
+              toolbarActions: showScore ? const [] : toolbar,
+              settings: c.displaySettings,
+              onsets: c.allOnsets,
+              recording:
+                  running && c.inputSource.value == InputSource.liveCapture,
+              practiceStartMs: c.practiceStartMs,
+              playbackPositionMs: playbackAvailable ? c.playbackMs : null,
+              onSeek: onSeek,
+            ),
+            if (scoreAvailable &&
+                (showScore ||
+                    identical(_viewedScoreTargets, timeline.targetsMs)))
+              Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  if (showScore)
+                    Wrap(
+                      spacing: 4,
+                      runSpacing: 4,
+                      crossAxisAlignment: WrapCrossAlignment.center,
+                      children: toolbar,
+                    ),
+                  Expanded(
+                    child: SessionScore(
+                      key: ObjectKey(timeline.targetsMs),
+                      score: score,
+                      source: c.takeNotation,
+                      timeline: timeline,
+                      settings: c.displaySettings.value,
+                      onsets: c.allOnsets.value,
+                      positionMs: playbackAvailable
+                          ? c.playbackMs
+                          : running
+                          ? c.elapsedMs
+                          : null,
+                      durationMs: c.elapsedMs,
+                      onSeek: onSeek,
+                    ),
+                  ),
+                ],
+              ),
+          ],
         ),
       ),
     );

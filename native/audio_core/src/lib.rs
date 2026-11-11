@@ -475,11 +475,19 @@ impl AudioWorker {
                     if gap && analyzer.is_active() {
                         callback_status.fetch_or(DRIVER_INPUT_GAP, Ordering::Relaxed);
                     }
-                    if !analyzer.push(input, first_frame, gap) {
+                    let take_input = if analyzer.is_active() {
+                        mixer.take_input(input)
+                    } else {
+                        input
+                    };
+                    if !take_input.is_empty() && !analyzer.push(take_input, first_frame, gap) {
                         callback_status.fetch_or(ANALYSIS_QUEUE_FULL, Ordering::Relaxed);
                     }
                     mixer.process(input, output);
-                    if !producer.push(input, first_frame, gap) && analyzer.is_active() {
+                    if !take_input.is_empty()
+                        && !producer.push(take_input, first_frame, gap)
+                        && analyzer.is_active()
+                    {
                         callback_status.fetch_or(WAVEFORM_QUEUE_FULL, Ordering::Relaxed);
                     }
                 };

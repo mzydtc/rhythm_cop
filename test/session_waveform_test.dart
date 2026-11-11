@@ -50,6 +50,7 @@ void main() {
           calibrationMs: 0,
           beatsPerBar: 4,
           beatUnit: 4,
+          tempoChanges: [TempoChange(4000, 8, 150)],
         ),
       );
       final recording = ValueNotifier(false);
