@@ -37,6 +37,20 @@ class _ScoreLog extends PracticeLog {
 
   final files = <File>[];
   PracticeScoreSelection? selection;
+  ScoreViewSettings? view;
+
+  @override
+  ScoreViewSettings? scoreView(PracticeProject project, PracticeItem? item) =>
+      view;
+
+  @override
+  Future<void> saveScoreView(
+    PracticeProject project,
+    PracticeItem? item,
+    ScoreViewSettings value,
+  ) async {
+    view = value;
+  }
 
   @override
   Future<List<File>> scorePages(
@@ -94,6 +108,7 @@ class _ScoreLog extends PracticeLog {
     required File? file,
     int trackIndex = 0,
     String? trackName,
+    ScoreNotation notation = ScoreNotation.combined,
   }) async {
     selection = file == null
         ? null
@@ -101,6 +116,7 @@ class _ScoreLog extends PracticeLog {
             file: file,
             trackIndex: trackIndex,
             trackName: trackName,
+            notation: notation,
           );
   }
 }
@@ -152,6 +168,33 @@ Widget _scorePage(_ScoreLog log, _Renderer renderer) => MaterialApp(
 );
 
 void main() {
+  testWidgets('quick start accepts a dropped notation file', (tester) async {
+    final log = _ScoreLog();
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: PracticeScore(
+            log: log,
+            project: quickStartProject,
+            item: quickStartItem,
+            editable: true,
+            showDropHint: true,
+            renderer: _Renderer(),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('上传谱面'), findsOneWidget);
+    expect(find.text('也可将谱例文件拖到这里'), findsOneWidget);
+    await tester
+        .state<PracticeScoreState>(find.byType(PracticeScore))
+        .importDroppedFile('incoming/quick.gp5');
+    await tester.pumpAndSettle();
+    expect(log.files.single.path, endsWith('quick.gp5'));
+    expect(find.byTooltip('替换谱例'), findsOneWidget);
+  });
+
   testWidgets(
     'replaces one score and switches its practice track and notation',
     (tester) async {
@@ -183,7 +226,16 @@ void main() {
       expect(find.byType(DropdownButton<ScoreNotation>), findsNothing);
       expect(find.text('五线谱 + 六线谱'), findsNothing);
       expect(find.byTooltip('五线谱 + 六线谱'), findsOneWidget);
-      expect(find.byType(SegmentedButton<ScoreNotation>), findsOneWidget);
+      expect(find.byType(SegmentedButton<ScoreNotation>), findsNothing);
+      expect(
+        find.byWidgetPredicate(
+          (widget) =>
+              widget is IconButton &&
+              widget.tooltip == '五线谱 + 六线谱' &&
+              widget.isSelected == true,
+        ),
+        findsOneWidget,
+      );
       expect(
         tester.getCenter(find.byTooltip('替换谱例')).dx,
         lessThan(tester.getCenter(find.byTooltip('适应整页')).dx),
@@ -240,6 +292,20 @@ void main() {
       await scrollPreview(10000);
       expectSecondPageInView();
 
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
+      await scrollPreview(-120);
+      expectSecondPageInView();
+      expect(
+        tester.getSize(secondPage).width,
+        closeTo(viewport.width * 1.5625, .01),
+      );
+      await scrollPreview(120);
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
+      expect(
+        tester.getSize(secondPage).width,
+        closeTo(viewport.width * 1.25, .01),
+      );
+
       await tester.tap(find.byTooltip('缩小谱面'));
       await tester.pumpAndSettle();
       expectSecondPageInView();
@@ -261,6 +327,7 @@ void main() {
       expectSecondPageInView();
       expect(renderer.calls.last, (1, ScoreNotation.tablature));
       expect(log.selection?.trackIndex, 1);
+      expect(log.selection?.notation, ScoreNotation.tablature);
 
       await tester.tap(find.byTooltip('五线谱'));
       await tester.pumpAndSettle();
@@ -284,6 +351,19 @@ void main() {
         closeTo(viewport.height / 1.25, .01),
       );
 
+      await tester.tap(find.byTooltip('适应整页'));
+      await tester.pumpAndSettle();
+      await tester.binding.setSurfaceSize(const Size(1500, 600));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      await tester.pumpAndSettle();
+      expect(tester.getTopLeft(firstPage).dy, tester.getTopLeft(secondPage).dy);
+      expect(
+        tester.getTopRight(firstPage).dx,
+        lessThan(tester.getTopLeft(secondPage).dx),
+      );
+      await tester.binding.setSurfaceSize(null);
+      await tester.pumpAndSettle();
+
       input = 'incoming/invalid.mxl';
       await tester.tap(find.byTooltip('替换谱例'));
       await tester.pumpAndSettle();
@@ -299,6 +379,7 @@ void main() {
       await tester.pumpWidget(const SizedBox.shrink());
       await tester.pumpWidget(_scorePage(log, renderer));
       await tester.pumpAndSettle();
+      expect(renderer.calls.last, (0, ScoreNotation.standard));
       expect(find.byType(DropdownButton<String>), findsNothing);
       expect(find.byTooltip('替换谱例'), findsOneWidget);
       expect(tester.takeException(), isNull);
@@ -329,6 +410,7 @@ void main() {
     expect(log.files.single.path, selected.path);
     expect(selected.path, endsWith('.musicxml'));
     expect(log.selection!.trackIndex, 0);
+    expect(log.selection!.notation, ScoreNotation.standard);
     final authored = compiler.parse(await selected.readAsString()).track(null);
     expect(authored.score.attacks, [(numerator: 0, denominator: 1)]);
     expect(authored.score.duration, (numerator: 4, denominator: 1));

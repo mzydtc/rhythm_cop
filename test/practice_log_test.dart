@@ -8,6 +8,7 @@ import 'package:rhythm_cop/src/models/practice_plan.dart';
 import 'package:rhythm_cop/src/models/subdivision.dart';
 import 'package:rhythm_cop/src/services/practice_log.dart';
 import 'package:rhythm_cop/src/services/rhythm_analyzer.dart';
+import 'package:rhythm_cop/src/services/score_loader.dart';
 import 'package:rhythm_cop/src/ui/practice_calendar.dart';
 import 'package:rhythm_cop/src/ui/practice_tree.dart';
 
@@ -45,6 +46,25 @@ PracticeSession _session(
 );
 
 void main() {
+  test('restores the latest saved score zoom and fit layout', () async {
+    final root = await Directory.systemTemp.createTemp('rhythm-score-view-');
+    addTearDown(() => root.delete(recursive: true));
+    final log = PracticeLog(root);
+    const latest = (scale: .625, tilePages: true);
+    await Future.wait([
+      log.saveScoreView(quickStartProject, quickStartItem, (
+        scale: 1.25,
+        tilePages: false,
+      )),
+      log.saveScoreView(quickStartProject, quickStartItem, latest),
+    ]);
+    expect(
+      PracticeLog(root).scoreView(quickStartProject, quickStartItem),
+      latest,
+    );
+    expect(PracticeLog(root).scoreView(quickStartProject, null), isNull);
+  });
+
   test(
     'replacing a score with an image selects only the latest image',
     () async {
@@ -68,6 +88,10 @@ void main() {
         musicXml: '<score-partwise/>',
       );
       await log.selectNotationScore(project, item, file: notation);
+      expect(
+        (await log.scoreSelection(project, item))?.notation,
+        ScoreNotation.combined,
+      );
 
       await log.saveImageScore(project, item, [2]);
       final replacement = await log.saveImageScore(project, item, [3]);
@@ -113,6 +137,7 @@ void main() {
         item,
         file: saved,
         trackName: '自定义节奏',
+        notation: ScoreNotation.standard,
       );
 
       final external = await File(
@@ -131,6 +156,7 @@ void main() {
       expect(replacement.absolute.uri, saved.absolute.uri);
       expect(selection?.file.absolute.uri, saved.absolute.uri);
       expect(selection?.trackName, '自定义节奏');
+      expect(selection?.notation, ScoreNotation.standard);
       expect(await selection?.file.readAsString(), editedXml);
       expect(await imported.readAsString(), originalXml);
       expect(await reopened.notationScores(project, item), hasLength(2));

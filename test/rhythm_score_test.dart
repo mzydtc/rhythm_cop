@@ -261,6 +261,41 @@ void main() {
     expect(analyzer.scoreCorrect, isFalse);
   });
 
+  test('live detector progress settles only closed score windows', () {
+    final analyzer = RhythmAnalyzer(
+      settings: settings.copyWith(calibrationMs: 12),
+      practiceStartMs: 1000,
+      score: RhythmScore(
+        attacks: [beat(0), beat(1), beat(2), beat(3)],
+        duration: beat(4),
+      ),
+    );
+    expect(analyzer.advanceAnalysis(1052), isFalse);
+    expect(analyzer.statistics.missed, 0);
+    expect(analyzer.advanceAnalysis(1053), isTrue);
+    expect(analyzer.allOnsets.single.targetTimestampMs, 1000);
+    expect(analyzer.allOnsets.single.kind, OnsetKind.missed);
+
+    analyzer.processOnset(1487);
+    expect(analyzer.advanceAnalysis(1553), isTrue);
+    expect(analyzer.allOnsets.last.kind, OnsetKind.attack);
+    expect(analyzer.allOnsets.last.deltaMs, -25);
+
+    expect(analyzer.advanceAnalysis(2053), isTrue);
+    expect(analyzer.advanceAnalysis(2053), isFalse);
+    analyzer.finish(2100);
+    expect(analyzer.allOnsets.map((event) => event.targetTimestampMs), [
+      1000,
+      1500,
+      2000,
+    ]);
+    expect(analyzer.statistics.missed, 2);
+    expect(
+      analyzer.rescored(settings.copyWith(calibrationMs: 12)).statistics.missed,
+      2,
+    );
+  });
+
   test(
     'early stop only closes reached windows and rescore uses real input',
     () {

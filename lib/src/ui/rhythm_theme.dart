@@ -100,6 +100,7 @@ ThemeData rhythmMaterialTheme(BuildContext context, ThemeData base) {
   );
   return base.copyWith(
     colorScheme: colors,
+    splashFactory: NoSplash.splashFactory,
     canvasColor: RhythmColors.surface,
     scaffoldBackgroundColor: RhythmColors.canvas,
     textTheme: text.copyWith(

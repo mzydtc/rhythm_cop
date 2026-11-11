@@ -39,6 +39,15 @@ enum SessionState {
 
 enum UnsavedChoice { save, discard, cancel }
 
+enum MetronomeSound {
+  classic('电子'),
+  wood('木鱼'),
+  cowbell('牛铃');
+
+  const MetronomeSound(this.label);
+  final String label;
+}
+
 class AudioController extends ChangeNotifier {
   AudioController({
     AudioBackend? backend,
@@ -55,6 +64,7 @@ class AudioController extends ChangeNotifier {
     _rhythm = RhythmAnalyzer(settings: metronome.value);
     metronome.addListener(_onSettingsChanged);
     _bridge.audioChunk.addListener(_onAudioChunk);
+    _analysisProgress?.addListener(_onAnalyzedThrough);
     transport?.streamTimeMs.addListener(_onClock);
     transport?.playbackTimeMs.addListener(_onPlaybackClock);
     transport?.playing.addListener(_onPlayingChanged);
@@ -75,6 +85,10 @@ class AudioController extends ChangeNotifier {
   final File? settingsFile;
   SessionBackend? get transport =>
       _bridge is SessionBackend ? _bridge as SessionBackend : null;
+  ValueListenable<double?>? get _analysisProgress => switch (_bridge) {
+    LiveAnalysisProgress source => source.analyzedThroughMs,
+    _ => null,
+  };
   final WaveformHistory waveform = WaveformHistory();
   late RhythmAnalyzer _rhythm;
   final inputSource = ValueNotifier(InputSource.liveCapture);
@@ -143,6 +157,8 @@ class AudioController extends ChangeNotifier {
   int maxSilentBeats = 1;
   MetronomeTraining _training = const MetronomeTraining();
   MetronomeTraining get training => _training;
+  bool _scoreLoopEnabled = false;
+  bool get scoreLoopEnabled => _scoreLoopEnabled;
   TrainingPlan? _trainingPlan;
   String? _trainingCompletion;
 
@@ -160,6 +176,15 @@ class AudioController extends ChangeNotifier {
     _changed();
   }
 
+  void setScoreLoopEnabled(bool enabled) {
+    if (settingsLocked || enabled == _scoreLoopEnabled) return;
+    _scoreLoopEnabled = enabled;
+    _queuePreferencesWrite();
+    _changed();
+  }
+
+  MetronomeSound clickSound = MetronomeSound.classic;
+  double clickPan = 0;
   double monitorVolume = .7, clickVolume = .25, playbackVolume = .8;
   int sampleRate = 48000, bufferSize = defaultAudioBufferFrames;
   int? get activeBufferFrames {
@@ -244,6 +269,10 @@ class AudioController extends ChangeNotifier {
   String? takePath, savedPath;
   MetronomeSettings? takeSettings;
   RhythmScore? get takeScore => takeSettings == null ? null : _rhythm.score;
+  Object? get takeScoreSession => _takeScoreSession;
+  Object? _takeScoreSession;
+  bool get takeLoopsScore => takeScore != null && _rhythm.loopScore;
+  int get takeScoreRepeats => takeScore == null ? 0 : _rhythm.scoreRepeats;
   ({List<double> targetsMs, double endMs})? get takeScoreTimeline =>
       takeSettings == null ? null : _rhythm.scoreTimeline;
   PlaybackScoreSource? get takeNotation => _takeNotation;
@@ -609,6 +638,9 @@ class AudioController extends ChangeNotifier {
           : 0,
     );
     t.control(3, clickVolume);
+    t.control(12, clickSound.index.toDouble());
+    t.control(13, clickPan);
+    t.control(14, _standaloneMetronome ? 1 / s.subdivision.factor : 1);
     t.control(4, s.beatDurationMs * activeSampleRate / 1000);
     t.control(5, s.beatsPerBar.toDouble());
     t.control(8, playbackVolume);
@@ -652,6 +684,8 @@ class AudioController extends ChangeNotifier {
     bool? sound,
     bool? flash,
     double? volume,
+    MetronomeSound? tone,
+    double? pan,
     bool? playback,
     bool? randomSilence,
     int? silentBeatLimit,
@@ -660,6 +694,8 @@ class AudioController extends ChangeNotifier {
     flashOn = flash ?? flashOn;
     playbackClickOn = playback ?? playbackClickOn;
     clickVolume = volume ?? clickVolume;
+    clickSound = tone ?? clickSound;
+    if (pan != null && pan.isFinite) clickPan = pan.clamp(-1, 1);
     if (!settingsLocked) {
       randomSilenceOn = randomSilence ?? randomSilenceOn;
       maxSilentBeats = (silentBeatLimit ?? maxSilentBeats).clamp(
@@ -802,6 +838,13 @@ class AudioController extends ChangeNotifier {
   }) async {
     if (_disposed || settingsLocked) return false;
     final nextSource = source ?? inputSource.value;
+    final configured = _configuredPlan;
+    if (assessmentGoal == null &&
+        nextSource == InputSource.liveCapture &&
+        configured?.assessment == true &&
+        configured!.covers(DateTime.now())) {
+      assessmentGoal = configured.accuracyGoal;
+    }
     if (assessmentGoal != null &&
         (assessmentGoal < 1 ||
             assessmentGoal > 100 ||
@@ -833,6 +876,7 @@ class AudioController extends ChangeNotifier {
       var settings = importSettings ?? metronome.value;
       var practiceStart = 0.0;
       var sessionScore = score;
+      var sessionLoop = false;
       PlaybackScoreSource? sessionNotation;
       String? scoreRevision;
       TrainingPlan? plan;
@@ -853,7 +897,14 @@ class AudioController extends ChangeNotifier {
         settings = parameters.settings;
         practiceStart = parameters.practiceStartMs;
         sessionScore = parameters.score;
+        sessionLoop = parameters.loopScore;
         sessionNotation = parameters.notation;
+        if (sessionNotation == null && sessionScore != null) {
+          sessionNotation = await _recoverHistoryNotation(
+            history,
+            sessionScore,
+          );
+        }
       }
       if (live) {
         if (_practiceSelectionLoad case final loading?) await loading;
@@ -861,7 +912,7 @@ class AudioController extends ChangeNotifier {
         if ((_practiceProject, _practiceItem) case (
           final project?,
           final item?,
-        ) when sessionScore == null && !project.isQuickStart) {
+        ) when sessionScore == null) {
           final selection = await practiceLog.scoreSelection(project, item);
           if (selection != null) {
             final document = await loadScore(selection.file.path);
@@ -871,6 +922,7 @@ class AudioController extends ChangeNotifier {
               selection.file.path,
               document,
               track,
+              notation: selection.notation,
             );
           }
           if (_disposed) return false;
@@ -899,11 +951,27 @@ class AudioController extends ChangeNotifier {
         practiceStart = settings.beatDurationMs * settings.beatsPerBar;
         plan = _training.plan(settings, practiceStart);
         settings = plan?.settings ?? settings;
+        sessionLoop =
+            sessionScore != null &&
+            _scoreLoopEnabled &&
+            scheduled?.taskId == null;
       }
-      if (sessionScore != null && settings.tempoChanges.isEmpty) {
-        settings = settings.copyWith(
-          tempoChanges: sessionScore.tempoChangesFor(settings, practiceStart),
-        );
+      if (sessionScore != null) {
+        settings = sessionLoop
+            ? sessionScore.loopSettings(settings, practiceStart)
+            : settings.copyWith(
+                tempoChanges: sessionScore.tempoChangesFor(
+                  settings,
+                  practiceStart,
+                ),
+              );
+      }
+      final configured = _configuredPlan;
+      if (assessmentGoal == null &&
+          nextSource == InputSource.liveCapture &&
+          configured?.assessment == true &&
+          configured!.covers(DateTime.now())) {
+        assessmentGoal = configured.accuracyGoal;
       }
       if (assessmentGoal != null && settings.tempoChanges.isNotEmpty) {
         throw const AudioBackendException('标准测评需要从头到尾保持相同速度。');
@@ -912,6 +980,7 @@ class AudioController extends ChangeNotifier {
         settings: settings,
         practiceStartMs: practiceStart,
         score: sessionScore,
+        loopScore: sessionLoop,
       );
       if (live) {
         final device = selectedDevice.value;
@@ -927,9 +996,9 @@ class AudioController extends ChangeNotifier {
           _startingLiveIssues = [];
           transport!.control(
             4,
-            metronome.value.beatDurationMs * activeSampleRate / 1000,
+            settings.beatDurationMs * activeSampleRate / 1000,
           );
-          transport!.control(5, metronome.value.beatsPerBar.toDouble());
+          transport!.control(5, settings.beatsPerBar.toDouble());
           transport!.control(2, metronomeOn.value ? 1 : 0);
           try {
             _temporaryDirectory ??= await Directory.systemTemp.createTemp(
@@ -983,6 +1052,7 @@ class AudioController extends ChangeNotifier {
       _trainingPlan = plan;
       _trainingCompletion = null;
       _rhythm = analyzer;
+      _takeScoreSession = sessionScore == null ? null : Object();
       _takeNotation = sessionNotation;
       _takeScoreRevision = scoreRevision;
       _takeInitialPlaybackMs = initialPlaybackMs;
@@ -1092,11 +1162,48 @@ class AudioController extends ChangeNotifier {
   Future<PlaybackScoreSource?> _readTakeNotation(
     String path,
     RhythmScoreDocument document,
-    RhythmScoreTrack track,
-  ) => readPlaybackScoreSource(
+    RhythmScoreTrack track, {
+    ScoreNotation notation = ScoreNotation.combined,
+  }) => readPlaybackScoreSource(
     File(path),
     track.notationTrackIndex ?? document.tracks.indexOf(track),
+    notation: notation,
   );
+
+  Future<PlaybackScoreSource?> _recoverHistoryNotation(
+    RecordingEntry history,
+    RhythmScore score,
+  ) async {
+    final projectId = history.practiceProjectId;
+    final itemId = history.practiceItemId;
+    if (projectId == null || itemId == null) return null;
+    try {
+      final project = (await practiceLog.projects())
+          .where((entry) => entry.id == projectId)
+          .firstOrNull;
+      if (project == null) return null;
+      final item = (await practiceLog.items(
+        project,
+      )).where((entry) => entry.id == itemId).firstOrNull;
+      if (item == null) return null;
+      final selection = await practiceLog.scoreSelection(project, item);
+      if (selection == null) return null;
+      final document = await loadScore(selection.file.path);
+      final track = _practiceScoreTrack(document, selection);
+      if (jsonEncode(track.score.toJson()) != jsonEncode(score.toJson())) {
+        return null;
+      }
+      return await _readTakeNotation(
+        selection.file.path,
+        document,
+        track,
+        notation: selection.notation,
+      );
+    } catch (_) {
+      // The history snapshot remains usable when the current library is absent.
+      return null;
+    }
+  }
 
   Future<void> stop() => _stopOperation ??= _stop().whenComplete(() {
     _stopOperation = null;
@@ -1128,6 +1235,10 @@ class AudioController extends ChangeNotifier {
         );
         if (!detectionIncomplete) {
           _rhythm.finish(
+            math.min(elapsedMs, _historyScoringEndMs ?? elapsedMs),
+          );
+        } else {
+          _rhythm.trimScoreLoop(
             math.min(elapsedMs, _historyScoringEndMs ?? elapsedMs),
           );
         }
@@ -1247,6 +1358,7 @@ class AudioController extends ChangeNotifier {
         practiceStartMs: practiceStartMs,
         statistics: originalStatistics,
         score: takeScore,
+        loopScore: takeLoopsScore,
         notation: _takeNotation,
         practiceProjectId: _takeProject?.id,
         practiceItemId: _takeItem?.id,
@@ -1407,12 +1519,7 @@ class AudioController extends ChangeNotifier {
           return;
         }
         _rhythm.processOnset(raw);
-        if (!takeImported && !_resultsScheduled) {
-          _resultsScheduled = true;
-          scheduleMicrotask(() {
-            if (!_disposed && _resultsScheduled) _publishResults();
-          });
-        }
+        if (!takeImported) _scheduleResultsPublication();
       },
       onError: (Object error) {
         if (_disposed) return;
@@ -1422,6 +1529,31 @@ class AudioController extends ChangeNotifier {
         unawaited(_recoverEngine());
       },
     );
+  }
+
+  void _onAnalyzedThrough() {
+    if (_disposed ||
+        !isCapturing.value ||
+        takeImported ||
+        detectionIncomplete) {
+      return;
+    }
+    final through = _analysisProgress?.value;
+    if (through == null || !through.isFinite) return;
+    final raw = through - _captureOriginMs;
+    if (raw < 0) return;
+    final end = _trainingPlan?.endMs ?? double.infinity;
+    if (_rhythm.advanceAnalysis(math.min(raw, end))) {
+      _scheduleResultsPublication();
+    }
+  }
+
+  void _scheduleResultsPublication() {
+    if (_resultsScheduled) return;
+    _resultsScheduled = true;
+    scheduleMicrotask(() {
+      if (!_disposed && _resultsScheduled) _publishResults();
+    });
   }
 
   void _onLiveIssue(LiveAudioIssue issue) {
@@ -1490,6 +1622,7 @@ class AudioController extends ChangeNotifier {
       ),
     );
     elapsedMs = math.max(elapsedMs, end + 1000 / chunk.sampleRate);
+    _rhythm.advanceScoreLoop(elapsedMs);
     if (state == SessionState.countIn && elapsedMs >= practiceStartMs) {
       state = SessionState.recording;
     }
@@ -1525,6 +1658,7 @@ class AudioController extends ChangeNotifier {
         elapsedMs,
         transport!.streamTimeMs.value - _captureOriginMs,
       );
+      _rhythm.advanceScoreLoop(elapsedMs);
       if (elapsedMs >= practiceStartMs) state = SessionState.recording;
       _checkTrainingEnd();
     }
@@ -1692,6 +1826,7 @@ class AudioController extends ChangeNotifier {
     takePath = null;
     savedPath = null;
     takeSettings = null;
+    _takeScoreSession = null;
     _takeNotation = null;
     _historyScoringEndMs = null;
     _trainingPlan = null;
@@ -1857,6 +1992,7 @@ class AudioController extends ChangeNotifier {
       metronomeOn.value = data['metronomeOn'] != false;
       flashOn = data['flashOn'] != false;
       randomSilenceOn = data['randomSilenceOn'] == true;
+      _scoreLoopEnabled = data['scoreLoopEnabled'] == true;
       maxSilentBeats =
           readNumber(
             'maxSilentBeats',
@@ -1886,6 +2022,11 @@ class AudioController extends ChangeNotifier {
       playbackClickOn = data['playbackClickOn'] != false;
       monitorVolume = readNumber('monitorVolume', 0, 1) ?? monitorVolume;
       clickVolume = readNumber('clickVolume', 0, 1) ?? clickVolume;
+      clickSound = MetronomeSound.values.firstWhere(
+        (sound) => sound.name == data['clickSound'],
+        orElse: () => MetronomeSound.classic,
+      );
+      clickPan = readNumber('clickPan', -1, 1) ?? 0;
       playbackVolume = readNumber('playbackVolume', 0, 1) ?? playbackVolume;
 
       final calibrations = data['calibrationByConfiguration'];
@@ -1921,6 +2062,7 @@ class AudioController extends ChangeNotifier {
         'metronomeOn': metronomeOn.value,
         'flashOn': flashOn,
         'randomSilenceOn': randomSilenceOn,
+        'scoreLoopEnabled': _scoreLoopEnabled,
         'maxSilentBeats': maxSilentBeats,
         'trainingMode': _training.mode.name,
         'trainingUnit': _training.unit.name,
@@ -1931,6 +2073,8 @@ class AudioController extends ChangeNotifier {
         'playbackClickOn': playbackClickOn,
         'monitorVolume': monitorVolume,
         'clickVolume': clickVolume,
+        'clickSound': clickSound.name,
+        'clickPan': clickPan,
         'playbackVolume': playbackVolume,
       });
       final file = _preferences;
@@ -1966,6 +2110,7 @@ class AudioController extends ChangeNotifier {
     pause();
     await transport?.closeEngine();
     await _preferencesWrite;
+    await practiceLog.flushScoreViews();
     final temporary = _temporaryDirectory;
     if (temporary != null && await temporary.exists()) {
       try {
@@ -1980,6 +2125,7 @@ class AudioController extends ChangeNotifier {
     if (_disposed) return;
     _disposed = true;
     _bridge.audioChunk.removeListener(_onAudioChunk);
+    _analysisProgress?.removeListener(_onAnalyzedThrough);
     transport?.streamTimeMs.removeListener(_onClock);
     transport?.playbackTimeMs.removeListener(_onPlaybackClock);
     transport?.playing.removeListener(_onPlayingChanged);

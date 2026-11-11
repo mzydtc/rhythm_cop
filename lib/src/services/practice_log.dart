@@ -383,21 +383,70 @@ final class PracticeScoreSelection {
     required this.file,
     required this.trackIndex,
     this.trackName,
+    this.notation = ScoreNotation.combined,
   });
 
   final File file;
   final int trackIndex;
   final String? trackName;
+  final ScoreNotation notation;
 }
+
+typedef ScoreViewSettings = ({double scale, bool tilePages});
 
 class PracticeLog {
   PracticeLog(this.root);
 
   final Directory root;
   static final _generatedSaves = <String, Future<void>>{};
+  final _scoreViews = <String, ScoreViewSettings?>{};
+  final _scoreViewWrites = <String, Future<void>>{};
 
   Directory scoreDirectory(PracticeProject project, PracticeItem? item) =>
       Directory('${_agendaDirectory(project, item).path}/score');
+
+  ScoreViewSettings? scoreView(PracticeProject project, PracticeItem? item) {
+    final path = scoreDirectory(project, item).path;
+    return _scoreViews.putIfAbsent(path, () {
+      try {
+        final data = jsonDecode(File('$path/view.json').readAsStringSync());
+        if (data case {
+          'scale': final num scale,
+        } when scale.isFinite && scale > 0 && scale <= 100) {
+          return (
+            scale: scale.toDouble(),
+            tilePages: data['tilePages'] == true,
+          );
+        }
+      } on Exception {
+        // A missing or unreadable preference uses the default fit.
+      }
+      return null;
+    });
+  }
+
+  Future<void> saveScoreView(
+    PracticeProject project,
+    PracticeItem? item,
+    ScoreViewSettings view,
+  ) {
+    final directory = scoreDirectory(project, item);
+    final path = directory.path;
+    _scoreViews[path] = view;
+    final pending = (_scoreViewWrites[path] ?? Future<void>.value()).then((
+      _,
+    ) async {
+      await directory.create(recursive: true);
+      await _write(directory, {
+        'scale': view.scale,
+        'tilePages': view.tilePages,
+      }, name: 'view.json');
+    });
+    _scoreViewWrites[path] = pending.catchError((Object _) {});
+    return pending;
+  }
+
+  Future<void> flushScoreViews() async => Future.wait(_scoreViewWrites.values);
 
   Future<List<File>> scorePages(
     PracticeProject project,
@@ -583,6 +632,7 @@ class PracticeLog {
       file: file,
       trackIndex: trackIndex,
       trackName: trackName as String?,
+      notation: ScoreNotation.fromStoredName(data['notation']),
     );
   }
 
@@ -601,6 +651,7 @@ class PracticeLog {
     required File? file,
     int trackIndex = 0,
     String? trackName,
+    ScoreNotation notation = ScoreNotation.combined,
   }) async {
     if (trackIndex < 0) throw ArgumentError.value(trackIndex, 'trackIndex');
     final directory = scoreDirectory(project, item);
@@ -619,6 +670,8 @@ class PracticeLog {
       'file': path,
       if (path != null) 'trackIndex': trackIndex,
       if (path != null && trackName != null) 'trackName': trackName,
+      if (path != null && notation != ScoreNotation.combined)
+        'notation': notation.name,
     }, name: 'selection.json');
   }
 

@@ -6,7 +6,7 @@ import '../models/rhythm_score.dart';
 import 'alpha_tab_process.dart';
 import 'score_loader.dart';
 
-enum ScoreNotation { standard, tablature, combined }
+export 'score_loader.dart' show ScoreNotation;
 
 final class ScoreRenderTrack {
   const ScoreRenderTrack({
@@ -25,13 +25,16 @@ final class ScoreRenderPage {
     required this.bytes,
     required this.width,
     required this.height,
+    this.systems = const [],
   });
 
   final Uint8List bytes;
   final double width;
   final double height;
+  final List<ScoreRenderSystem> systems;
 }
 
+typedef ScoreRenderSystem = ({double top, double bottom});
 typedef ScoreRenderAnchor = ({int page, double x, double top, double bottom});
 
 final class RenderedScore {
@@ -47,7 +50,9 @@ final class RenderedScore {
   final List<ScoreRenderTrack> tracks;
   final List<ScoreRenderPage> pages;
   final ScoreNotation notation;
-  final List<ScoreRenderAnchor> anchors;
+
+  /// One entry per scoring target when rendered for playback.
+  final List<ScoreRenderAnchor?> anchors;
 }
 
 abstract interface class ScoreRenderer {
@@ -60,22 +65,28 @@ abstract interface class ScoreRenderer {
 
 /// Engraves the original score with alphaTab and its SMuFL music font.
 final class AlphaTabScoreRenderer implements ScoreRenderer {
-  const AlphaTabScoreRenderer({this.nodeExecutable, this.helper});
+  const AlphaTabScoreRenderer({
+    this.nodeExecutable,
+    this.helper,
+    this.usePracticeTempo = false,
+  });
 
   final String? nodeExecutable;
   final File? helper;
+  final bool usePracticeTempo;
 
   @override
   Future<RenderedScore> render(
     File file, {
     int trackIndex = 0,
     ScoreNotation notation = ScoreNotation.combined,
-  }) => _render(file, trackIndex, notation);
+  }) => _render(file, trackIndex, notation, usePracticeTempo: usePracticeTempo);
 
   Future<RenderedScore> renderForPlayback(
     PlaybackScoreSource source,
-    RhythmScore score,
-  ) async {
+    RhythmScore score, {
+    bool usePracticeTempo = false,
+  }) async {
     final directory = await Directory.systemTemp.createTemp('rhythm-score-');
     final file = File.fromUri(
       directory.uri.resolve('score.${source.extension}'),
@@ -85,8 +96,9 @@ final class AlphaTabScoreRenderer implements ScoreRenderer {
       return await _render(
         file,
         source.trackIndex,
-        ScoreNotation.combined,
+        source.notation,
         score: score,
+        usePracticeTempo: usePracticeTempo,
       );
     } finally {
       if (await file.exists()) await file.delete();
@@ -99,6 +111,7 @@ final class AlphaTabScoreRenderer implements ScoreRenderer {
     int trackIndex,
     ScoreNotation notation, {
     RhythmScore? score,
+    bool usePracticeTempo = false,
   }) async {
     final process = AlphaTabProcess(
       nodeExecutable: nodeExecutable,
@@ -108,7 +121,12 @@ final class AlphaTabScoreRenderer implements ScoreRenderer {
       'render_score.mjs',
       file,
       action: '渲染谱例',
-      arguments: ['$trackIndex', notation.name, if (score != null) 'playback'],
+      arguments: [
+        '$trackIndex',
+        notation.name,
+        if (score != null) usePracticeTempo ? 'practice' : 'playback',
+        if (score == null && usePracticeTempo) 'practice-preview',
+      ],
       outputLimit: 64 * 1024 * 1024,
     );
     final decoded = jsonDecode(output);
@@ -140,14 +158,16 @@ final class AlphaTabScoreRenderer implements ScoreRenderer {
     throw const FormatException('谱例渲染结果不完整。');
   }
 
-  static List<ScoreRenderAnchor> _readAnchors(
+  static List<ScoreRenderAnchor?> _readAnchors(
     Object? value,
     List<ScoreRenderPage> pages,
     RhythmScore score,
   ) {
-    if (value is List && value.length == score.attacks.length) {
-      final anchors = <ScoreRenderAnchor>[];
-      for (final (index, anchor) in value.indexed) {
+    final anchors = List<ScoreRenderAnchor?>.filled(score.attacks.length, null);
+    if (value is List) {
+      const tolerance = 1e-7;
+      var attack = 0;
+      for (final anchor in value) {
         if (anchor
             case {
               'position': final num position,
@@ -156,7 +176,7 @@ final class AlphaTabScoreRenderer implements ScoreRenderer {
               'top': final num top,
               'bottom': final num bottom,
             }
-            when (position - score.attacks[index].asDouble).abs() < 1e-7 &&
+            when position.isFinite &&
                 page >= 0 &&
                 page < pages.length &&
                 x >= 0 &&
@@ -164,19 +184,24 @@ final class AlphaTabScoreRenderer implements ScoreRenderer {
                 top >= 0 &&
                 top < bottom &&
                 bottom <= pages[page].height) {
-          anchors.add((
+          while (attack < score.attacks.length &&
+              score.attacks[attack].asDouble < position - tolerance) {
+            attack++;
+          }
+          if (attack == score.attacks.length) break;
+          if ((position - score.attacks[attack].asDouble).abs() > tolerance) {
+            continue;
+          }
+          anchors[attack++] = (
             page: page,
             x: x.toDouble(),
             top: top.toDouble(),
             bottom: bottom.toDouble(),
-          ));
-        } else {
-          throw const FormatException('原谱音符位置与练习时间轴不一致。');
+          );
         }
       }
-      return List.unmodifiable(anchors);
     }
-    throw const FormatException('原谱音符位置与练习时间轴不一致。');
+    return List.unmodifiable(anchors);
   }
 
   static ScoreRenderTrack _readTrack(Object? value) {
@@ -204,8 +229,21 @@ final class AlphaTabScoreRenderer implements ScoreRenderer {
         bytes: base64Decode(png),
         width: width.toDouble(),
         height: height.toDouble(),
+        systems: _readSystems((value as Map)['systems'], height),
       );
     }
     throw const FormatException('无法读取谱面页面。');
+  }
+
+  static List<ScoreRenderSystem> _readSystems(Object? value, num height) {
+    if (value is! List) return const [];
+    return List.unmodifiable([
+      for (final system in value)
+        if (system case {
+          'top': final num top,
+          'bottom': final num bottom,
+        } when top >= 0 && top < bottom && bottom <= height)
+          (top: top.toDouble(), bottom: bottom.toDouble()),
+    ]);
   }
 }

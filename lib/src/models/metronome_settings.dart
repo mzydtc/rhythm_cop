@@ -14,6 +14,7 @@ class MetronomeSettings {
     required this.beatsPerBar,
     required this.beatUnit,
     this.tempoChanges = const [],
+    this.tempoLoop,
   });
 
   final double bpm;
@@ -23,6 +24,7 @@ class MetronomeSettings {
   final int beatsPerBar;
   final int beatUnit;
   final List<TempoChange> tempoChanges;
+  final TempoLoop? tempoLoop;
 
   double get beatDurationMs => 60000 / bpm * (4 / beatUnit);
 
@@ -30,21 +32,35 @@ class MetronomeSettings {
 
   double beatDurationAt(double tempo) => 60000 / tempo * (4 / beatUnit);
 
-  double bpmAt(double timeMs) => _tempoAt(timeMs)?.bpm ?? bpm;
+  double bpmAt(double timeMs) {
+    final loop = tempoLoop;
+    final local = loop == null
+        ? timeMs
+        : timeMs - loop.cycleAtTime(timeMs) * loop.durationMs;
+    return _tempoAt(local)?.bpm ?? bpm;
+  }
 
   double beatAt(double timeMs) {
-    final change = _tempoAt(timeMs);
-    return change == null
-        ? timeMs / beatDurationMs
+    final loop = tempoLoop;
+    final cycle = loop?.cycleAtTime(timeMs) ?? 0;
+    final local = loop == null ? timeMs : timeMs - cycle * loop.durationMs;
+    final change = _tempoAt(local);
+    final beat = change == null
+        ? local / beatDurationMs
         : change.beat.toDouble() +
-              (timeMs - change.timeMs) / beatDurationAt(change.bpm);
+              (local - change.timeMs) / beatDurationAt(change.bpm);
+    return beat + cycle * (loop?.durationBeats ?? 0);
   }
 
   double timeAtBeat(double beat) {
-    final change = _tempoAt(beat, byBeat: true);
-    return change == null
-        ? beat * beatDurationMs
-        : change.timeMs + (beat - change.beat) * beatDurationAt(change.bpm);
+    final loop = tempoLoop;
+    final cycle = loop?.cycleAtBeat(beat) ?? 0;
+    final local = loop == null ? beat : beat - cycle * loop.durationBeats;
+    final change = _tempoAt(local, byBeat: true);
+    final time = change == null
+        ? local * beatDurationMs
+        : change.timeMs + (local - change.beat) * beatDurationAt(change.bpm);
+    return time + cycle * (loop?.durationMs ?? 0);
   }
 
   TempoChange? _tempoAt(double position, {bool byBeat = false}) {
@@ -69,6 +85,7 @@ class MetronomeSettings {
     int? beatsPerBar,
     int? beatUnit,
     List<TempoChange>? tempoChanges,
+    TempoLoop? tempoLoop,
   }) {
     return MetronomeSettings(
       bpm: bpm ?? this.bpm,
@@ -78,8 +95,30 @@ class MetronomeSettings {
       beatsPerBar: beatsPerBar ?? this.beatsPerBar,
       beatUnit: beatUnit ?? this.beatUnit,
       tempoChanges: tempoChanges ?? this.tempoChanges,
+      tempoLoop: tempoLoop ?? this.tempoLoop,
     );
   }
+}
+
+/// Reuses the tempo stages in one pass of the score on a continuous timeline.
+@immutable
+class TempoLoop {
+  const TempoLoop(
+    this.startMs,
+    this.startBeat,
+    this.durationMs,
+    this.durationBeats,
+  );
+
+  final double startMs, startBeat, durationMs, durationBeats;
+
+  int cycleAtTime(double timeMs) => _cycle(timeMs, startMs, durationMs);
+  int cycleAtBeat(double beat) => _cycle(beat, startBeat, durationBeats);
+
+  int _cycle(double value, double start, double duration) =>
+      value.isFinite && value > start
+      ? ((value - start) / duration).floor()
+      : 0;
 }
 
 @immutable

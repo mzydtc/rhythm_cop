@@ -71,7 +71,7 @@ class AudioStatusBar extends StatelessWidget {
           ),
           _metronomeToggle(context),
           SizedBox(
-            width: 164,
+            width: 152,
             child: Column(
               mainAxisSize: MainAxisSize.min,
               children: [
@@ -122,7 +122,7 @@ class AudioStatusBar extends StatelessWidget {
                 2 => _monitorControls(apply),
                 _ => <Widget>[
                   ShadSwitch(
-                    label: const Text('GATE'),
+                    label: const Text('启用检测门限'),
                     value: gateEnabled,
                     onChanged: (value) => update(() => gateEnabled = value),
                   ),
@@ -149,7 +149,13 @@ class AudioStatusBar extends StatelessWidget {
                 ],
               };
               return ShadDialog(
-                title: const Text('系统设置'),
+                title: Text(
+                  '系统设置',
+                  style: Theme.of(context).textTheme.titleLarge,
+                ),
+                constraints: BoxConstraints.tightFor(
+                  width: MediaQuery.sizeOf(context).width * .6,
+                ),
                 actions: [
                   ShadButton.ghost(
                     onPressed: applying ? null : () => Navigator.pop(context),
@@ -157,7 +163,6 @@ class AudioStatusBar extends StatelessWidget {
                   ),
                 ],
                 child: SizedBox(
-                  width: 640,
                   height: math.min(
                     420,
                     MediaQuery.sizeOf(context).height * .58,
@@ -167,22 +172,29 @@ class AudioStatusBar extends StatelessWidget {
                     children: [
                       SizedBox(
                         width: 104,
-                        child: Material(
-                          type: MaterialType.transparency,
-                          child: ListView(
-                            children: [
-                              for (final (i, name) in names.indexed)
-                                ListTile(
-                                  key: ValueKey(keys[i]),
-                                  dense: true,
-                                  title: Text(name),
+                        child: ListView(
+                          padding: EdgeInsets.zero,
+                          children: [
+                            for (final (i, name) in names.indexed)
+                              Padding(
+                                padding: const EdgeInsets.only(bottom: 4),
+                                child: Semantics(
                                   selected: i == tab,
-                                  onTap: applying
-                                      ? null
-                                      : () => update(() => tab = i),
+                                  child: ShadButton.raw(
+                                    key: ValueKey(keys[i]),
+                                    variant: i == tab
+                                        ? ShadButtonVariant.secondary
+                                        : ShadButtonVariant.ghost,
+                                    size: ShadButtonSize.sm,
+                                    mainAxisAlignment: MainAxisAlignment.start,
+                                    onPressed: applying
+                                        ? null
+                                        : () => update(() => tab = i),
+                                    child: Text(name),
+                                  ),
                                 ),
-                            ],
-                          ),
+                              ),
+                          ],
                         ),
                       ),
                       const VerticalDivider(),
@@ -194,18 +206,21 @@ class AudioStatusBar extends StatelessWidget {
                               (tab == 0 && c.deviceLocked),
                           child: SingleChildScrollView(
                             key: ValueKey(tab),
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.stretch,
-                              children: [
-                                Text(
-                                  '${names[tab]}设置',
-                                  style: Theme.of(
-                                    context,
-                                  ).textTheme.titleMedium,
-                                ),
-                                const SizedBox(height: 12),
-                                ...fields,
-                              ],
+                            child: DefaultTextStyle.merge(
+                              style: ShadTheme.of(context).textTheme.p,
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.stretch,
+                                children: [
+                                  Text(
+                                    '${names[tab]}设置',
+                                    style: Theme.of(
+                                      context,
+                                    ).textTheme.titleMedium,
+                                  ),
+                                  const SizedBox(height: 12),
+                                  ...fields,
+                                ],
+                              ),
                             ),
                           ),
                         ),
@@ -333,8 +348,8 @@ class AudioStatusBar extends StatelessWidget {
         shadowColor: Colors.transparent,
         backgroundColor: Colors.transparent,
         side: large ? const BorderSide(color: RhythmColors.border) : null,
-        fixedSize: Size.square(large ? 52 : 28),
-        minimumSize: large ? null : const Size.square(28),
+        fixedSize: Size.square(large ? 52 : 24),
+        minimumSize: large ? null : const Size.square(24),
         padding: large ? null : EdgeInsets.zero,
         tapTargetSize: large ? null : MaterialTapTargetSize.shrinkWrap,
       ),
@@ -393,6 +408,12 @@ class AudioStatusBar extends StatelessWidget {
             final sideBySide = size.width >= 720;
             return ShadDialog(
               title: const Text('节拍器设置'),
+              constraints: BoxConstraints.tightFor(
+                width: math.min(
+                  size.width - 32,
+                  advanced && sideBySide ? 840 : 500,
+                ),
+              ),
               actions: [
                 ShadButton.ghost(
                   onPressed: () => update(() => advanced = !advanced),
@@ -408,7 +429,6 @@ class AudioStatusBar extends StatelessWidget {
                 ),
               ],
               child: SizedBox(
-                width: advanced && sideBySide ? 820 : 480,
                 child: ConstrainedBox(
                   constraints: BoxConstraints(maxHeight: size.height * .65),
                   child: Row(
@@ -477,6 +497,24 @@ class AudioStatusBar extends StatelessWidget {
                     beatsPerBar: value.$1,
                     beatUnit: value.$2,
                   ),
+          ),
+        ),
+        const SizedBox(height: 12),
+        _pair(
+          _choice<MetronomeSound>(
+            '音色',
+            c.clickSound,
+            MetronomeSound.values,
+            (sound) => sound.label,
+            (sound) => c.setClick(tone: sound),
+          ),
+          RhythmNumberField(
+            label: '声像（左 / 右）',
+            value: c.clickPan * 100,
+            min: -100,
+            max: 100,
+            unit: '%',
+            onChanged: (v) => c.setClick(pan: v / 100),
           ),
         ),
         const SizedBox(height: 12),
@@ -900,7 +938,7 @@ class _AudioStatusItem extends StatelessWidget {
     builder: (_) => Text('$title · $value'),
     child: ShadButton.ghost(
       size: ShadButtonSize.sm,
-      height: 26,
+      height: 24,
       padding: const EdgeInsets.symmetric(horizontal: 5),
       gap: 4,
       enabled: onPressed != null,
@@ -1018,7 +1056,7 @@ class _LevelMeterState extends State<_LevelMeter>
         ? '${peakDb.toStringAsFixed(1)} dBFS'
         : '−∞ dBFS';
     return Padding(
-      padding: EdgeInsets.symmetric(vertical: widget.compact ? 1 : 4),
+      padding: EdgeInsets.symmetric(vertical: widget.compact ? 0 : 4),
       child: Row(
         children: [
           Text(widget.label, style: style),

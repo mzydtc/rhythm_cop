@@ -59,7 +59,7 @@ class PracticeSchedule extends StatelessWidget {
                 FilledButton.icon(
                   onPressed: pending.isEmpty ? null : () => onStartAll(pending),
                   icon: const Icon(Icons.playlist_play),
-                  label: const Text('全部开始练习'),
+                  label: const Text('进入练习队列'),
                 ),
             ],
           ),
@@ -135,7 +135,7 @@ class PracticeSchedule extends StatelessWidget {
         if (canStart)
           FilledButton.tonal(
             onPressed: entry.skipped ? null : () => onStart(entry),
-            child: const Text('开始计划'),
+            child: const Text('进入练习'),
           ),
         if (canStart &&
             !entry.skipped &&

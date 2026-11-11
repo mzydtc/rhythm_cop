@@ -10,17 +10,21 @@ import 'package:rhythm_cop/src/models/rhythm_score.dart';
 import 'package:rhythm_cop/src/models/subdivision.dart';
 import 'package:rhythm_cop/src/services/audio_backend.dart';
 import 'package:rhythm_cop/src/services/audio_controller.dart';
+import 'package:rhythm_cop/src/services/practice_log.dart';
+import 'package:rhythm_cop/src/services/score_loader.dart';
 import 'package:rhythm_cop/src/services/session_backend.dart';
 import 'package:rhythm_cop/src/ui/home_page.dart';
 import 'package:rhythm_cop/src/ui/rhythm_theme.dart';
 import 'support/fake_audio_backend.dart';
 
 class FakeDuplex extends FakeAudioBackend
-    implements SessionBackend, LiveAudioIssueSource {
+    implements SessionBackend, LiveAudioIssueSource, LiveAnalysisProgress {
   @override
   final ValueNotifier<double> outputLevel = ValueNotifier(0);
   @override
   final ValueNotifier<double> streamTimeMs = ValueNotifier(0);
+  @override
+  final ValueNotifier<double?> analyzedThroughMs = ValueNotifier(null);
   @override
   final ValueNotifier<double> playbackTimeMs = ValueNotifier(0);
   @override
@@ -88,6 +92,7 @@ class FakeDuplex extends FakeAudioBackend
 
   @override
   Future<void> dispose() async {
+    analyzedThroughMs.dispose();
     await issues.close();
     await super.dispose();
   }
@@ -116,6 +121,115 @@ void main() {
     b.events.add(DetectedOnset(timestampMs: ms));
     await Future<void>.delayed(Duration.zero);
   }
+
+  test(
+    'a scored take uses the metronome meter for the count-in and clicks',
+    () async {
+      final score = RhythmScore(
+        attacks: [
+          (numerator: 0, denominator: 1),
+          (numerator: 1, denominator: 2),
+        ],
+        duration: (numerator: 3, denominator: 1),
+        measures: [
+          RhythmMeasure(
+            start: (numerator: 0, denominator: 1),
+            duration: (numerator: 3, denominator: 1),
+            beats: 6,
+            beatUnit: 8,
+            number: '1',
+          ),
+        ],
+      );
+      c.updateMetronome(beatsPerBar: 3, beatUnit: 4);
+      await c.start(score: score);
+      expect(c.takeSettings!.beatsPerBar, 3);
+      expect(c.takeSettings!.beatUnit, 4);
+      expect(c.practiceStartMs, 1800);
+      expect(c.takeScoreTimeline!.targetsMs, [1800, 2100]);
+      expect(b.controls[4], 28800);
+      expect(b.controls[5], 3);
+    },
+  );
+
+  test(
+    'score loops follow tempo changes and archive each captured pass',
+    () async {
+      final score = RhythmScore(
+        attacks: [
+          (numerator: 0, denominator: 1),
+          (numerator: 1, denominator: 1),
+        ],
+        duration: (numerator: 2, denominator: 1),
+        tempos: const [
+          RhythmTempo(position: (numerator: 0, denominator: 1), bpm: 100),
+          RhythmTempo(position: (numerator: 1, denominator: 1), bpm: 50),
+        ],
+      );
+      c.setHistoryEnabled(true);
+      c.setScoreLoopEnabled(true);
+      await c.start(score: score);
+      final session = c.takeScoreSession;
+      expect(session, isNotNull);
+      expect(c.takeLoopsScore, isTrue);
+      expect(c.takeScoreRepeats, 2);
+      expect(c.takeScoreTimeline!.targetsMs, [2400, 3000, 4200, 4800]);
+      expect(c.takeSettings!.bpmAt(4199), 50);
+      expect(c.takeSettings!.bpmAt(4200), 100);
+      expect(c.takeSettings!.bpmAt(4800), 50);
+
+      for (final time in [2400.0, 3000.0, 4200.0, 6000.0]) {
+        await attack(time);
+      }
+      b.streamTimeMs.value = 6200;
+      expect(c.takeScoreRepeats, 4);
+      expect(c.takeScoreSession, same(session));
+      expect(c.isCapturing.value, isTrue);
+      await c.stop();
+      expect(c.takeScoreRepeats, 3);
+      expect(c.originalStatistics.onTime, 4);
+      expect(c.originalStatistics.missed, 1);
+      expect(
+        c.originalEvents
+            .where((e) => e.kind == OnsetKind.missed)
+            .single
+            .targetTimestampMs,
+        4800,
+      );
+      expect(c.takeScoreTimeline!.targetsMs, [
+        2400,
+        3000,
+        4200,
+        4800,
+        6000,
+        6600,
+      ]);
+      c.reanalyze();
+      expect(c.analysisStatistics.value?.onTime, 4);
+      expect(c.analysisStatistics.value?.missed, 1);
+      expect(c.takeScoreSession, same(session));
+
+      final entry = (await c.listHistory()).single;
+      c.setScoreLoopEnabled(false);
+      b.fileSupported = true;
+      expect(await c.loadHistory(entry), isTrue);
+      expect(c.takeLoopsScore, isTrue);
+      expect(c.takeScoreSession, isNot(same(session)));
+      expect(c.takeSettings!.bpmAt(4800), 50);
+      b.audioChunk.value = AudioChunk(
+        List.filled(480, .25),
+        1,
+        48000,
+        6200 - 1000 / 48000,
+      );
+      for (final time in [2400.0, 3000.0, 4200.0, 6000.0]) {
+        await attack(time);
+      }
+      await c.stop();
+      expect(c.takeScoreRepeats, 3);
+      expect(c.originalStatistics.missed, 1);
+    },
+  );
 
   testWidgets('the practice panel shares playback across waveform and score', (
     tester,
@@ -147,17 +261,19 @@ void main() {
     final waveform = find.byKey(const Key('wave-canvas'));
     final pages = find.byKey(const Key('session-score-pages'));
     expect(waveform, findsOneWidget);
-    await tester.tap(find.text('谱例'));
+    expect(pages, findsNothing);
+    await tester.tap(find.text('谱面'));
     await tester.pumpAndSettle();
+    expect(waveform, findsNothing);
     expect(pages, findsOneWidget);
     expect(
       tester.widget<Icon>(find.byKey(const Key('score-mark-0'))).color,
       RhythmColors.success,
     );
-    expect(
-      tester.widget<Icon>(find.byKey(const Key('score-mark-1'))).color,
-      RhythmColors.danger,
-    );
+    final deviation = tester
+        .widget<Icon>(find.byKey(const Key('score-mark-1')))
+        .color!;
+    expect(deviation.r, greaterThan(deviation.g));
 
     await tester.tap(find.byTooltip('播放'));
     await tester.pumpAndSettle();
@@ -169,18 +285,87 @@ void main() {
     await tester.pump();
     expect(find.byKey(const Key('score-cursor-1')), findsOneWidget);
 
-    await tester.tap(find.text('波形'));
+    await tester.tap(find.text('同时显示'));
     await tester.pumpAndSettle();
     expect(waveform, findsOneWidget);
+    expect(pages, findsOneWidget);
     expect(c.state, SessionState.playback);
     expect(c.playbackMs, 3000);
-    await tester.tap(find.text('谱例'));
-    await tester.pumpAndSettle();
     await tester.tap(find.byTooltip('暂停'));
     await tester.pumpAndSettle();
     expect(c.state, SessionState.paused);
     expect(find.byKey(const Key('score-cursor-1')), findsOneWidget);
   });
+
+  testWidgets(
+    'silent windows add red marks during capture across loop passes',
+    (tester) async {
+      await tester.pumpWidget(
+        ShadApp(
+          theme: rhythmComponentTheme,
+          materialThemeBuilder: rhythmMaterialTheme,
+          home: HomePage(controller: c),
+        ),
+      );
+      await tester.tap(find.text('谱面'));
+      await tester.pumpAndSettle();
+      await tester.runAsync(() async {
+        b.streamTimeMs.value = 1000;
+        c.selectPracticeProject(quickStartProject, item: quickStartItem);
+        await c.practiceLog.saveScoreView(quickStartProject, quickStartItem, (
+          scale: .5,
+          tilePages: false,
+        ));
+        c.setScoreLoopEnabled(true);
+        await c.start(
+          score: RhythmScore(
+            attacks: [
+              (numerator: 0, denominator: 1),
+              (numerator: 1, denominator: 1),
+            ],
+            duration: (numerator: 2, denominator: 1),
+          ),
+        );
+        b.streamTimeMs.value = 4790;
+      });
+      await tester.pumpAndSettle();
+      final mark = find.byKey(const Key('score-mark-2'));
+      expect(mark, findsNothing);
+      expect(c.statistics.value.missed, 0);
+
+      await tester.runAsync(() async {
+        // The device clock is already ahead of this delayed, accurate attack.
+        await attack(3400);
+        b.analyzedThroughMs.value = 4050;
+        await Future<void>.delayed(Duration.zero);
+      });
+      await tester.pump();
+      expect(c.statistics.value.onTime, 1);
+      expect(c.statistics.value.missed, 0);
+
+      b.analyzedThroughMs.value = 4651;
+      await tester.pumpAndSettle();
+      expect(c.statistics.value.missed, 2);
+      expect(
+        c.allOnsets.value
+            .where((e) => e.kind == OnsetKind.missed)
+            .map((e) => e.targetTimestampMs),
+        [3000, 3600],
+      );
+      expect(tester.widget<Icon>(mark).color, const Color(0xFF761B32));
+      expect(c.isCapturing.value, isTrue);
+      expect(find.byKey(const Key('score-mark-3')), findsNothing);
+      final pages = find.byKey(const Key('session-score-pages'));
+      final secondPass = find.byKey(const Key('score-page-1-0'));
+      expect(tester.getSize(secondPass).width, 400);
+      final liveViewport = tester.getRect(pages);
+      final livePage = tester.getRect(secondPass);
+      await tester.runAsync(c.stop);
+      await tester.pumpAndSettle();
+      expect(tester.getRect(pages), liveViewport);
+      expect(tester.getRect(secondPass), livePage);
+    },
+  );
 
   test(
     'standalone metronome plays and changes tempo without recording',
@@ -221,7 +406,7 @@ void main() {
       c.applyPracticePlan(project, item, plan);
       expect(c.training.mode, TrainingMode.stop);
       expect(c.training.seconds, 240);
-      await c.start(assessmentGoal: plan.accuracyGoal);
+      await c.start();
       await attack(2400);
       b.streamTimeMs.value = 4500;
       await c.stop();
@@ -775,12 +960,14 @@ void main() {
         file: stored,
         trackIndex: 1,
         trackName: 'Lead\u00a0Guitar',
+        notation: ScoreNotation.standard,
       );
       c.selectPracticeProject(project, item: item);
       c.setHistoryEnabled(true);
       await c.start();
       expect(b.startCalls, 1);
       expect(c.takeNotation?.trackIndex, 1);
+      expect(c.takeNotation?.notation, ScoreNotation.standard);
       final notationBytes = c.takeNotation!.bytes;
       expect(c.takeSettings!.tempoChanges.single.beat, 4.5);
       expect(c.takeSettings!.tempoChanges.single.bpm, 50);
@@ -794,10 +981,21 @@ void main() {
       expect(c.scoreCorrect, isTrue);
 
       final archived = (await c.listHistory()).single;
-      await stored.delete();
       b.fileSupported = true;
+      final archivedScore = File.fromUri(
+        archived.directory.uri.resolve('score.musicxml'),
+      );
+      await archivedScore.delete();
+      expect(await c.loadHistory(archived), isTrue);
+      expect(c.takeNotation?.bytes, notationBytes);
+      expect(c.takeNotation?.notation, ScoreNotation.standard);
+      await c.stop();
+
+      await archivedScore.writeAsBytes(notationBytes);
+      await stored.delete();
       expect(await c.loadHistory(archived), isTrue);
       expect(c.takeNotation?.trackIndex, 1);
+      expect(c.takeNotation?.notation, ScoreNotation.standard);
       expect(c.takeNotation?.bytes, notationBytes);
       await c.stop();
     },
@@ -969,7 +1167,7 @@ void main() {
       expect(c.unsaved, isTrue);
       expect(c.metronome.value.calibrationMs, 18);
       expect(c.takeSettings!.calibrationMs, 0);
-      await Future<void>.delayed(const Duration(milliseconds: 20));
+      await c.shutdown();
       expect(
         File('${directory.path}/settings.json').readAsStringSync(),
         contains('18'),

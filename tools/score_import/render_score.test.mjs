@@ -3,7 +3,7 @@ import { mkdtemp, rm, rmdir, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { exporter, importer } from '@coderline/alphatab';
+import { exporter, importer, model } from '@coderline/alphatab';
 import { renderScoreFile } from './render_score.mjs';
 
 async function withScore(name, source, run) {
@@ -65,6 +65,16 @@ test('renders plain MusicXML using standard notation when fingering is absent', 
   });
 });
 
+test('practice engraving hides the written tempo and keeps playback anchors', async () => {
+  const score = importer.ScoreLoader.loadAlphaTex(String.raw`\tempo 137 :4 3.6 5.6 3.5 5.5`);
+  await withScore('practice-tempo.gp', new exporter.Gp7Exporter().export(score), async path => {
+    const preview = await renderScoreFile(path);
+    const practice = await renderScoreFile(path, 0, 'combined', true, true);
+    assert.notEqual(practice.pages[0].png, preview.pages[0].png);
+    assert.deepEqual(practice.anchors.map(anchor => anchor.position), [0, 1, 2, 3]);
+  });
+});
+
 test('renders both staves when MusicXML specifies guitar strings and frets', async () => {
   const source = `<?xml version="1.0" encoding="UTF-8"?>
     <score-partwise version="4.0">
@@ -94,11 +104,32 @@ test('paginates a longer score without splitting systems', async () => {
   );
   await withScore('long score.gp', new exporter.Gp7Exporter().export(score), async path => {
     const result = await renderScoreFile(path);
+    const playback = await renderScoreFile(path, 0, 'combined', true);
     assert.ok(result.pages.length > 1);
+    const pageLayouts = score => score.pages.map(({ width, height, systems }) => ({ width, height, systems }));
+    assert.deepEqual(pageLayouts(playback), pageLayouts(result));
+    assert.equal(playback.anchors.length, 52 * 8);
+    assert.ok(playback.anchors.some(anchor => anchor.page > 0));
+    for (const anchor of playback.anchors) {
+      const page = playback.pages[anchor.page];
+      assert.ok(anchor.top >= 0 && anchor.bottom < page.height,
+        `Attack at ${anchor.position} falls outside page ${anchor.page + 1}`);
+      assert.ok(page.systems.some(system => system.top <= anchor.top && system.bottom >= anchor.bottom));
+    }
     for (const page of result.pages) {
       checkPng(page);
       assert.ok(page.height <= 2264);
     }
+  });
+});
+
+test('keeps engraved notes when a tremolo has additional scored attacks', async () => {
+  const score = importer.ScoreLoader.loadAlphaTex(':4 3.6 5.6 r r');
+  score.tracks[0].staves[0].bars[0].voices[0].beats[0].tremoloSpeed = model.Duration.Sixteenth;
+  await withScore('tremolo.gp', new exporter.Gp7Exporter().export(score), async path => {
+    const { pages, anchors } = await renderScoreFile(path, 0, 'combined', true);
+    checkPng(pages[0]);
+    assert.deepEqual(anchors.map(anchor => anchor.position), [0, 1]);
   });
 });
 

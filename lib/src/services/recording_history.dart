@@ -87,6 +87,7 @@ class RecordingHistory {
     required double practiceStartMs,
     required TimingStatistics statistics,
     RhythmScore? score,
+    bool loopScore = false,
     PlaybackScoreSource? notation,
     String? practiceProjectId,
     String? practiceItemId,
@@ -132,11 +133,23 @@ class RecordingHistory {
               for (final change in settings.tempoChanges)
                 [change.timeMs, change.beat, change.bpm],
             ],
+          if (settings.tempoLoop case final loop?)
+            'tempoLoop': [
+              loop.startMs,
+              loop.startBeat,
+              loop.durationMs,
+              loop.durationBeats,
+            ],
         },
         'practiceStartMs': practiceStartMs,
         if (score != null) 'score': score.toJson(),
+        if (loopScore) 'loopScore': true,
         if (notation != null)
-          'notation': [notation.extension, notation.trackIndex],
+          'notation': [
+            notation.extension,
+            notation.trackIndex,
+            notation.notation.name,
+          ],
       });
       final suffix = staging.uri.pathSegments.reversed.skip(1).first;
       final committed = await staging.rename('${root.path}/take-$suffix');
@@ -160,6 +173,7 @@ class RecordingHistory {
       MetronomeSettings settings,
       double practiceStartMs,
       RhythmScore? score,
+      bool loopScore,
       PlaybackScoreSource? notation,
     })
   >
@@ -170,14 +184,39 @@ class RecordingHistory {
     final data = await _read(entry.directory, 'snapshot');
     final settings = data['settings'] as Map<String, dynamic>;
     final score = data['score'] as Map<String, dynamic>?;
+    TempoLoop? tempoLoop;
+    if (settings['tempoLoop']
+        case [
+          final num startMs,
+          final num startBeat,
+          final num durationMs,
+          final num durationBeats,
+        ]
+        when startMs.isFinite &&
+            startMs >= 0 &&
+            startBeat.isFinite &&
+            startBeat >= 0 &&
+            durationMs.isFinite &&
+            durationMs > 0 &&
+            durationBeats.isFinite &&
+            durationBeats > 0) {
+      tempoLoop = TempoLoop(
+        startMs.toDouble(),
+        startBeat.toDouble(),
+        durationMs.toDouble(),
+        durationBeats.toDouble(),
+      );
+    }
     PlaybackScoreSource? notation;
     if (data['notation'] case [
       final String extension,
       final int trackIndex,
+      ...final options,
     ] when notationScoreExtensions.contains(extension) && trackIndex >= 0) {
       notation = await readPlaybackScoreSource(
         File.fromUri(entry.directory.uri.resolve('score.$extension')),
         trackIndex,
+        notation: ScoreNotation.fromStoredName(options.firstOrNull),
       );
     }
     return (
@@ -198,9 +237,11 @@ class RecordingHistory {
               (change[2] as num).toDouble(),
             ),
         ]),
+        tempoLoop: tempoLoop,
       ),
       practiceStartMs: (data['practiceStartMs'] as num).toDouble(),
       score: score == null ? null : RhythmScore.fromJson(score),
+      loopScore: score != null && data['loopScore'] == true,
       notation: notation,
     );
   }

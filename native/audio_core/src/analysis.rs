@@ -131,6 +131,7 @@ pub fn finish_file() {
 pub struct AnalysisResults {
     events: Mutex<mpsc::Receiver<(u64, f64)>>,
     generation: AtomicU64,
+    progress: Mutex<Option<(u64, u64)>>,
     finalized_generation: AtomicU64,
     finalized_frame: AtomicU64,
 }
@@ -150,6 +151,12 @@ impl AnalysisResults {
             }
         }
         written
+    }
+
+    fn processed_through(&self) -> Option<u64> {
+        let progress = lock(&self.progress);
+        let (generation, frame) = (*progress)?;
+        (generation == self.generation.load(Ordering::Acquire)).then_some(frame)
     }
 
     fn wait(&self, frame: u64) -> bool {
@@ -183,6 +190,7 @@ impl AnalysisInput {
         let results = Arc::new(AnalysisResults {
             events: Mutex::new(receiver),
             generation: AtomicU64::new(0),
+            progress: Mutex::new(None),
             finalized_generation: AtomicU64::new(0),
             finalized_frame: AtomicU64::new(0),
         });
@@ -242,6 +250,7 @@ fn run_worker(
     let mut detector = Detector::default();
     let mut generation = 0;
     let mut next_frame = 0;
+    let mut continuous = false;
     loop {
         let stopping = stop.load(Ordering::Acquire);
         match consumer.read(&mut buffer) {
@@ -255,6 +264,8 @@ fn run_worker(
                 };
                 generation = session;
                 next_frame = frame;
+                continuous = true;
+                *lock(&results.progress) = Some((generation, frame));
             }
             Some(Packet::Samples {
                 first_frame,
@@ -262,6 +273,8 @@ fn run_worker(
                 discontinuity,
             }) => {
                 if discontinuity || next_frame != first_frame {
+                    // The gap cannot be used to infer missed attacks.
+                    continuous = false;
                     detector = Detector {
                         minimum_peak: detector.minimum_peak,
                         ..Default::default()
@@ -271,11 +284,20 @@ fn run_worker(
                     let _ = events.send((generation, time));
                 }
                 next_frame = first_frame + (len / channels as usize) as u64;
+                if continuous {
+                    // Samples from the unfinished window can still produce an
+                    // onset. Publish only complete windows, after sending events.
+                    *lock(&results.progress) =
+                        Some((generation, next_frame - u64::from(detector.count)));
+                }
             }
             Some(Packet::End(frame)) => {
                 if next_frame == frame {
                     if let Some(time) = detector.finish_window() {
                         let _ = events.send((generation, time));
+                    }
+                    if continuous {
+                        *lock(&results.progress) = Some((generation, frame));
                     }
                 }
                 results.finalized_frame.store(frame, Ordering::Relaxed);
@@ -310,6 +332,14 @@ pub extern "C" fn ac_analysis_reset(enabled: bool) {
 #[no_mangle]
 pub extern "C" fn ac_analysis_wait(frame: u64) -> bool {
     live_analysis_results().is_some_and(|results| results.wait(frame))
+}
+
+#[no_mangle]
+pub extern "C" fn ac_analysis_progress() -> i64 {
+    live_analysis_results()
+        .and_then(|results| results.processed_through())
+        .and_then(|frame| i64::try_from(frame).ok())
+        .unwrap_or(-1)
 }
 #[no_mangle]
 pub unsafe extern "C" fn ac_read_onsets(out: *mut f64, capacity: usize) -> usize {
@@ -375,6 +405,7 @@ mod tests {
         let results = AnalysisResults {
             events: Mutex::new(receiver),
             generation: AtomicU64::new(1),
+            progress: Mutex::new(None),
             finalized_generation: AtomicU64::new(0),
             finalized_frame: AtomicU64::new(0),
         };
@@ -398,6 +429,7 @@ mod tests {
             &AtomicBool::new(true),
         );
         assert!(results.wait(end));
+        assert_eq!(results.processed_through(), Some(end));
         let mut output = [0.0; 8];
         let count = results.read(&mut output);
         output[..count].to_vec()
@@ -421,6 +453,7 @@ mod tests {
         let results = AnalysisResults {
             events: Mutex::new(receiver),
             generation: AtomicU64::new(1),
+            progress: Mutex::new(None),
             finalized_generation: AtomicU64::new(0),
             finalized_frame: AtomicU64::new(0),
         };
@@ -439,5 +472,36 @@ mod tests {
         let mut output = [0.0; 1];
         assert_eq!(results.read(&mut output), 1);
         assert_eq!(output[0], 5200.0 * 1000.0 / 48000.0);
+        assert_eq!(results.processed_through(), Some(5000));
+    }
+
+    #[test]
+    fn progress_waits_for_analysis_and_excludes_the_unfinished_window() {
+        let (mut producer, consumer) = pcm_queue(480, 1);
+        let (events, receiver) = mpsc::channel();
+        let results = AnalysisResults {
+            events: Mutex::new(receiver),
+            generation: AtomicU64::new(1),
+            progress: Mutex::new(None),
+            finalized_generation: AtomicU64::new(0),
+            finalized_frame: AtomicU64::new(0),
+        };
+        assert!(producer.start(48000, 1));
+        assert!(producer.push(&[0.8; 60], 48000, false));
+        assert_eq!(results.processed_through(), None);
+        run_worker(
+            consumer,
+            48000,
+            1,
+            &events,
+            &results,
+            &AtomicBool::new(true),
+        );
+        assert_eq!(results.processed_through(), Some(48048));
+        let mut output = [0.0; 2];
+        assert_eq!(results.read(&mut output), 1);
+        assert_eq!(output[0], 1000.0);
+        results.generation.store(2, Ordering::Release);
+        assert_eq!(results.processed_through(), None);
     }
 }
