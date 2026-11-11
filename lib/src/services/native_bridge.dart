@@ -513,6 +513,12 @@ class NativeBridge
   }
 
   int get silentBeatNumber => _position(6).toInt();
+
+  // 0 is unknown, 1 is audible and 2 is a randomly muted metronome beat.
+  List<int> get takeClickBeats => [
+    for (var beat = 0, count = _position(7).toInt(); beat < count; beat++)
+      _position(8 + beat).toInt(),
+  ];
   Future<void> exportWav(String source, String destination) async {
     final library = _resolvedLibraryPath!;
     final error = await Isolate.run(

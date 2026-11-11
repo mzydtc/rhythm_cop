@@ -142,7 +142,7 @@ class _PracticeTimingAnalysisState extends State<PracticeTimingAnalysis> {
                   const Text('全部速度 · 点击上方速度行可单独查看'),
               ],
             ),
-            _OffsetDistribution(distribution),
+            PracticeOffsetDistribution(distribution),
           ],
         ),
       ),
@@ -187,8 +187,8 @@ class _TempoRow extends StatelessWidget {
   );
 }
 
-class _OffsetDistribution extends StatelessWidget {
-  const _OffsetDistribution(this.data);
+class PracticeOffsetDistribution extends StatelessWidget {
+  const PracticeOffsetDistribution(this.data, {super.key});
 
   final PracticeTimingBreakdown data;
   static const _width = PracticeTimingBreakdown.binWidthMs;
@@ -305,7 +305,7 @@ class _OffsetDistribution extends StatelessWidget {
         const SizedBox(height: 8),
         Text(
           '偏差样本 $samples / ${data.total} 次有效击弦'
-          '${samples < data.total ? ' · 早期记录只计入 BPM 对比' : ''}',
+          '${samples < data.total ? ' · 部分评分事件缺少匹配偏差' : ''}',
         ),
       ],
     );

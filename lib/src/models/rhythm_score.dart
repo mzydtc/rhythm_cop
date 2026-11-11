@@ -241,6 +241,53 @@ final class RhythmScore {
   final List<RhythmMeasure> measures;
   final List<RhythmTempo> tempos;
 
+  RhythmScore repeatAtFixedTempo(
+    MetronomeSettings settings, {
+    required int minutes,
+    int? firstBar,
+    int? lastBar,
+  }) {
+    const zero = (numerator: 0, denominator: 1);
+    var selected = measures;
+    if (firstBar != null && lastBar != null) {
+      if (firstBar < 1 || lastBar < firstBar || lastBar > measures.length) {
+        throw RangeError('谱面小节范围已变更');
+      }
+      selected = measures.sublist(firstBar - 1, lastBar);
+    }
+    final start = selected.firstOrNull?.start ?? zero;
+    final last = selected.lastOrNull;
+    final end = last == null ? duration : last.start + last.duration;
+    final length = end - start;
+    final notes = attacks
+        .where(
+          (attack) => attack.compareTo(start) >= 0 && attack.compareTo(end) < 0,
+        )
+        .toList();
+    if (notes.isEmpty) throw ArgumentError('所选谱面范围没有可测评音符');
+    final passageMs = length.asDouble * 60000 / settings.bpm;
+    final count = (minutes * 60000 / passageMs).ceil().clamp(
+      1,
+      _maxAttacks ~/ notes.length,
+    );
+    return RhythmScore(
+      attacks: notes.map((attack) => attack - start),
+      duration: length,
+      repeats: count,
+      measures: [
+        for (final measure in selected)
+          RhythmMeasure(
+            start: measure.start - start,
+            duration: measure.duration,
+            beats: measure.beats,
+            beatUnit: measure.beatUnit,
+            number: measure.number,
+            groups: measure.groups,
+          ),
+      ],
+    );
+  }
+
   factory RhythmScore.fromJson(Map<String, dynamic> data) {
     final attacks = data['attacks'];
     final repeats = data['repeats'];

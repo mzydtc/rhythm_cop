@@ -199,6 +199,40 @@ void main() {
     },
   );
 
+  test(
+    'generated assessment uses task speed and saves the execution link',
+    () async {
+      final project = await c.practiceLog.saveProject(
+        name: '生成计划',
+        currentBpm: 90,
+        targetBpm: 120,
+      );
+      final item = await c.practiceLog.saveItem(project, '定速');
+      final plan = PracticePlan(
+        period: PracticePeriod.day,
+        date: DateTime.now(),
+        dailyMinutes: 4,
+        bpm: 100,
+        method: PracticeMethod.steady,
+        accuracyGoal: 90,
+        taskId: 'generated-test-0',
+        assessment: true,
+      );
+      c.applyPracticePlan(project, item, plan);
+      expect(c.training.mode, TrainingMode.stop);
+      expect(c.training.seconds, 240);
+      await c.start(assessmentGoal: plan.accuracyGoal);
+      await attack(2400);
+      b.streamTimeMs.value = 4500;
+      await c.stop();
+      final record = (await c.practiceLog.sessions(project)).single;
+      expect(record.itemId, item.id);
+      expect(record.planSnapshot?.taskId, plan.taskId);
+      expect(record.scoringTrace?.assessmentGoal, 90);
+      expect(record.settings.bpm, 100);
+    },
+  );
+
   test('logs a live item once using its actual ramp timeline', () async {
     final project = await c.practiceLog.saveProject(
       name: 'Legato',

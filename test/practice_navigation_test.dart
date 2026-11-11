@@ -3,6 +3,7 @@ import 'dart:io';
 import 'package:fl_chart/fl_chart.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:rhythm_cop/src/models/generated_practice_plan.dart';
 import 'package:rhythm_cop/src/models/metronome_settings.dart';
 import 'package:rhythm_cop/src/models/practice_plan.dart';
 import 'package:rhythm_cop/src/models/subdivision.dart';
@@ -30,6 +31,14 @@ class _Library extends PracticeLog {
   final PracticePeriod planPeriod;
   int treeLoads = 0;
   PracticeProject? moveDestination;
+
+  @override
+  Future<List<GeneratedPracticePlan>> generatedPlans() async => [];
+
+  @override
+  Future<({List<GeneratedPracticePlan> bundles, Set<String> skipped})>
+  generatedPracticeHistory() async =>
+      (bundles: <GeneratedPracticePlan>[], skipped: <String>{});
 
   @override
   Future<void> moveItems(

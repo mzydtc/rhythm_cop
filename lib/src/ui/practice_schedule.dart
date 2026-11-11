@@ -16,12 +16,16 @@ class PracticeSchedule extends StatelessWidget {
     required this.onView,
     required this.onStart,
     required this.onStartAll,
+    this.onSkip,
+    this.onEdit,
     this.canStart = true,
   });
 
   final Future<List<PracticeScheduleEntry>> entries;
   final ValueChanged<PracticeScheduleEntry> onView, onStart;
   final ValueChanged<List<PracticeScheduleEntry>> onStartAll;
+  final ValueChanged<PracticeScheduleEntry>? onSkip;
+  final ValueChanged<PracticeScheduleEntry>? onEdit;
   final bool canStart;
 
   @override
@@ -33,7 +37,7 @@ class PracticeSchedule extends StatelessWidget {
       if (schedule == null) return const LinearProgressIndicator();
       if (schedule.isEmpty) return const Text('这一天没有排定练习。可以在项目或条目中设置计划。');
       final pending = schedule
-          .where((entry) => !entry.checkedIn && !entry.report.canCheckIn)
+          .where((entry) => !entry.achieved && !entry.skipped)
           .toList();
       return Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -67,7 +71,9 @@ class PracticeSchedule extends StatelessWidget {
   );
 
   Widget _entryCard(BuildContext context, PracticeScheduleEntry entry) {
-    final achieved = entry.checkedIn || entry.report.canCheckIn;
+    final achieved = entry.achieved;
+    final task = entry.generatedTask;
+    final fallback = task?.fallbackBpm;
     final text = Theme.of(context).textTheme;
     final details = ListTile(
       contentPadding: EdgeInsets.zero,
@@ -93,6 +99,11 @@ class PracticeSchedule extends StatelessWidget {
             practicePlanSummary(entry.plan),
             style: text.bodySmall?.copyWith(fontSize: 13),
           ),
+          if (entry.generatedTask case final task?)
+            Text(
+              '${task.purpose.label} · ${task.reason}'
+              '${task.plan.firstBar == null ? '' : ' · 第 ${task.plan.firstBar}–${task.plan.lastBar} 小节'}',
+            ),
           const SizedBox(height: 3),
           Text(
             '${entry.status} · 已练 ${(entry.report.durationMs / 60000).toStringAsFixed(1)} 分钟',
@@ -108,10 +119,46 @@ class PracticeSchedule extends StatelessWidget {
       runSpacing: 4,
       children: [
         TextButton(onPressed: () => onView(entry), child: const Text('查看详情')),
+        if (task != null && onEdit != null && entry.report.sessions.isEmpty)
+          TextButton(
+            onPressed: () => onEdit!(entry),
+            child: const Text('编辑任务'),
+          ),
+        if (canStart &&
+            !achieved &&
+            onSkip != null &&
+            (entry.skipped || entry.report.sessions.isEmpty))
+          TextButton(
+            onPressed: () => onSkip!(entry),
+            child: Text(entry.skipped ? '取消跳过' : '跳过'),
+          ),
         if (canStart)
           FilledButton.tonal(
-            onPressed: () => onStart(entry),
+            onPressed: entry.skipped ? null : () => onStart(entry),
             child: const Text('开始计划'),
+          ),
+        if (canStart &&
+            !entry.skipped &&
+            !achieved &&
+            entry.report.sessions.isNotEmpty &&
+            task != null &&
+            fallback != null &&
+            fallback < entry.plan.bpm)
+          TextButton(
+            onPressed: () {
+              final reduced = task.edit(bpm: fallback);
+              onStart(
+                PracticeScheduleEntry(
+                  entry.project,
+                  entry.item,
+                  reduced.plan,
+                  entry.report,
+                  false,
+                  generatedTask: reduced,
+                ),
+              );
+            },
+            child: Text('回退至 $fallback BPM'),
           ),
       ],
     );

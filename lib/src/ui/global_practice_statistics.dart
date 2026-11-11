@@ -8,7 +8,14 @@ import '../models/practice_streak.dart';
 import '../services/global_practice_data.dart';
 import '../services/practice_log.dart';
 import '../services/practice_weekly_achievement.dart';
+import '../services/recording_history.dart';
+import '../services/practice_recommendation_report.dart';
 import 'practice_timing_analysis.dart';
+import 'practice_quality_chart.dart';
+import 'practice_plan_review.dart';
+import 'practice_position_chart.dart';
+import 'silent_practice_chart.dart';
+import '../services/practice_quality.dart';
 import 'rhythm_theme.dart';
 
 typedef _EntryId = (String, String?);
@@ -21,12 +28,22 @@ class GlobalPracticeStatistics extends StatefulWidget {
     required this.scope,
     required this.title,
     this.onScopeDetails,
+    this.listRecordings,
+    this.onOpenRecording,
+    this.onGeneratePlan,
+    this.generatedHistory,
+    this.onOpenRecordingAt,
   });
 
   final Future<List<GlobalPracticeEntry>> entries;
   final (String?, String?) scope;
   final String title;
   final VoidCallback? onScopeDetails;
+  final Future<List<RecordingEntry>> Function()? listRecordings;
+  final ValueChanged<RecordingEntry>? onOpenRecording;
+  final ValueChanged<List<GlobalPracticeEntry>>? onGeneratePlan;
+  final Future<GeneratedPracticeHistory>? generatedHistory;
+  final void Function(RecordingEntry, double)? onOpenRecordingAt;
 
   @override
   State<GlobalPracticeStatistics> createState() =>
@@ -39,6 +56,11 @@ class _GlobalPracticeStatisticsState extends State<GlobalPracticeStatistics> {
   Set<_EntryId>? _selectedEntries;
   DateTime? _selectedDay;
   _Metric _metric = _Metric.duration;
+  PracticeScoringCondition? _condition;
+  PracticeScoringCondition? _positionCondition;
+  double? _stabilityBpm;
+  String? _method;
+  PracticePeriod _period = PracticePeriod.day;
 
   @override
   void didUpdateWidget(GlobalPracticeStatistics oldWidget) {
@@ -189,23 +211,28 @@ class _GlobalPracticeStatisticsState extends State<GlobalPracticeStatistics> {
           start: DateUtils.addDaysToDate(today, 1 - _days),
           end: today,
         );
-    final colors = {
-      for (final (index, entry) in entries.indexed)
-        entry: _entryColors[index % _entryColors.length],
-    };
+    final colors = {for (final entry in entries) entry: _entryColor(entry.id)};
+    final byPeriod = <DateTime, Map<GlobalPracticeEntry, _Totals>>{};
     final byDay = <DateTime, Map<GlobalPracticeEntry, _Totals>>{};
     final byEntry = <GlobalPracticeEntry, _Totals>{};
     final total = _Totals();
     final sessions = <PracticeSession>[];
+    final scopedSessions = <GlobalPracticeEntry, List<PracticeSession>>{};
     for (final entry in entries) {
       if (_selectedEntries?.contains(entry.id) == false) continue;
       final entryTotal = byEntry[entry] = _Totals();
+      final entrySessions = scopedSessions[entry] = [];
       for (final session in entry.sessions) {
         final day = DateUtils.dateOnly(session.endedAt.toLocal());
         if (day.isBefore(range.start) || day.isAfter(range.end)) continue;
         sessions.add(session);
+        entrySessions.add(session);
         final daily = byDay.putIfAbsent(day, () => {});
         (daily[entry] ??= _Totals()).add(session);
+        if (_period != PracticePeriod.day) {
+          final bucket = byPeriod.putIfAbsent(_period.startOf(day), () => {});
+          (bucket[entry] ??= _Totals()).add(session);
+        }
         entryTotal.add(session);
         total.add(session);
       }
@@ -225,8 +252,13 @@ class _GlobalPracticeStatisticsState extends State<GlobalPracticeStatistics> {
     final weeklyRate = weekly.plannedDays == 0
         ? '—'
         : '${(100 * weekly.metDays / weekly.plannedDays).toStringAsFixed(1)}%';
-    final selectedDay = byDay.containsKey(_selectedDay) ? _selectedDay : null;
-    final details = selectedDay == null ? byEntry : byDay[selectedDay];
+    final chartBuckets = _period == PracticePeriod.day ? byDay : byPeriod;
+    final selectedDay = chartBuckets.containsKey(_selectedDay)
+        ? _selectedDay
+        : null;
+    final naturalDays = _calendarDays(range.start, range.end) + 1;
+    final sortedDays = byDay.keys.toList()..sort();
+    final details = selectedDay == null ? byEntry : chartBuckets[selectedDay];
     final detailRows = (details?.entries.toList() ?? [])
       ..sort((a, b) => b.value.durationMs.compareTo(a.value.durationMs));
     final text = Theme.of(context).textTheme;
@@ -265,6 +297,23 @@ class _GlobalPracticeStatisticsState extends State<GlobalPracticeStatistics> {
                   : '筛选条目（${byEntry.length}/${entries.length}）',
             ),
           ),
+          if (widget.onGeneratePlan case final generate?)
+            FilledButton.tonalIcon(
+              onPressed: scopedSessions.isEmpty
+                  ? null
+                  : () => generate([
+                      for (final MapEntry(key: entry, :value)
+                          in scopedSessions.entries)
+                        GlobalPracticeEntry(
+                          id: entry.id,
+                          label: entry.label,
+                          sessions: value,
+                          weeklyPlan: entry.weeklyPlan,
+                        ),
+                    ]),
+              icon: const Icon(Icons.playlist_add),
+              label: const Text('生成练习计划'),
+            ),
         ],
       ),
       const SizedBox(height: 12),
@@ -278,6 +327,26 @@ class _GlobalPracticeStatisticsState extends State<GlobalPracticeStatistics> {
             children: [
               _SummaryValue('练习时长', _Metric.duration.format(total.minutes)),
               _SummaryValue('练习天数', '${byDay.length} 天'),
+              _SummaryValue(
+                '自然日均',
+                _Metric.duration.format(total.minutes / naturalDays),
+              ),
+              if (total.count > 0) ...[
+                _SummaryValue(
+                  '练习日均',
+                  _Metric.duration.format(total.minutes / byDay.length),
+                ),
+                _SummaryValue(
+                  '轮均时长',
+                  _Metric.duration.format(total.minutes / total.count),
+                ),
+                _SummaryValue(
+                  '最近练习',
+                  practiceDateKey(sortedDays.last),
+                  detail:
+                      '距今 ${math.max(0, _calendarDays(sortedDays.last, today))} 天',
+                ),
+              ],
               _SummaryValue('练习次数', '${total.count} 次'),
               _SummaryValue('完整小节', '${total.bars} 个'),
               _SummaryValue(
@@ -311,13 +380,37 @@ class _GlobalPracticeStatisticsState extends State<GlobalPracticeStatistics> {
         ),
       ),
       const SizedBox(height: 12),
-      if (byDay.isEmpty)
+      if (_metric == _Metric.planReview)
+        PracticePlanReview(
+          entries: byEntry.keys,
+          range: range,
+          today: today,
+          generatedHistory: widget.generatedHistory,
+        )
+      else if (byDay.isEmpty)
         Text(
           byEntry.isEmpty && entries.isNotEmpty
               ? '请选择练习条目。'
               : widget.scope.$1 == null
               ? '此筛选范围内暂无练习记录。'
               : '这个范围还没有练习记录。',
+        )
+      else if (_metric == _Metric.position || _metric == _Metric.silent)
+        ..._positionCharts(scopedSessions, colors)
+      else if (_metric.quality)
+        PracticeQualityChart(
+          range: range,
+          entries: scopedSessions,
+          colors: colors,
+          stability: _metric == _Metric.stability,
+          condition: _condition,
+          method: _method,
+          stabilityBpm: _stabilityBpm,
+          onCondition: (value) => setState(() => _condition = value),
+          onMethod: (value) => setState(() => _method = value),
+          onBpm: (value) => setState(() => _stabilityBpm = value),
+          listRecordings: widget.listRecordings,
+          onOpenRecording: widget.onOpenRecording,
         )
       else ...[
         Card(
@@ -328,18 +421,33 @@ class _GlobalPracticeStatisticsState extends State<GlobalPracticeStatistics> {
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
                 Text(
-                  '每日${_metric.label} · ${_metric.unit}',
+                  '${_periodLabel(_period)}${_metric.label} · ${_metric.unit}',
                   style: text.titleMedium,
                 ),
                 Text(_metric.description, style: text.bodySmall),
+                Wrap(
+                  spacing: 8,
+                  children: [
+                    for (final period in PracticePeriod.values)
+                      ChoiceChip(
+                        label: Text(_periodLabel(period)),
+                        selected: _period == period,
+                        onSelected: (_) => setState(() {
+                          _period = period;
+                          _selectedDay = null;
+                        }),
+                      ),
+                  ],
+                ),
                 const SizedBox(height: 12),
                 if (byEntry.values.any(
                   (totals) => _metric.value(totals) != null,
                 ))
                   _DailyChart(
-                    key: ValueKey((range, _metric.grouped)),
+                    key: ValueKey((range, _metric.grouped, _period)),
                     range: range,
-                    days: byDay,
+                    days: chartBuckets,
+                    period: _period,
                     colors: colors,
                     metric: _metric,
                     onDay: (day) => setState(() => _selectedDay = day),
@@ -397,7 +505,23 @@ class _GlobalPracticeStatisticsState extends State<GlobalPracticeStatistics> {
                     contentPadding: EdgeInsets.zero,
                     leading: Icon(Icons.circle, size: 12, color: colors[entry]),
                     title: Text(entry.label),
-                    subtitle: Text(_metric.summary(totals)),
+                    subtitle: Text(
+                      [
+                        _metric.summary(totals),
+                        if (_metric == _Metric.duration)
+                          ..._practiceStructure(
+                            scopedSessions[entry]!.where(
+                              (session) =>
+                                  selectedDay == null ||
+                                  _period.startOf(
+                                        practiceSessionDay(session),
+                                      ) ==
+                                      selectedDay,
+                            ),
+                            totals.durationMs,
+                          ),
+                      ].join('\n'),
+                    ),
                   ),
               ],
             ),
@@ -408,6 +532,60 @@ class _GlobalPracticeStatisticsState extends State<GlobalPracticeStatistics> {
           PracticeTimingAnalysis(sessions: sessions),
         ],
       ],
+    ];
+  }
+
+  List<Widget> _positionCharts(
+    Map<GlobalPracticeEntry, List<PracticeSession>> entries,
+    Map<GlobalPracticeEntry, Color> colors,
+  ) {
+    final silent = _metric == _Metric.silent;
+    final conditions = {
+      ?_positionCondition,
+      for (final round in entries.values.expand((sessions) => sessions))
+        if (!silent || round.method == PracticeMethod.silent)
+          scoringCondition(round, includeSection: false),
+    };
+    final scoped = {
+      for (final MapEntry(:key, :value) in entries.entries)
+        key: value
+            .where(
+              (round) =>
+                  _positionCondition == null ||
+                  scoringCondition(round, includeSection: false) ==
+                      _positionCondition,
+            )
+            .toList(),
+    };
+    return [
+      if (conditions.length > 1 || _positionCondition != null)
+        DropdownButton<PracticeScoringCondition>(
+          isExpanded: true,
+          value: _positionCondition,
+          items: [
+            const DropdownMenuItem(child: Text('全部评分条件')),
+            for (final condition in conditions)
+              DropdownMenuItem(
+                value: condition,
+                child: Text(
+                  practiceScoringConditionLabel(condition),
+                  overflow: TextOverflow.ellipsis,
+                ),
+              ),
+          ],
+          onChanged: (condition) =>
+              setState(() => _positionCondition = condition),
+        ),
+      if (conditions.length > 1 && _positionCondition == null)
+        const Text('当前展示混合评分条件。选择同一条件可比较相同谱面和评分设置。'),
+      if (silent)
+        SilentPracticeChart(entries: scoped, colors: colors)
+      else
+        PracticePositionChart(
+          entries: scoped,
+          listRecordings: widget.listRecordings,
+          onOpenRecordingAt: widget.onOpenRecordingAt,
+        ),
     ];
   }
 }
@@ -435,10 +613,16 @@ enum _Metric {
   speed('速度', 'BPM', '每个条目取当天各次练习中最高的结束 BPM。'),
   accuracy('精度', '%', '准时击弦数 ÷ 有效击弦数。准时率受速度、细分和容差影响。'),
   count('次数', '次', '按本地结束日期统计练习次数。'),
-  bars('小节', '个', '按本地结束日期统计经过的完整小节。');
+  bars('小节', '个', '按本地结束日期统计经过的完整小节。'),
+  stability('稳定性', 'ms', ''),
+  speedAccuracy('速度 × 精度', '%', ''),
+  position('拍位与段落', 'ms', ''),
+  silent('空拍', 'ms', ''),
+  planReview('计划复盘', '天', '');
 
   const _Metric(this.label, this.unit, this.description);
   final String label, unit, description;
+  bool get quality => this == stability || this == speedAccuracy;
   bool get grouped => this == speed || this == accuracy;
 
   double? value(_Totals totals) => switch (this) {
@@ -447,6 +631,7 @@ enum _Metric {
     accuracy => totals.hits == 0 ? null : 100 * totals.onTime / totals.hits,
     count => totals.count.toDouble(),
     bars => totals.bars.toDouble(),
+    stability || speedAccuracy || position || silent || planReview => null,
   };
 
   String format(double value) {
@@ -462,6 +647,11 @@ enum _Metric {
     final result = value(totals);
     if (result == null) return totals.count == 0 ? '暂无练习' : '暂无有效检测数据';
     if (this == accuracy) return '${format(result)} · ${totals.hits} 次有效击弦';
+    if (this == speed) {
+      final first = format(totals.lowestStartBpm!);
+      final last = format(totals.highestStartBpm!);
+      return '起始 ${first == last ? first : '$first–$last'} · 最高结束 ${format(result)}';
+    }
     return format(result);
   }
 }
@@ -473,6 +663,7 @@ class _Totals {
   int hits = 0;
   int onTime = 0;
   double? peakEndBpm;
+  double? lowestStartBpm, highestStartBpm;
 
   double get minutes => durationMs / Duration.millisecondsPerMinute;
 
@@ -483,19 +674,24 @@ class _Totals {
     hits += session.timing?.total ?? 0;
     onTime += session.timing?.onTime ?? 0;
     peakEndBpm = math.max(peakEndBpm ?? 0, session.endBpm);
+    lowestStartBpm = math.min(
+      lowestStartBpm ?? session.settings.bpm,
+      session.settings.bpm,
+    );
+    highestStartBpm = math.max(
+      highestStartBpm ?? session.settings.bpm,
+      session.settings.bpm,
+    );
   }
 }
 
-const _entryColors = [
-  RhythmColors.wave,
-  RhythmColors.waveSecondary,
-  RhythmColors.warning,
-  RhythmColors.success,
-  RhythmColors.danger,
-  RhythmColors.accent,
-  Color(0xFF846021),
-  Color(0xFF9A427D),
-];
+Color _entryColor(_EntryId id) {
+  var hash = 0;
+  for (final code in '${id.$1}/${id.$2 ?? ''}'.codeUnits) {
+    hash = (hash * 31 + code) & 0x7fffffff;
+  }
+  return HSLColor.fromAHSL(1, (hash % 360).toDouble(), .67, .39).toColor();
+}
 
 class _DailyChart extends StatefulWidget {
   const _DailyChart({
@@ -504,6 +700,7 @@ class _DailyChart extends StatefulWidget {
     required this.days,
     required this.colors,
     required this.metric,
+    required this.period,
     required this.onDay,
   });
 
@@ -511,6 +708,7 @@ class _DailyChart extends StatefulWidget {
   final _DailyTotals days;
   final Map<GlobalPracticeEntry, Color> colors;
   final _Metric metric;
+  final PracticePeriod period;
   final ValueChanged<DateTime> onDay;
 
   @override
@@ -529,20 +727,19 @@ class _DailyChartState extends State<_DailyChart> {
 
   @override
   Widget build(BuildContext context) {
-    final start = widget.range.start;
-    final end = widget.range.end;
-    // Calendar-day counts stay correct across daylight saving changes.
-    final length =
-        DateTime.utc(
-          end.year,
-          end.month,
-          end.day,
-        ).difference(DateTime.utc(start.year, start.month, start.day)).inDays +
-        1;
-    final dates = [
-      for (var index = 0; index < length; index++)
-        DateUtils.addDaysToDate(start, index),
-    ];
+    final dates = <DateTime>[];
+    for (
+      var date = widget.period.startOf(widget.range.start);
+      !date.isAfter(widget.range.end);
+      date = switch (widget.period) {
+        PracticePeriod.day => DateUtils.addDaysToDate(date, 1),
+        PracticePeriod.week => DateUtils.addDaysToDate(date, 7),
+        PracticePeriod.month => DateTime(date.year, date.month + 1),
+      }
+    ) {
+      dates.add(date);
+    }
+    final length = dates.length;
     final style = Theme.of(context).textTheme.bodySmall;
     final grouped = widget.metric.grouped;
     final dailyEntries = [
@@ -718,5 +915,39 @@ class _DailyChartState extends State<_DailyChart> {
         );
       },
     );
+  }
+}
+
+int _calendarDays(DateTime start, DateTime end) => DateTime.utc(
+  end.year,
+  end.month,
+  end.day,
+).difference(DateTime.utc(start.year, start.month, start.day)).inDays;
+
+String _periodLabel(PracticePeriod period) => switch (period) {
+  PracticePeriod.day => '按日',
+  PracticePeriod.week => '按周',
+  PracticePeriod.month => '按月',
+};
+
+Iterable<String> _practiceStructure(
+  Iterable<PracticeSession> sessions,
+  double totalMs,
+) sync* {
+  final byMethod = <String, _Totals>{};
+  final days = <DateTime>{};
+  for (final session in sessions) {
+    (byMethod[session.method?.label ?? '练法未记录'] ??= _Totals()).add(session);
+    days.add(practiceSessionDay(session));
+  }
+  for (final MapEntry(key: label, value: totals) in byMethod.entries) {
+    final share = totalMs > 0
+        ? ' · ${(100 * totals.durationMs / totalMs).toStringAsFixed(1)}%'
+        : '';
+    yield '$label · ${_Metric.duration.format(totals.minutes)} · ${totals.count} 轮$share';
+  }
+  final dates = days.toList()..sort();
+  if (dates.length >= 2) {
+    yield '最近两次练习日相隔 ${_calendarDays(dates[dates.length - 2], dates.last)} 天';
   }
 }

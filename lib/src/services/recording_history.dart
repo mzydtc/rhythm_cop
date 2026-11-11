@@ -26,6 +26,8 @@ class RecordingEntry {
   final TimingStatistics statistics;
   final String? practiceProjectId, practiceItemId, practiceLabel;
 
+  String get id =>
+      directory.uri.pathSegments.where((part) => part.isNotEmpty).last;
   File get audio => File.fromUri(directory.uri.resolve('recording.wav'));
 }
 

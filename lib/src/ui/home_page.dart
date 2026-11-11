@@ -75,6 +75,17 @@ class _HomePageState extends State<HomePage> {
     onLibraryChanged: _refreshLeft,
     onSelection: _selectScope,
     onItemsMoved: _updateMovedQueue,
+    onOpenSchedule: _showSchedule,
+    onOpenRecording: (entry) {
+      if (c.settingsLocked) return;
+      _page.value = _WorkspacePage.live;
+      unawaited(c.loadHistory(entry));
+    },
+    onOpenRecordingAt: (entry, position) {
+      if (c.settingsLocked) return;
+      _page.value = _WorkspacePage.live;
+      unawaited(c.loadHistoryAt(entry, position));
+    },
   );
   PracticeProject? _viewedProject;
   PracticeItem? _viewedItem;
@@ -426,7 +437,10 @@ class _HomePageState extends State<HomePage> {
       } else {
         c.applyPracticePlan(entry.project, entry.item, plan);
       }
-      await c.start(source: InputSource.liveCapture);
+      await c.start(
+        source: InputSource.liveCapture,
+        assessmentGoal: plan?.assessment == true ? plan!.accuracyGoal : null,
+      );
     } catch (error) {
       if (mounted) c.errorMessage.value = '无法开始练习：$error';
     } finally {
@@ -1027,6 +1041,54 @@ class _HomePageState extends State<HomePage> {
     );
   }
 
+  Future<void> _startAssessment() async {
+    final goal = await showDialog<int>(
+      context: context,
+      builder: (context) {
+        final form = GlobalKey<FormState>();
+        var value = 90;
+        return AlertDialog(
+          title: const Text('标准测评'),
+          content: Form(
+            key: form,
+            child: TextFormField(
+              initialValue: '90',
+              keyboardType: TextInputType.number,
+              decoration: const InputDecoration(
+                labelText: '目标准时率（%）',
+                helperText: '沿用当前定速、拍号、谱面和评分设置。每轮至少 32 个评分事件。',
+              ),
+              validator: (text) {
+                final number = int.tryParse(text ?? '');
+                return number == null || number < 1 || number > 100
+                    ? '请输入 1–100 的整数'
+                    : null;
+              },
+              onSaved: (text) => value = int.parse(text!),
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(context),
+              child: const Text('取消'),
+            ),
+            FilledButton(
+              onPressed: () {
+                if (!form.currentState!.validate()) return;
+                form.currentState!.save();
+                Navigator.pop(context, value);
+              },
+              child: const Text('开始测评'),
+            ),
+          ],
+        );
+      },
+    );
+    if (goal != null && mounted) {
+      await c.start(source: InputSource.liveCapture, assessmentGoal: goal);
+    }
+  }
+
   Widget _toolbar() => Wrap(
     spacing: 12,
     runSpacing: 8,
@@ -1062,6 +1124,14 @@ class _HomePageState extends State<HomePage> {
               : '开始练习',
         ),
       ),
+      if (c.practiceProject != null &&
+          !c.isCapturing.value &&
+          !c.usesSimulatedInput)
+        ShadButton.outline(
+          size: ShadButtonSize.sm,
+          onPressed: c.settingsLocked ? null : _startAssessment,
+          child: const Text('标准测评'),
+        ),
       if ((c.practiceProject, c.practiceItem) case (final project?, final item))
         ShadBadge.secondary(
           child: Text(project.scopeName(item), overflow: TextOverflow.ellipsis),

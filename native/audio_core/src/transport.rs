@@ -15,6 +15,7 @@ use std::{
 };
 
 const NO_SEEK: u64 = u64::MAX;
+const TAKE_BEAT_LIMIT: usize = 8192;
 
 pub struct Controls {
     pub monitor: AtomicBool,
@@ -23,6 +24,9 @@ pub struct Controls {
     pub click_gain: AtomicU32,
     max_silent_beats: AtomicU32,
     silent_beat_number: AtomicU64,
+    take_beat_epoch: AtomicU64,
+    take_beat_count: AtomicU32,
+    take_beats: Box<[AtomicU64]>,
     tempo_timeline_enabled: AtomicBool,
     pub playback_gain: AtomicU32,
     pub beat_frames: AtomicU64,
@@ -43,6 +47,9 @@ impl Default for Controls {
             click_gain: AtomicU32::new(0.25f32.to_bits()),
             max_silent_beats: AtomicU32::new(0),
             silent_beat_number: AtomicU64::new(0),
+            take_beat_epoch: AtomicU64::new(0),
+            take_beat_count: AtomicU32::new(0),
+            take_beats: (0..TAKE_BEAT_LIMIT).map(|_| AtomicU64::new(0)).collect(),
             tempo_timeline_enabled: AtomicBool::new(false),
             playback_gain: AtomicU32::new(0.8f32.to_bits()),
             beat_frames: AtomicU64::new(28800f64.to_bits()),
@@ -196,6 +203,7 @@ pub struct Mixer {
     silence_beat: Option<u64>,
     silent_streak: u32,
     silence_rng: u64,
+    take_beat_epoch: Option<u64>,
     tempo_timeline: Vec<TempoStage>,
     training_end_frame: f64,
 }
@@ -235,6 +243,7 @@ impl Mixer {
                 .unwrap_or_default()
                 .as_nanos() as u64)
                 .max(1),
+            take_beat_epoch: None,
             tempo_timeline: Vec::new(),
             training_end_frame: 0.0,
         }
@@ -256,6 +265,7 @@ impl Mixer {
                     let _ = reply.send(result);
                 }
                 Action::Finish(reply) => {
+                    self.take_beat_epoch = None;
                     let end = self
                         .training_end()
                         .map_or(self.frame, |end| self.frame.min(end));
@@ -321,6 +331,9 @@ impl Mixer {
         if !analysis.begin(self.frame) {
             return Err("音头分析尚未就绪，无法开始练习");
         }
+        self.controls.take_beat_count.store(0, Ordering::Release);
+        self.take_beat_epoch =
+            Some(self.controls.take_beat_epoch.fetch_add(1, Ordering::AcqRel) + 1);
         reset_take_status(status);
         RECORD_FAILED.store(false, Ordering::Relaxed);
         self.controls.origin.store(self.frame, Ordering::Relaxed);
@@ -386,6 +399,16 @@ impl Mixer {
                 };
                 let silent =
                     silence_limit > 0 && !playing && self.skip_beat(beat_index, silence_limit);
+                if click && cg > 0.0 && !playing && offset == 0 {
+                    if let Some(epoch) = self.take_beat_epoch {
+                        if let Some(slot) = self.controls.take_beats.get(beat_index as usize) {
+                            slot.store(epoch * 4 + if silent { 2 } else { 1 }, Ordering::Release);
+                            self.controls
+                                .take_beat_count
+                                .store(beat_index as u32 + 1, Ordering::Release);
+                        }
+                    }
+                }
                 if click && !silent {
                     let wave = if beat_index.is_multiple_of(bar) {
                         &self.click_accent
@@ -763,7 +786,16 @@ pub extern "C" fn ac_position(key: u32) -> f64 {
             }
         }
         6 => c.silent_beat_number.load(Ordering::Relaxed) as f64,
-        _ => 0.0,
+        7 => c.take_beat_count.load(Ordering::Acquire) as f64,
+        8.. => c.take_beats.get((key - 8) as usize).map_or(0.0, |slot| {
+            let value = slot.load(Ordering::Acquire);
+            let epoch = c.take_beat_epoch.load(Ordering::Acquire);
+            if value / 4 == epoch {
+                (value % 4) as f64
+            } else {
+                0.0
+            }
+        }),
     }
 }
 
@@ -808,6 +840,12 @@ mod tests {
                 .max_silent_beats
                 .store(limit, Ordering::Relaxed);
             mixer.controls.origin.store(mixer.frame, Ordering::Relaxed);
+            let epoch = mixer
+                .controls
+                .take_beat_epoch
+                .fetch_add(1, Ordering::AcqRel)
+                + 1;
+            mixer.take_beat_epoch = Some(epoch);
             let mut longest = 0;
             let mut streak = 0;
             for beat in 0..512 {
@@ -815,6 +853,8 @@ mod tests {
                 let silent = output.iter().all(|&sample| sample == 0.0);
                 let reported = mixer.controls.silent_beat_number.load(Ordering::Relaxed);
                 assert_eq!(reported, if silent { beat + 1 } else { 0 });
+                let saved = mixer.controls.take_beats[beat as usize].load(Ordering::Acquire);
+                assert_eq!(saved, epoch * 4 + if silent { 2 } else { 1 });
                 if beat == 0 {
                     assert!(!silent);
                 }

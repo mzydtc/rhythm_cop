@@ -11,6 +11,7 @@ import '../models/metronome_settings.dart';
 import '../models/metronome_training.dart';
 import '../models/onset_event.dart';
 import '../models/practice_plan.dart';
+import '../models/practice_scoring_trace.dart';
 import '../models/practice_timing.dart';
 import '../models/rhythm_score.dart';
 import '../models/subdivision.dart';
@@ -287,6 +288,11 @@ class AudioController extends ChangeNotifier {
   PracticeItem? _practiceItem, _takeItem;
   PracticeItem? get practiceItem => _practiceItem;
   PracticeMethod? _takeMethod;
+  int? _takeAssessmentGoal;
+  PracticePlan? _configuredPlan, _takePlanSnapshot;
+  String? _takeInputConfiguration;
+  String? _takeScoreRevision;
+  double? _takeInitialPlaybackMs;
   Future<void>? _practiceSelectionLoad;
   bool _practiceSelectionOverridden = false;
 
@@ -320,6 +326,7 @@ class AudioController extends ChangeNotifier {
     if (settingsLocked) return;
     if (project?.state.active == false || item?.state.active == false) return;
     _practiceSelectionOverridden = true;
+    _configuredPlan = null;
     _practiceProject = project;
     _practiceItem = project == null ? null : item;
     _queuePreferencesWrite();
@@ -341,10 +348,17 @@ class AudioController extends ChangeNotifier {
       throw ArgumentError('提速练的计划目标须高于计划速度且不超过 220 BPM。');
     }
     selectPracticeProject(project, item: item);
+    _configuredPlan = plan;
     updateMetronome(bpm: plan.bpm.toDouble());
     updateTraining(
       plan.method == PracticeMethod.ramp
           ? MetronomeTraining(mode: TrainingMode.ramp, target: plan.targetBpm)
+          : plan.taskId != null
+          ? MetronomeTraining(
+              mode: TrainingMode.stop,
+              unit: TrainingUnit.time,
+              seconds: plan.dailyMinutes * 60,
+            )
           : const MetronomeTraining(),
     );
     setClick(sound: true, randomSilence: plan.method == PracticeMethod.silent);
@@ -733,6 +747,7 @@ class AudioController extends ChangeNotifier {
     RhythmScore? score,
     String? scorePath,
     String? scoreTrackId,
+    int? assessmentGoal,
   }) async {
     await _start(
       source: source,
@@ -740,6 +755,7 @@ class AudioController extends ChangeNotifier {
       score: score,
       scorePath: scorePath,
       scoreTrackId: scoreTrackId,
+      assessmentGoal: assessmentGoal,
     );
   }
 
@@ -751,6 +767,8 @@ class AudioController extends ChangeNotifier {
     RhythmScore? score,
     String? scorePath,
     String? scoreTrackId,
+    int? assessmentGoal,
+    double? initialPlaybackMs,
   }) {
     if (_startOperation != null) return Future.value(false);
     return _startOperation =
@@ -762,6 +780,8 @@ class AudioController extends ChangeNotifier {
           score: score,
           scorePath: scorePath,
           scoreTrackId: scoreTrackId,
+          assessmentGoal: assessmentGoal,
+          initialPlaybackMs: initialPlaybackMs,
         ).whenComplete(() {
           _startOperation = null;
         });
@@ -777,9 +797,22 @@ class AudioController extends ChangeNotifier {
     RhythmScore? score,
     String? scorePath,
     String? scoreTrackId,
+    int? assessmentGoal,
+    double? initialPlaybackMs,
   }) async {
     if (_disposed || settingsLocked) return false;
     final nextSource = source ?? inputSource.value;
+    if (assessmentGoal != null &&
+        (assessmentGoal < 1 ||
+            assessmentGoal > 100 ||
+            nextSource != InputSource.liveCapture ||
+            _practiceProject == null ||
+            usesSimulatedInput ||
+            training.mode == TrainingMode.ramp ||
+            (metronomeOn.value && randomSilenceOn))) {
+      errorMessage.value = '标准测评需要关联练习条目，并使用真实输入和定速设置。';
+      return false;
+    }
     if (_training.validationError(metronome.value.bpm) case final error?
         when nextSource == InputSource.liveCapture) {
       errorMessage.value = error;
@@ -801,6 +834,7 @@ class AudioController extends ChangeNotifier {
       var practiceStart = 0.0;
       var sessionScore = score;
       PlaybackScoreSource? sessionNotation;
+      String? scoreRevision;
       TrainingPlan? plan;
       if (scorePath != null) {
         if (score != null) {
@@ -841,6 +875,27 @@ class AudioController extends ChangeNotifier {
           }
           if (_disposed) return false;
         }
+        if (sessionScore != null) {
+          scoreRevision = _practiceFingerprint(
+            jsonEncode([sessionNotation?.trackIndex, sessionScore.toJson()]),
+          );
+        }
+        final scheduled = _configuredPlan;
+        if (scheduled?.taskId != null) {
+          if (scheduled!.scoreRevision != null &&
+              scoreRevision != scheduled.scoreRevision) {
+            throw const AudioBackendException('谱面已变更，请重新生成包含小节范围的任务。');
+          }
+          if (sessionScore != null) {
+            sessionScore = sessionScore.repeatAtFixedTempo(
+              settings,
+              minutes: scheduled.dailyMinutes,
+              firstBar: scheduled.firstBar,
+              lastBar: scheduled.lastBar,
+            );
+            if (scheduled.firstBar != null) sessionNotation = null;
+          }
+        }
         practiceStart = settings.beatDurationMs * settings.beatsPerBar;
         plan = _training.plan(settings, practiceStart);
         settings = plan?.settings ?? settings;
@@ -849,6 +904,9 @@ class AudioController extends ChangeNotifier {
         settings = settings.copyWith(
           tempoChanges: sessionScore.tempoChangesFor(settings, practiceStart),
         );
+      }
+      if (assessmentGoal != null && settings.tempoChanges.isNotEmpty) {
+        throw const AudioBackendException('标准测评需要从头到尾保持相同速度。');
       }
       final analyzer = RhythmAnalyzer(
         settings: settings,
@@ -926,6 +984,8 @@ class AudioController extends ChangeNotifier {
       _trainingCompletion = null;
       _rhythm = analyzer;
       _takeNotation = sessionNotation;
+      _takeScoreRevision = scoreRevision;
+      _takeInitialPlaybackMs = initialPlaybackMs;
       waveform.clear();
       hasTake = false;
       unsaved = false;
@@ -935,6 +995,17 @@ class AudioController extends ChangeNotifier {
       takeImported = !live;
       _takeProject = live && !usesSimulatedInput ? _practiceProject : null;
       _takeItem = _takeProject == null ? null : _practiceItem;
+      _takeAssessmentGoal = assessmentGoal;
+      final configuredPlan = _configuredPlan;
+      _takePlanSnapshot =
+          _takeProject != null &&
+              (assessmentGoal == null || configuredPlan?.taskId != null) &&
+              configuredPlan?.covers(DateTime.now()) == true
+          ? configuredPlan
+          : null;
+      _takeInputConfiguration = _takeProject == null
+          ? null
+          : _practiceFingerprint(_calibrationKey);
       _takeMethod = _takeProject == null
           ? null
           : plan?.rule.mode == TrainingMode.ramp
@@ -1072,14 +1143,16 @@ class AudioController extends ChangeNotifier {
         _publishResults();
         isCapturing.value = false;
         _syncControls();
-        if (_takeProject case final project?) {
-          await _recordPractice(project);
-        }
+        final endedAt = DateTime.now();
+        RecordingEntry? archived;
         if (historyEnabled &&
             !takeImported &&
             !detectionIncomplete &&
             hasTakeAudio) {
-          await _archiveTake();
+          archived = await _archiveTake(endedAt);
+        }
+        if (_takeProject case final project?) {
+          await _recordPractice(project, endedAt, archived?.id);
         }
         if (!_disposed &&
             monitorOn &&
@@ -1092,13 +1165,21 @@ class AudioController extends ChangeNotifier {
         }
         if (!_disposed) {
           isBusy.value = false;
+          if (_takeInitialPlaybackMs case final position?) {
+            _takeInitialPlaybackMs = null;
+            seek(position);
+          }
           _changed();
         }
       }
     }
   }
 
-  Future<void> _recordPractice(PracticeProject project) async {
+  Future<void> _recordPractice(
+    PracticeProject project,
+    DateTime endedAt,
+    String? recordingId,
+  ) async {
     final durationMs = elapsedMs - practiceStartMs;
     if (!durationMs.isFinite || durationMs <= 0) return;
     final settings = takeSettings!;
@@ -1106,7 +1187,8 @@ class AudioController extends ChangeNotifier {
       await practiceLog.record(
         project,
         PracticeSession(
-          endedAt: DateTime.now(),
+          endedAt: endedAt,
+          recordingId: recordingId,
           durationMs: durationMs,
           settings: settings,
           currentBpm: project.currentBpm,
@@ -1115,6 +1197,36 @@ class AudioController extends ChangeNotifier {
           timingByBpm: detectionIncomplete
               ? const {}
               : PracticeTimingBreakdown.byTempo(settings, originalEvents),
+          scoringTrace: detectionIncomplete
+              ? null
+              : PracticeScoringTrace(
+                  scoreMode: takeScoreTimeline != null,
+                  scoreRevision: _takeScoreRevision,
+                  inputConfiguration: _takeInputConfiguration,
+                  assessmentGoal: settings.tempoChanges.isEmpty
+                      ? _takeAssessmentGoal
+                      : null,
+                  clickBeats: switch (_bridge) {
+                    final NativeBridge bridge
+                        when _takeMethod == PracticeMethod.silent =>
+                      bridge.takeClickBeats,
+                    _ => const [],
+                  },
+                  events: [
+                    for (final event in originalEvents)
+                      if (!event.isMerged)
+                        PracticeScoringEvent.fromOnset(
+                          event,
+                          scorePosition: locateScoreBeat(
+                            takeScore,
+                            settings,
+                            event.targetTimestampMs,
+                            firstBar: _takePlanSnapshot?.firstBar ?? 1,
+                          ),
+                        ),
+                  ],
+                ),
+          planSnapshot: _takePlanSnapshot,
           itemId: _takeItem?.id,
           method: _takeMethod,
         ),
@@ -1124,12 +1236,12 @@ class AudioController extends ChangeNotifier {
     }
   }
 
-  Future<void> _archiveTake() async {
+  Future<RecordingEntry?> _archiveTake(DateTime endedAt) async {
     final path = takePath!;
     try {
       final entry = await _history.save(
         audio: File(path),
-        recordedAt: DateTime.now(),
+        recordedAt: endedAt,
         durationMs: elapsedMs,
         settings: takeSettings!,
         practiceStartMs: practiceStartMs,
@@ -1140,14 +1252,16 @@ class AudioController extends ChangeNotifier {
         practiceItemId: _takeItem?.id,
         practiceLabel: _takeProject?.scopeName(_takeItem),
       );
-      if (_disposed) return;
+      if (_disposed) return entry;
       takePath = entry.audio.path;
       savedPath = takePath;
       unsaved = false;
       _deleteTemporary(path);
       historyRevision.value++;
+      return entry;
     } catch (error) {
       if (!_disposed) errorMessage.value = '历史记录保存失败，当前片段已保留：$error';
+      return null;
     }
   }
 
@@ -1187,6 +1301,13 @@ class AudioController extends ChangeNotifier {
     source: InputSource.fileImport,
     filePath: entry.audio.path,
     history: entry,
+  );
+
+  Future<bool> loadHistoryAt(RecordingEntry entry, double positionMs) => _start(
+    source: InputSource.fileImport,
+    filePath: entry.audio.path,
+    history: entry,
+    initialPlaybackMs: positionMs,
   );
 
   void updateMetronome({
@@ -1893,4 +2014,12 @@ class AudioController extends ChangeNotifier {
     }
     super.dispose();
   }
+}
+
+String _practiceFingerprint(String text) {
+  var hash = 0x4bf29ce484222325;
+  for (final unit in text.codeUnits) {
+    hash = ((hash ^ unit) * 0x100000001b3) & 0x7fffffffffffffff;
+  }
+  return hash.toRadixString(16).padLeft(16, '0');
 }

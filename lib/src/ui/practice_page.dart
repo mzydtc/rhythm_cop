@@ -4,8 +4,12 @@ import '../models/practice_plan.dart';
 import '../services/audio_controller.dart';
 import '../services/global_practice_data.dart';
 import '../services/practice_log.dart';
+import '../services/practice_plan_generator.dart';
+import '../services/practice_recommendation_report.dart';
+import '../services/recording_history.dart';
 import 'global_practice_statistics.dart';
 import 'practice_schedule.dart';
+import 'practice_planner.dart';
 
 import 'practice_history.dart';
 import 'practice_tree.dart';
@@ -27,6 +31,9 @@ class PracticePage extends StatefulWidget {
     required this.onLibraryChanged,
     required this.onSelection,
     required this.onItemsMoved,
+    this.onOpenRecording,
+    this.onOpenSchedule,
+    this.onOpenRecordingAt,
   });
 
   final AudioController controller;
@@ -34,6 +41,9 @@ class PracticePage extends StatefulWidget {
   final VoidCallback onLibraryChanged;
   final void Function(List<PracticeItemDrag>, PracticeProject) onItemsMoved;
   final void Function(PracticeProject?, PracticeItem?) onSelection;
+  final ValueChanged<RecordingEntry>? onOpenRecording;
+  final ValueChanged<DateTime>? onOpenSchedule;
+  final void Function(RecordingEntry, double)? onOpenRecordingAt;
 
   @override
   State<PracticePage> createState() => PracticePageState();
@@ -54,6 +64,7 @@ class PracticePageState extends State<PracticePage> {
   late Future<_PracticeData>? _data = _load();
   ({
     Future<List<GlobalPracticeEntry>> entries,
+    Future<GeneratedPracticeHistory> generatedHistory,
     PracticeProject? project,
     PracticeItem? item,
   })?
@@ -61,6 +72,7 @@ class PracticePageState extends State<PracticePage> {
   Future<Map<PracticeProject, List<PracticeItem>>>? _overview;
   PracticeLocation? _overviewLocation;
   bool _saving = false;
+  bool _planning = false;
   bool _information = true;
   bool _showSchedule = false;
   DateTime _scheduleDate = DateUtils.dateOnly(DateTime.now());
@@ -142,7 +154,12 @@ class PracticePageState extends State<PracticePage> {
       item: item,
     );
     setState(() {
-      _statistics = (entries: entries, project: project, item: item);
+      _statistics = (
+        entries: entries,
+        generatedHistory: _log.generatedPracticeHistory(),
+        project: project,
+        item: item,
+      );
       if (project != null) {
         _project = project;
         _item = item;
@@ -180,6 +197,57 @@ class PracticePageState extends State<PracticePage> {
     setState(() {
       _data = data;
     });
+  }
+
+  Future<void> _generatePlan(List<GlobalPracticeEntry> entries) async {
+    if (_planning) return;
+    setState(() => _planning = true);
+    final byId = {for (final entry in entries) entry.id: entry};
+    try {
+      final subjects = <PracticePlanSubject>[];
+      final today = DateTime.now();
+      for (final MapEntry(key: project, value: items)
+          in (await _log.tree()).entries) {
+        if (!project.state.active || project.isQuickStart) continue;
+        for (final item in [if (project.hasProjectLabel) null, ...items]) {
+          if (item != null && !item.state.active) continue;
+          final entry = byId[(project.id, item?.id)];
+          if (entry == null) continue;
+          final agenda = await _log.agenda(project, item);
+          final plan = agenda.enabled ? agenda.planFor(today) : null;
+          subjects.add((
+            entry: entry,
+            familiarBpm: plan?.bpm ?? project.currentBpm,
+            targetBpm: plan?.targetBpm ?? project.targetBpm,
+            accuracyGoal: plan?.accuracyGoal ?? 90,
+          ));
+        }
+      }
+      if (!mounted) return;
+      if (subjects.isEmpty) {
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(const SnackBar(content: Text('所选范围内没有可安排的条目。')));
+        return;
+      }
+      final draft = await showPracticePlanner(context, subjects);
+      if (draft == null || !mounted) return;
+      await _save(() async {
+        await _log.saveGeneratedPlan(draft);
+        if (!mounted) return;
+        final dates = draft.tasks.map((task) => task.plan.start).toList()
+          ..sort();
+        (widget.onOpenSchedule ?? showSchedule)(dates.first);
+      });
+    } catch (error) {
+      if (mounted) {
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(SnackBar(content: Text('无法生成练习计划：$error')));
+      }
+    } finally {
+      if (mounted) setState(() => _planning = false);
+    }
   }
 
   Future<void> _save(Future<void> Function() action) async {
@@ -441,6 +509,43 @@ class PracticePageState extends State<PracticePage> {
     widget.onStart([(project: project, item: item, plan: plan)]);
   }
 
+  Future<void> _editGeneratedTask(PracticeScheduleEntry entry) async {
+    final task = entry.generatedTask;
+    if (task == null) return;
+    var bpm = task.plan.bpm;
+    var minutes = task.plan.dailyMinutes;
+    Widget field(
+      String label,
+      int initial,
+      int low,
+      int high,
+      ValueChanged<int> save,
+    ) => TextFormField(
+      initialValue: '$initial',
+      keyboardType: TextInputType.number,
+      decoration: InputDecoration(labelText: label),
+      validator: (text) {
+        final value = int.tryParse(text?.trim() ?? '');
+        return value == null || value < low || value > high
+            ? '请输入 $low–$high 的整数'
+            : null;
+      },
+      onSaved: (text) => save(int.parse(text!.trim())),
+    );
+    final confirmed = await _showForm('编辑未开始的任务', [
+      field('速度（BPM）', bpm, 40, 220, (value) => bpm = value),
+      field('时长（分钟）', minutes, 1, 60, (value) => minutes = value),
+    ]);
+    if (!confirmed || !mounted) return;
+    await _save(() async {
+      final date = _scheduleDate;
+      await _log.updateGeneratedTask(task, minutes: minutes, bpm: bpm);
+      if (mounted && _showSchedule && _scheduleDate == date) {
+        setState(() => _schedule = _log.schedule(date));
+      }
+    });
+  }
+
   Future<void> _editItem(PracticeProject project, [PracticeItem? item]) async {
     var name = item?.name ?? '';
     final confirmed = await _showForm(item == null ? '新建练习条目' : '编辑练习条目', [
@@ -518,6 +623,11 @@ class PracticePageState extends State<PracticePage> {
       final item = statistics.item;
       return GlobalPracticeStatistics(
         entries: statistics.entries,
+        generatedHistory: statistics.generatedHistory,
+        listRecordings: _controller.listHistory,
+        onOpenRecording: widget.onOpenRecording,
+        onOpenRecordingAt: widget.onOpenRecordingAt,
+        onGeneratePlan: _saving || _planning ? null : _generatePlan,
         scope: (project?.id, item?.id),
         title: project == null
             ? '全局统计'
@@ -829,6 +939,29 @@ class PracticePageState extends State<PracticePage> {
                 showScope(entry.project, entry.item, day: _scheduleDate),
             onStart: (entry) =>
                 _startPlan(entry.project, entry.item, entry.plan),
+            onEdit:
+                _saving ||
+                    _scheduleDate.isBefore(DateUtils.dateOnly(DateTime.now()))
+                ? null
+                : _editGeneratedTask,
+            onSkip: _saving
+                ? null
+                : (entry) => _save(() async {
+                    final date = _scheduleDate;
+                    if (entry.generatedTask case final task?) {
+                      await _log.setGeneratedTaskSkipped(task, !entry.skipped);
+                    } else {
+                      await _log.setPlanSkipped(
+                        entry.project,
+                        entry.item,
+                        date,
+                        !entry.skipped,
+                      );
+                    }
+                    if (mounted && _showSchedule && _scheduleDate == date) {
+                      setState(() => _schedule = _log.schedule(date));
+                    }
+                  }),
             onStartAll: (entries) => widget.onStart([
               for (final entry in entries)
                 (project: entry.project, item: entry.item, plan: entry.plan),

@@ -2,7 +2,9 @@ import 'dart:convert';
 import 'dart:io';
 
 import '../models/metronome_settings.dart';
+import '../models/generated_practice_plan.dart';
 import '../models/practice_plan.dart';
+import '../models/practice_scoring_trace.dart';
 import '../models/practice_timing.dart';
 import '../models/subdivision.dart';
 import 'rhythm_analyzer.dart';
@@ -110,6 +112,10 @@ class PracticeSession {
     this.itemId,
     this.method,
     this.timingByBpm = const {},
+    this.scoringTrace,
+    this.id,
+    this.planSnapshot,
+    this.recordingId,
   });
 
   final DateTime endedAt;
@@ -120,6 +126,10 @@ class PracticeSession {
   final String? itemId;
   final PracticeMethod? method;
   final Map<double, PracticeTimingBreakdown> timingByBpm;
+  final PracticeScoringTrace? scoringTrace;
+  final String? id;
+  final PracticePlan? planSnapshot;
+  final String? recordingId;
 
   Map<double, PracticeTimingBreakdown> get comparableTiming {
     if (timingByBpm.isNotEmpty) return timingByBpm;
@@ -160,6 +170,9 @@ class PracticeSession {
     'targetBpm': targetBpm,
     'itemId': itemId,
     'method': method?.name,
+    if (scoringTrace case final trace?) 'scoringTrace': trace.toJson(),
+    if (planSnapshot case final plan?) 'planSnapshot': plan.toJson(),
+    if (recordingId != null) 'recordingId': recordingId,
     if (timingByBpm.isNotEmpty)
       'timingByBpm': timingByBpm.map(
         (bpm, result) => MapEntry('$bpm', result.toJson()),
@@ -181,12 +194,18 @@ class PracticeSession {
       },
   };
 
-  factory PracticeSession.fromJson(Map<String, dynamic> data) {
+  factory PracticeSession.fromJson(Map<String, dynamic> data, {String? id}) {
     final timing = data['timing'] as Map<String, dynamic>?;
     final timingByBpm =
         data['timingByBpm'] as Map<String, dynamic>? ?? const {};
     return PracticeSession(
+      id: id,
+      recordingId: data['recordingId'] as String?,
       endedAt: DateTime.parse(data['endedAt'] as String),
+      planSnapshot: switch (data['planSnapshot']) {
+        final Map<String, dynamic> plan => PracticePlan.fromJson(plan),
+        _ => null,
+      },
       durationMs: (data['durationMs'] as num).toDouble(),
       settings: MetronomeSettings(
         bpm: (data['bpm'] as num).toDouble(),
@@ -207,6 +226,9 @@ class PracticeSession {
       currentBpm: data['currentBpm'] as int,
       targetBpm: data['targetBpm'] as int,
       itemId: data['itemId'] as String?,
+      scoringTrace: PracticeScoringTrace.read(
+        data['scoringTrace'] as Map<String, dynamic>?,
+      ),
       timingByBpm: timingByBpm.map(
         (bpm, result) => MapEntry(
           double.parse(bpm),
@@ -273,10 +295,17 @@ class PracticeDayReport {
 }
 
 class PracticeAgenda {
-  const PracticeAgenda(this.plans, this.checkIns, {this.enabled = true});
+  const PracticeAgenda(
+    this.plans,
+    this.checkIns, {
+    this.enabled = true,
+    this.revisions = const {},
+    this.skips = const {},
+  });
 
   final List<PracticePlan> plans;
-  final Set<String> checkIns;
+  final Set<String> checkIns, skips;
+  final Map<(PracticePeriod, DateTime), List<PracticePlanRevision>> revisions;
   final bool enabled;
 
   PracticePlan? planFor(DateTime date) {
@@ -284,7 +313,14 @@ class PracticeAgenda {
       final plan = plans
           .where((p) => p.period == period && p.covers(date))
           .firstOrNull;
-      if (plan != null) return plan;
+      if (plan == null) continue;
+      final versions = revisions[(plan.period, plan.start)];
+      if (versions == null) return plan;
+      final day = DateTime(date.year, date.month, date.day);
+      final effective = versions.reversed
+          .where((version) => !version.effectiveOn.isAfter(day))
+          .firstOrNull;
+      if (effective != null) return effective.plan;
     }
     return null;
   }
@@ -311,19 +347,32 @@ class PracticeScheduleEntry {
     this.item,
     this.plan,
     this.report,
-    this.checkedIn,
-  );
+    this.checkedIn, {
+    this.skipped = false,
+    this.generatedTask,
+  });
 
   final PracticeProject project;
   final PracticeItem? item;
   final PracticePlan plan;
   final PracticeDayReport report;
-  final bool checkedIn;
+  final bool checkedIn, skipped;
+  final PlannedPracticeTask? generatedTask;
+
+  bool get achieved =>
+      checkedIn ||
+      (report.canCheckIn &&
+          (generatedTask?.plan.assessment != true ||
+              report.sessions.any(
+                (round) => (round.timing?.total ?? 0) >= 32,
+              )));
 
   String get status => checkedIn
       ? '已打卡'
-      : report.canCheckIn
+      : achieved
       ? '已达标'
+      : skipped
+      ? '已跳过'
       : report.sessions.isEmpty
       ? '待练习'
       : '进行中';
@@ -345,6 +394,7 @@ class PracticeLog {
   PracticeLog(this.root);
 
   final Directory root;
+  static final _generatedSaves = <String, Future<void>>{};
 
   Directory scoreDirectory(PracticeProject project, PracticeItem? item) =>
       Directory('${_agendaDirectory(project, item).path}/score');
@@ -799,6 +849,7 @@ class PracticeLog {
     final metadata = File('${directory.path}/${item?.id ?? 'project.json'}');
     final state = PracticeEntryState.fromJson(await _read(metadata));
     if (!state.deleted) throw StateError('只能彻底删除回收站中的项目或条目。');
+    await _pruneGeneratedPlans(project, item);
     if (item == null) {
       await directory.delete(recursive: true);
       return;
@@ -824,16 +875,33 @@ class PracticeLog {
     final directory = _agendaDirectory(project, item);
     final plans = <PracticePlan>[];
     final checkIns = <String>{};
+    final skips = <String>{};
+    final revisions =
+        <(PracticePeriod, DateTime), List<PracticePlanRevision>>{};
     await for (final file in _files(directory, 'plan-')) {
-      plans.add(PracticePlan.fromJson(await _read(file)));
+      final data = await _read(file);
+      final plan = PracticePlan.fromJson(data);
+      plans.add(plan);
+      if (data['versions'] case final List<dynamic> versions) {
+        revisions[(plan.period, plan.start)] = [
+          for (final version in versions)
+            PracticePlanRevision.fromJson(version as Map<String, dynamic>),
+        ];
+      }
     }
     await for (final file in _files(directory, 'check-in-')) {
       checkIns.add((await _read(file))['date'] as String);
+    }
+    await for (final file in _files(directory, 'skip-')) {
+      final data = await _read(file);
+      if (data['skipped'] == true) skips.add(data['date'] as String);
     }
     final settings = File('${directory.path}/settings.json');
     return PracticeAgenda(
       plans,
       checkIns,
+      revisions: revisions,
+      skips: skips,
       enabled:
           !await settings.exists() ||
           (await _read(settings))['enabled'] != false,
@@ -869,11 +937,49 @@ class PracticeLog {
     }
     final directory = _agendaDirectory(project, item);
     await directory.create(recursive: true);
-    await _write(
-      directory,
-      plan.toJson(),
-      name: 'plan-${plan.period.name}-${practiceDateKey(plan.start)}.json',
-    );
+    final name = 'plan-${plan.period.name}-${practiceDateKey(plan.start)}.json';
+    final file = File('${directory.path}/$name');
+    final existing = await file.exists() ? await _read(file) : null;
+    final today = DateTime.now();
+    final day = DateTime(today.year, today.month, today.day);
+    final previous = switch (existing?['versions']) {
+      final List<dynamic> versions => [
+        for (final version in versions)
+          PracticePlanRevision.fromJson(version as Map<String, dynamic>),
+      ],
+      _ when existing != null => [
+        PracticePlanRevision(plan.start, PracticePlan.fromJson(existing)),
+      ],
+      _ => <PracticePlanRevision>[],
+    };
+    final effective = previous.isEmpty || day.isBefore(plan.start)
+        ? plan.start
+        : day;
+    final versions = [...previous, PracticePlanRevision(effective, plan)];
+    await _write(directory, {
+      ...plan.toJson(),
+      'versions': [for (final version in versions) version.toJson()],
+    }, name: name);
+  }
+
+  Future<void> setPlanSkipped(
+    PracticeProject project,
+    PracticeItem? item,
+    DateTime date,
+    bool skipped,
+  ) async {
+    final schedule = await agenda(project, item);
+    final key = practiceDateKey(date);
+    if (!schedule.enabled ||
+        schedule.planFor(date) == null ||
+        schedule.checkIns.contains(key)) {
+      throw StateError('此日期没有可跳过的练习计划。');
+    }
+    final directory = _agendaDirectory(project, item);
+    await _write(directory, {
+      'date': key,
+      'skipped': skipped,
+    }, name: 'skip-$key.json');
   }
 
   Future<void> checkIn(
@@ -899,19 +1005,19 @@ class PracticeLog {
 
   Future<List<PracticeScheduleEntry>> schedule(DateTime date) async {
     final result = <PracticeScheduleEntry>[];
-    for (final project in await projects()) {
+    final tree = await this.tree();
+    final sessionCache = <String, List<PracticeSession>>{};
+    for (final MapEntry(key: project, value: items) in tree.entries) {
       if (!project.state.active) continue;
       List<PracticeSession>? records;
-      for (final item in [
-        if (project.hasProjectLabel) null,
-        ...await items(project),
-      ]) {
+      for (final item in [if (project.hasProjectLabel) null, ...items]) {
         if (item != null && !item.state.active) continue;
         final scopeAgenda = await agenda(project, item);
         if (!scopeAgenda.enabled) continue;
         final plan = scopeAgenda.planFor(date);
         if (plan == null) continue;
         records ??= await sessions(project);
+        sessionCache[project.id] = records;
         result.add(
           PracticeScheduleEntry(
             project,
@@ -919,11 +1025,238 @@ class PracticeLog {
             plan,
             PracticeDayReport.forDay(records, date, plan, itemId: item?.id),
             scopeAgenda.checkIns.contains(practiceDateKey(date)),
+            skipped: scopeAgenda.skips.contains(practiceDateKey(date)),
+          ),
+        );
+      }
+    }
+    for (final bundle in await generatedPlans()) {
+      for (final task in bundle.tasks.where((task) => task.plan.covers(date))) {
+        final scope = _generatedScope(tree, task);
+        if (scope == null) continue;
+        final (:project, :item) = scope;
+        final records = sessionCache[project.id] ??= await sessions(project);
+        final rounds = records
+            .where(
+              (round) =>
+                  round.itemId == item?.id &&
+                  round.planSnapshot?.taskId == task.id,
+            )
+            .toList();
+        final report = PracticeDayReport(rounds, task.plan);
+        final skipped = await File(
+          '${_generatedDirectory.path}/skip-${task.id}.json',
+        ).exists();
+        result.add(
+          PracticeScheduleEntry(
+            project,
+            item,
+            task.plan,
+            report,
+            false,
+            skipped: skipped,
+            generatedTask: task,
           ),
         );
       }
     }
     return result;
+  }
+
+  Directory get _generatedDirectory =>
+      Directory('${root.path}/generated-plans');
+
+  Future<List<GeneratedPracticePlan>> generatedPlans() async {
+    final result = <GeneratedPracticePlan>[];
+    await for (final file in _files(_generatedDirectory, 'bundle-')) {
+      result.add(GeneratedPracticePlan.fromJson(await _read(file)));
+    }
+    return result..sort(
+      (a, b) => a.tasks.first.plan.start.compareTo(b.tasks.first.plan.start),
+    );
+  }
+
+  Future<({List<GeneratedPracticePlan> bundles, Set<String> skipped})>
+  generatedPracticeHistory() async {
+    final skipped = <String>{};
+    await for (final file in _files(_generatedDirectory, 'skip-')) {
+      final name = file.uri.pathSegments.last;
+      skipped.add(name.substring(5, name.length - 5));
+    }
+    return (bundles: await generatedPlans(), skipped: skipped);
+  }
+
+  Future<void> saveGeneratedPlan(GeneratedPracticePlan bundle) =>
+      _withGeneratedPlanLock(bundle.id, () => _saveGeneratedPlan(bundle));
+
+  Future<void> _withGeneratedPlanLock(
+    String id,
+    Future<void> Function() write,
+  ) {
+    final key = '${_generatedDirectory.absolute.path}/$id';
+    final previous = _generatedSaves[key];
+    final operation = () async {
+      if (previous != null) {
+        try {
+          await previous;
+        } catch (_) {
+          // A failed confirmation can be retried without discarding the draft.
+        }
+      }
+      await write();
+    }();
+    _generatedSaves[key] = operation;
+    return operation.whenComplete(() {
+      if (identical(_generatedSaves[key], operation)) {
+        _generatedSaves.remove(key);
+      }
+    });
+  }
+
+  Future<void> updateGeneratedTask(
+    PlannedPracticeTask original, {
+    required int minutes,
+    required int bpm,
+  }) async {
+    final id = original.id.split('-').first;
+    if (!RegExp(r'^[a-f0-9]{24}$').hasMatch(id)) {
+      throw StateError('无效的练习任务。');
+    }
+    await _withGeneratedPlanLock(id, () async {
+      final name = 'bundle-$id.json';
+      final file = File('${_generatedDirectory.path}/$name');
+      final bundle = GeneratedPracticePlan.fromJson(await _read(file));
+      final task = bundle.tasks
+          .where((task) => task.id == original.id)
+          .firstOrNull;
+      if (task == null ||
+          jsonEncode(task.toJson()) != jsonEncode(original.toJson())) {
+        throw StateError('任务已变更，请重新打开日程。');
+      }
+      final scope = _generatedScope(await tree(), task);
+      if (scope == null) throw StateError('找不到练习条目。');
+      final records = await sessions(scope.project);
+      if (records.any(
+        (record) =>
+            record.itemId == scope.item?.id &&
+            record.planSnapshot?.taskId == task.id,
+      )) {
+        throw StateError('已开始任务保留原计划。');
+      }
+      if (task.plan.dailyMinutes == minutes && task.plan.bpm == bpm) return;
+      final revised = bundle.edit([
+        for (final candidate in bundle.tasks)
+          candidate.id == task.id
+              ? task.edit(minutes: minutes, bpm: bpm)
+              : candidate,
+      ], previousTask: task);
+      revised.validate();
+      await _write(_generatedDirectory, revised.toJson(), name: name);
+    });
+  }
+
+  Future<void> _saveGeneratedPlan(GeneratedPracticePlan bundle) async {
+    bundle.validate();
+    final directory = await _generatedDirectory.create(recursive: true);
+    final name = 'bundle-${bundle.id}.json';
+    final file = File('${directory.path}/$name');
+    if (await file.exists()) {
+      final stored = await _read(file);
+      if (jsonEncode(stored) == jsonEncode(bundle.toJson())) return;
+      throw StateError('该草案已确认，请生成新的草案。');
+    }
+    final tree = await this.tree();
+    if (bundle.tasks.any((task) => _generatedScope(tree, task) == null)) {
+      throw StateError('草案中有无法安排的练习条目。');
+    }
+    await _write(directory, bundle.toJson(), name: name);
+  }
+
+  Future<void> _pruneGeneratedPlans(
+    PracticeProject project,
+    PracticeItem? item,
+  ) async {
+    if (!await _generatedDirectory.exists()) return;
+    final itemIds = item == null
+        ? (await items(project)).map((child) => child.id).toSet()
+        : {item.id};
+    bool removed(String projectId, String? itemId) => itemId == null
+        ? item == null && projectId == project.id
+        : itemIds.contains(itemId);
+    for (final bundle in await generatedPlans()) {
+      final remaining = bundle.tasks
+          .where((task) => !removed(task.projectId, task.itemId))
+          .toList();
+      final proposed = bundle.proposed
+          .where((task) => !removed(task.projectId, task.itemId))
+          .toList();
+      if (remaining.length == bundle.tasks.length &&
+          proposed.length == bundle.proposed.length) {
+        continue;
+      }
+      final name = 'bundle-${bundle.id}.json';
+      if (remaining.isEmpty) {
+        await File('${_generatedDirectory.path}/$name').delete();
+      } else {
+        final updated = GeneratedPracticePlan(
+          id: bundle.id,
+          dailyMinutes: bundle.dailyMinutes,
+          tasks: remaining,
+          aiArranged: bundle.aiArranged,
+          proposed: proposed,
+          revisions: bundle.revisions
+              .where((task) => !removed(task.projectId, task.itemId))
+              .toList(),
+        );
+        await _write(_generatedDirectory, updated.toJson(), name: name);
+      }
+      for (final task in bundle.tasks.where(
+        (task) => removed(task.projectId, task.itemId),
+      )) {
+        final skip = File('${_generatedDirectory.path}/skip-${task.id}.json');
+        if (await skip.exists()) await skip.delete();
+      }
+    }
+  }
+
+  Future<void> setGeneratedTaskSkipped(
+    PlannedPracticeTask task,
+    bool skipped,
+  ) async {
+    final plans = await generatedPlans();
+    if (!plans.any(
+      (plan) => plan.tasks.any((candidate) => candidate.id == task.id),
+    )) {
+      throw StateError('找不到此练习任务。');
+    }
+    final name = 'skip-${task.id}.json';
+    final file = File('${_generatedDirectory.path}/$name');
+    if (skipped) {
+      await _write(_generatedDirectory, {'skipped': true}, name: name);
+    } else if (await file.exists()) {
+      await file.delete();
+    }
+  }
+
+  ({PracticeProject project, PracticeItem? item})? _generatedScope(
+    Map<PracticeProject, List<PracticeItem>> tree,
+    PlannedPracticeTask task,
+  ) {
+    for (final MapEntry(key: project, value: items) in tree.entries) {
+      if (!project.state.active || project.isQuickStart) continue;
+      if (task.itemId == null) {
+        if (project.id == task.projectId && project.hasProjectLabel) {
+          return (project: project, item: null);
+        }
+        continue;
+      }
+      for (final item in items) {
+        if (item.id == task.itemId && item.state.active) {
+          return (project: project, item: item);
+        }
+      }
+    }
+    return null;
   }
 
   Future<List<PracticeStatusEntry>> itemStatuses(DateTime date) async => [
@@ -946,7 +1279,12 @@ class PracticeLog {
       _projectDirectory(project.id),
       'session-',
     )) {
-      sessions.add(PracticeSession.fromJson(await _read(entity)));
+      sessions.add(
+        PracticeSession.fromJson(
+          await _read(entity),
+          id: entity.uri.pathSegments.last,
+        ),
+      );
     }
     return sessions..sort((a, b) => a.endedAt.compareTo(b.endedAt));
   }
