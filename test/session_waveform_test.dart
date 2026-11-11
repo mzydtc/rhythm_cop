@@ -76,9 +76,6 @@ void main() {
           (second + 1) * 1000 - 1000 / 48000,
         ),
       );
-      for (var second = 0; second < 10; second++) {
-        append(second);
-      }
       await tester.pumpWidget(
         ShadApp.custom(
           theme: rhythmComponentTheme,
@@ -112,6 +109,18 @@ void main() {
         ),
       );
       await tester.pump();
+      final canvas = find.byKey(const Key('wave-canvas'));
+      final track = find.descendant(
+        of: canvas,
+        matching: find.byType(CustomPaint),
+      );
+      expect(track, findsOneWidget);
+      expect(tester.widget<CustomPaint>(track).foregroundPainter, isNotNull);
+      expect(tester.widget<CustomPaint>(track).painter, isNull);
+      for (var second = 0; second < 10; second++) {
+        append(second);
+      }
+      await tester.pump();
       WaveformPainter painter() => tester
           .widgetList<CustomPaint>(find.byType(CustomPaint))
           .map((widget) => widget.painter)
@@ -131,7 +140,6 @@ void main() {
       append(10);
       await tester.pump();
       expect(painter().scrollOffset, closeTo(offset, 0.001));
-      final canvas = find.byKey(const Key('wave-canvas'));
       settings.value = settings.value.copyWith(calibrationMs: 25);
       await tester.pump();
       await tester.tapAt(tester.getTopLeft(canvas) + const Offset(100, 40));
@@ -175,13 +183,12 @@ void main() {
       await tester.pump();
       expect(painter().scrollOffset, greaterThan(liveOffset));
 
+      final endOffset = painter().scrollOffset;
+      final endScale = painter().pixelsPerSample;
       recording.value = false;
       await tester.pump();
-      expect(painter().scrollOffset, 0);
-      expect(
-        painter().pixelsPerSample * history.binCount,
-        closeTo(painter().viewportWidth, 0.01),
-      );
+      expect(painter().scrollOffset, endOffset);
+      expect(painter().pixelsPerSample, endScale);
       expect(tester.takeException(), isNull);
 
       if (output != null) {

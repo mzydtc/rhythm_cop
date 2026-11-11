@@ -43,17 +43,19 @@ class RhythmAnalyzer {
     this.recentLimit = 200,
     this.practiceStartMs = 0,
     this.score,
+    this.loopScore = false,
   }) : _settings = settings {
     if (recentLimit < 1) {
       throw ArgumentError.value(recentLimit, 'recentLimit', 'Must be positive');
     }
     _validateSettings(settings);
-    _scoreTimeline = score?.compile(settings, practiceStartMs);
+    _configureScore(settings);
   }
 
   final int recentLimit;
   final double practiceStartMs;
   final RhythmScore? score;
+  final bool loopScore;
   final List<OnsetEvent> _all = [];
   final Set<int> _hitTargets = {};
   int combo = 0;
@@ -63,6 +65,9 @@ class RhythmAnalyzer {
   final List<double> _rawTimestamps = [];
   ({List<double> targetsMs, double endMs})? _scoreTimeline;
   ({List<double> targetsMs, double endMs})? get scoreTimeline => _scoreTimeline;
+  RhythmScoreLoop? _scoreLoop;
+  int _scoreRepeats = 0;
+  int get scoreRepeats => _scoreRepeats;
   int _nextScoreTarget = 0;
   final List<double> _earlyCandidates = [];
   double? _processedEndMs;
@@ -72,6 +77,48 @@ class RhythmAnalyzer {
   List<OnsetEvent> get recentOnsets => List<OnsetEvent>.unmodifiable(_recent);
 
   TimingStatistics get statistics => _statistics;
+
+  void _configureScore(MetronomeSettings settings) {
+    final score = this.score;
+    if (score == null) return;
+    if (loopScore) {
+      final loopSettings = score.loopSettings(settings, practiceStartMs);
+      _scoreLoop = RhythmScoreLoop(score, loopSettings, practiceStartMs);
+      _scoreRepeats = 0;
+      _setScoreRepeats(2);
+    } else {
+      _scoreTimeline = score.compile(settings, practiceStartMs);
+      _scoreRepeats = score.repeats;
+    }
+  }
+
+  void _setScoreRepeats(int repeats) {
+    if (repeats == _scoreRepeats) return;
+    _scoreTimeline = _scoreLoop!.through(repeats);
+    _scoreRepeats = repeats;
+  }
+
+  /// Keeps the current pass and the next pass visible while capture proceeds.
+  void advanceScoreLoop(double rawTimeMs) {
+    final loop = _scoreLoop;
+    if (loop == null || _processedEndMs != null || !rawTimeMs.isFinite) return;
+    final currentPass = loop.passAt(rawTimeMs - _settings.calibrationMs);
+    if (currentPass + 2 > _scoreRepeats) _setScoreRepeats(currentPass + 2);
+  }
+
+  /// Drops the extra preview pass and keeps any pass containing scored notes.
+  void trimScoreLoop(double rawEndMs) {
+    final loop = _scoreLoop;
+    if (loop == null || _processedEndMs != null) return;
+    _validateTimestamp(rawEndMs);
+    final count = loop.score.attacks.length;
+    final matchedPasses = count == 0
+        ? 0
+        : (_nextScoreTarget + count - 1) ~/ count;
+    final capturedPasses =
+        loop.passAt(rawEndMs - _settings.calibrationMs - _timeEpsilon) + 1;
+    _setScoreRepeats(math.max(capturedPasses, matchedPasses));
+  }
 
   /// Null while the take has not reached the end of the score and its windows.
   bool? get scoreCorrect {
@@ -99,6 +146,7 @@ class RhythmAnalyzer {
         'Score attacks must arrive in capture order before finish',
       );
     }
+    advanceScoreLoop(rawTimestampMs);
     _processScoreOnset(rawTimestampMs);
     _rawTimestamps.add(rawTimestampMs);
   }
@@ -114,11 +162,30 @@ class RhythmAnalyzer {
     return event;
   }
 
+  /// Settles windows once every onset before this capture time was delivered.
+  bool advanceAnalysis(double rawThroughMs) {
+    if (_scoreTimeline == null || _processedEndMs != null) return false;
+    _validateTimestamp(rawThroughMs);
+    advanceScoreLoop(rawThroughMs);
+    final timeline = _scoreTimeline!;
+    final correctedThrough = rawThroughMs - _settings.calibrationMs;
+    final first = _nextScoreTarget;
+    // The watermark is exclusive. A hit exactly on the late boundary can
+    // still arrive when the detector has only reached that boundary.
+    while (_nextScoreTarget < timeline.targetsMs.length &&
+        _lateLimit(timeline) + _timeEpsilon < correctedThrough) {
+      _settleTarget(timeline);
+    }
+    return _nextScoreTarget != first;
+  }
+
   /// Closes score windows through the end of audio processed by the detector.
   void finish(double rawEndMs) {
-    if (_scoreTimeline case final timeline?) {
+    if (_scoreTimeline != null) {
       _validateTimestamp(rawEndMs);
       if (_processedEndMs != null) return;
+      trimScoreLoop(rawEndMs);
+      final timeline = _scoreTimeline!;
       _processedEndMs = rawEndMs;
       final correctedEnd = rawEndMs - _settings.calibrationMs;
       final reachedScoreEnd = correctedEnd + _timeEpsilon >= timeline.endMs;
@@ -136,6 +203,7 @@ class RhythmAnalyzer {
       recentLimit: recentLimit,
       practiceStartMs: practiceStartMs,
       score: score,
+      loopScore: loopScore,
     );
     for (final rawTimestamp in _rawTimestamps) {
       result.processOnset(rawTimestamp);
@@ -147,7 +215,7 @@ class RhythmAnalyzer {
   /// Re-scores the current session, keeping its original capture timestamps.
   void updateSettings(MetronomeSettings settings) {
     _validateSettings(settings);
-    _scoreTimeline = score?.compile(settings, practiceStartMs);
+    _configureScore(settings);
     _settings = settings;
     final end = _processedEndMs;
     _clearResults();
@@ -155,6 +223,7 @@ class RhythmAnalyzer {
       if (score == null) {
         _evaluateGrid(rawTimestamp);
       } else {
+        advanceScoreLoop(rawTimestamp);
         _processScoreOnset(rawTimestamp);
       }
     }
@@ -164,6 +233,7 @@ class RhythmAnalyzer {
   void reset() {
     _rawTimestamps.clear();
     _clearResults();
+    if (_scoreLoop != null) _setScoreRepeats(2);
   }
 
   OnsetEvent _evaluateGrid(double rawTimestamp) {
@@ -200,7 +270,7 @@ class RhythmAnalyzer {
   }
 
   static const _timeEpsilon = 1e-7;
-  static const _offTimeMarginMs = 30.0;
+  static const offTimeMarginMs = 30.0;
 
   bool _isOnTime(double delta) =>
       delta.abs() <= _settings.toleranceMs + _timeEpsilon;
@@ -248,7 +318,7 @@ class RhythmAnalyzer {
     final prior = _nextScoreTarget == 0
         ? practiceStartMs
         : (target + timeline.targetsMs[_nextScoreTarget - 1]) / 2;
-    return math.max(prior, target - _settings.toleranceMs - _offTimeMarginMs);
+    return math.max(prior, target - _settings.toleranceMs - offTimeMarginMs);
   }
 
   double _lateLimit(({List<double> targetsMs, double endMs}) timeline) {
@@ -257,7 +327,7 @@ class RhythmAnalyzer {
         ? timeline.endMs
         : (target + timeline.targetsMs[_nextScoreTarget + 1]) / 2;
     final onTimeEnd = target + _settings.toleranceMs;
-    return math.max(onTimeEnd, math.min(next, onTimeEnd + _offTimeMarginMs));
+    return math.max(onTimeEnd, math.min(next, onTimeEnd + offTimeMarginMs));
   }
 
   void _settleTarget(

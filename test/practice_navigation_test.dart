@@ -152,6 +152,16 @@ class _Controller extends AudioController {
         65,
         const TimingStatistics.empty(),
       ),
+      RecordingEntry(
+        Directory.systemTemp,
+        DateTime.now(),
+        1600,
+        66,
+        const TimingStatistics.empty(),
+        practiceProjectId: quickStartProject.id,
+        practiceItemId: quickStartItem.id,
+        practiceLabel: quickStartItem.name,
+      ),
     ];
   }
 
@@ -211,7 +221,27 @@ void main() {
         home: HomePage(controller: controller),
       ),
     );
+    final statisticsMenu = find.widgetWithIcon(IconButton, Icons.insights);
+    final menuContext = tester.element(statisticsMenu);
+    expect(Theme.of(menuContext).splashFactory, NoSplash.splashFactory);
+    expect(
+      tester
+          .widget<IconButton>(statisticsMenu)
+          .style
+          ?.foregroundColor
+          ?.resolve({}),
+      RhythmColors.muted.withValues(alpha: .72),
+    );
     await tester.tap(find.byTooltip('统计分析'));
+    await tester.pump();
+    expect(
+      tester
+          .widget<IconButton>(statisticsMenu)
+          .style
+          ?.foregroundColor
+          ?.resolve({}),
+      RhythmColors.ink,
+    );
     await tester.pumpAndSettle();
     expect(find.text('全局统计'), findsWidgets);
     expect(find.byType(BarChart), findsOneWidget);
@@ -375,7 +405,17 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.text('设置计划'), findsOneWidget);
       expect(find.text('启用练习计划'), findsNothing);
+      expect(find.text('练习历史与打卡'), findsNothing);
+      await tester.tap(find.byTooltip('历史'));
+      await tester.pumpAndSettle();
       await tester.tap(find.text('练习历史与打卡'));
+      await tester.pumpAndSettle();
+      await tester.tap(
+        find.descendant(
+          of: find.byType(PracticeSidebarCalendar),
+          matching: find.text('Legato / 换把'),
+        ),
+      );
       await tester.pumpAndSettle();
       expect(find.text('换把 · 练习历史'), findsOneWidget);
       expect(find.text('添加练习谱例'), findsNothing);
@@ -396,14 +436,17 @@ void main() {
         tester.state<NavigatorState>(find.byType(Navigator)).canPop(),
         isFalse,
       );
-      await tester.ensureVisible(find.widgetWithText(FilledButton, '开始练习'));
-      await tester.tap(find.widgetWithText(FilledButton, '开始练习'));
+      await tester.ensureVisible(find.widgetWithText(FilledButton, '进入练习'));
+      await tester.tap(find.widgetWithText(FilledButton, '进入练习'));
       await tester.pumpAndSettle();
       expect(find.byType(HomePage), findsOneWidget);
       expect(controller.practiceProject?.id, _project.id);
       expect(controller.practiceItem?.id, _item.id);
       expect(controller.metronome.value.bpm, 92);
       expect(controller.randomSilenceOn, isTrue);
+      expect(controller.isCapturing.value, isFalse);
+      await tester.tap(find.text('开始练习'));
+      await tester.pumpAndSettle();
       expect(controller.isCapturing.value, isTrue);
       await tester.tap(find.text('停止录制'));
       await tester.runAsync(() => Future<void>.delayed(Duration.zero));
@@ -413,9 +456,12 @@ void main() {
 
       await tester.tap(find.byTooltip('今日练习'));
       await tester.pumpAndSettle();
-      await tester.tap(find.text('全部开始练习'));
+      await tester.tap(find.text('进入练习队列'));
       await tester.pumpAndSettle();
       expect(find.textContaining('队列 1/2'), findsOneWidget);
+      expect(controller.isCapturing.value, isFalse);
+      await tester.tap(find.text('开始练习'));
+      await tester.pumpAndSettle();
       await tester.tap(find.text('停止录制'));
       await tester.runAsync(() => Future<void>.delayed(Duration.zero));
       await tester.pumpAndSettle();
@@ -425,18 +471,28 @@ void main() {
       expect(find.textContaining('队列 2/2'), findsOneWidget);
       expect(controller.practiceItem?.id, _other.id);
       expect(controller.metronome.value.bpm, 110);
+      expect(controller.isCapturing.value, isFalse);
+      await tester.tap(find.text('开始练习'));
+      await tester.pumpAndSettle();
       expect(controller.isCapturing.value, isTrue);
       await tester.tap(find.text('停止录制'));
       await tester.runAsync(() => Future<void>.delayed(Duration.zero));
       await tester.pumpAndSettle();
       await tester.tap(find.text('返回今日练习'));
       await tester.pumpAndSettle();
-      expect(find.text('全部开始练习'), findsOneWidget);
+      expect(find.text('进入练习队列'), findsOneWidget);
 
       await tester.tap(find.byTooltip('统计分析'));
       await tester.pumpAndSettle();
       expect(find.text('全局统计'), findsOneWidget);
-      await tester.tap(find.byTooltip('录音历史'));
+      await tester.tap(find.byTooltip('历史'));
+      await tester.pumpAndSettle();
+      await tester.tap(
+        find.descendant(
+          of: find.byType(SegmentedButton<bool>),
+          matching: find.text('录音历史'),
+        ),
+      );
       await tester.pumpAndSettle();
       final recording = find.textContaining('77 BPM');
       final movedItemRecording = find.textContaining('78 BPM');
@@ -455,7 +511,13 @@ void main() {
       expect(inHistory('Legato / 换把'), findsOneWidget);
       expect(inHistory('旧项目 / 换把'), findsNothing);
       expect(inHistory('Legato / 三连音'), findsOneWidget);
-      expect(inHistory('未关联条目'), findsOneWidget);
+      expect(inHistory('未关联条目'), findsNothing);
+      expect(inHistory('快速开始'), findsOneWidget);
+      await tester.tap(inHistoryFilters('快速开始'));
+      await tester.pumpAndSettle();
+      expect(unlinkedRecording, findsOneWidget);
+      expect(find.textContaining('66 BPM'), findsOneWidget);
+      expect(recording, findsNothing);
       await tester.tap(inHistoryFilters('Legato / 换把'));
       await tester.pumpAndSettle();
       expect(recording, findsOneWidget);
@@ -495,6 +557,12 @@ void main() {
       expect(controller.practiceProject?.id, quickStartProject.id);
       expect(controller.practiceItem?.id, quickStartItem.id);
       expect(controller.isCapturing.value, isFalse);
+      expect(find.byKey(const Key('wave-canvas')), findsNothing);
+      expect(find.text('上传谱面'), findsOneWidget);
+      await tester.tap(find.text('同时显示'));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('wave-canvas')), findsOneWidget);
+      expect(find.text('上传谱面'), findsOneWidget);
       expect(find.byTooltip('实时练习'), findsNothing);
       await tester.tap(find.byTooltip('练习'));
       await tester.pumpAndSettle();
@@ -503,6 +571,11 @@ void main() {
       await tester.tap(find.text('练习历史'));
       await tester.pumpAndSettle();
       expect(find.text('快速开始 · 练习历史'), findsOneWidget);
+      await tester.tap(inHistoryFilters('Legato / 三连音'));
+      await tester.pumpAndSettle();
+      expect(find.text('三连音 · 练习历史'), findsOneWidget);
+      await tester.tap(find.text('返回详情'));
+      await tester.pumpAndSettle();
       await tester.tap(inTree('Legato'));
       await tester.pumpAndSettle();
       final itemRow = tester.getCenter(inTree('换把'));

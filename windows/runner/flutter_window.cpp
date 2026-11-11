@@ -1,10 +1,12 @@
 #include "flutter_window.h"
 
 #include <flutter/standard_method_codec.h>
+#include <shellapi.h>
 
 #include <optional>
 
 #include "flutter/generated_plugin_registrant.h"
+#include "utils.h"
 
 FlutterWindow::FlutterWindow(const flutter::DartProject& project)
     : project_(project) {}
@@ -28,6 +30,11 @@ bool FlutterWindow::OnCreate() {
   }
   RegisterPlugins(flutter_controller_->engine());
   SetChildContent(flutter_controller_->view()->GetNativeWindow());
+  score_drop_channel_ =
+      std::make_unique<flutter::MethodChannel<flutter::EncodableValue>>(
+          flutter_controller_->engine()->messenger(), "rhythm_cop/score_drop",
+          &flutter::StandardMethodCodec::GetInstance());
+  DragAcceptFiles(GetHandle(), TRUE);
 
   simulated_input_channel_ =
       std::make_unique<flutter::MethodChannel<flutter::EncodableValue>>(
@@ -67,6 +74,8 @@ bool FlutterWindow::OnCreate() {
 }
 
 void FlutterWindow::OnDestroy() {
+  DragAcceptFiles(GetHandle(), FALSE);
+  score_drop_channel_.reset();
   if (simulated_input_window_) {
     DestroyWindow(simulated_input_window_);
   }
@@ -89,6 +98,7 @@ bool FlutterWindow::ShowSimulatedInputWindow() {
   static constexpr wchar_t kWindowClass[] = L"RhythmCopSimulatedInput";
   static const ATOM registered_class = [&]() {
     WNDCLASSW window_class = {};
+    window_class.style = CS_HREDRAW | CS_VREDRAW;
     window_class.lpfnWndProc = SimulatedInputWindowProc;
     window_class.hInstance = instance;
     window_class.hCursor = LoadCursor(nullptr, IDC_HAND);
@@ -108,7 +118,7 @@ bool FlutterWindow::ShowSimulatedInputWindow() {
   const int height = MulDiv(150, dpi, 96);
   simulated_input_window_ = CreateWindowExW(
       WS_EX_TOOLWINDOW, kWindowClass, L"\u6A21\u62DF\u6572\u51FB",
-      WS_POPUP | WS_CAPTION | WS_SYSMENU, bounds.right - width,
+      WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_THICKFRAME, bounds.right - width,
       bounds.top + MulDiv(48, dpi, 96), width, height, owner, nullptr, instance,
       this);
   if (!simulated_input_window_) {
@@ -130,6 +140,20 @@ LRESULT CALLBACK FlutterWindow::SimulatedInputWindowProc(HWND window,
   auto* self = reinterpret_cast<FlutterWindow*>(
       GetWindowLongPtrW(window, GWLP_USERDATA));
   switch (message) {
+    case WM_GETMINMAXINFO: {
+      auto* limits = reinterpret_cast<MINMAXINFO*>(lparam);
+      const auto dpi = GetDpiForWindow(window);
+      limits->ptMinTrackSize.x = MulDiv(180, dpi, 96);
+      limits->ptMinTrackSize.y = MulDiv(90, dpi, 96);
+      return 0;
+    }
+    case WM_DPICHANGED: {
+      const auto* bounds = reinterpret_cast<const RECT*>(lparam);
+      SetWindowPos(window, nullptr, bounds->left, bounds->top,
+                   bounds->right - bounds->left, bounds->bottom - bounds->top,
+                   SWP_NOACTIVATE | SWP_NOZORDER);
+      return 0;
+    }
     case WM_MOUSEACTIVATE:
       return MA_NOACTIVATE;
     case WM_LBUTTONDOWN:
@@ -166,6 +190,24 @@ LRESULT
 FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
                               WPARAM const wparam,
                               LPARAM const lparam) noexcept {
+  if (message == WM_DROPFILES) {
+    const auto drop = reinterpret_cast<HDROP>(wparam);
+    POINT point{};
+    const bool client_drop = DragQueryPoint(drop, &point);
+    const UINT length = DragQueryFileW(drop, 0, nullptr, 0);
+    std::wstring path(length + 1, L'\0');
+    if (client_drop && length && score_drop_channel_ &&
+        DragQueryFileW(drop, 0, path.data(), length + 1)) {
+      const auto utf8_path = Utf8FromUtf16(path.c_str());
+      score_drop_channel_->InvokeMethod(
+          "drop", std::make_unique<flutter::EncodableValue>(
+                      flutter::EncodableList{flutter::EncodableValue(utf8_path),
+                                             flutter::EncodableValue(static_cast<int>(point.x)),
+                                             flutter::EncodableValue(static_cast<int>(point.y))}));
+    }
+    DragFinish(drop);
+    return 0;
+  }
   // Give Flutter, including plugins, an opportunity to handle window messages.
   if (flutter_controller_) {
     std::optional<LRESULT> result =

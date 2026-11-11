@@ -12,6 +12,7 @@ import '../models/onset_event.dart';
 import '../services/waveform_history.dart';
 
 import 'rhythm_theme.dart';
+import 'timing_mark_color.dart';
 
 class SessionWaveform extends StatefulWidget {
   const SessionWaveform({
@@ -53,14 +54,6 @@ class _SessionWaveformState extends State<SessionWaveform> {
     widget.history.addListener(_changed);
     widget.settings.addListener(_changed);
     widget.onsets.addListener(_changed);
-  }
-
-  @override
-  void didUpdateWidget(covariant SessionWaveform oldWidget) {
-    super.didUpdateWidget(oldWidget);
-    if (oldWidget.recording && !widget.recording) {
-      fit = true;
-    }
   }
 
   void _changed() {
@@ -232,40 +225,27 @@ class _SessionWaveformState extends State<SessionWaveform> {
                                   .clamp(0, maxScroll);
                         }),
                   child: ClipRect(
-                    child: widget.history.binCount == 0
-                        ? const Center(
-                            child: Column(
-                              mainAxisSize: MainAxisSize.min,
-                              children: [
-                                ShadBadge.secondary(
-                                  child: Icon(
-                                    LucideIcons.audioWaveform,
-                                    size: 25,
-                                  ),
-                                ),
-                                SizedBox(height: 10),
-                                Text(
-                                  '等待音频',
-                                  style: TextStyle(color: RhythmColors.muted),
-                                ),
-                              ],
-                            ),
-                          )
-                        : Column(
-                            children: List.generate(
-                              widget.history.channelCount,
-                              (channel) => Expanded(
-                                child: LayoutBuilder(
-                                  builder: (context, size) {
-                                    final settings = widget.settings.value;
-                                    // Keep the grid anchored at zero; shift waveform and events together.
-                                    final offset =
-                                        viewport.scrollOffset +
-                                        settings.calibrationMs *
-                                            viewport.pixelsPerSample;
-                                    return CustomPaint(
-                                      size: Size(size.maxWidth, size.maxHeight),
-                                      painter: WaveformPainter(
+                    child: Column(
+                      children: List.generate(
+                        math.max(1, widget.history.channelCount),
+                        (channel) => Expanded(
+                          child: LayoutBuilder(
+                            builder: (context, size) {
+                              final settings = widget.settings.value;
+                              final hasAudio = widget.history.binCount > 0;
+                              final scale = hasAudio
+                                  ? viewport.pixelsPerSample
+                                  : math.max(1.0, size.maxWidth) / 5000;
+                              // Keep the grid anchored at zero; shift waveform and events together.
+                              final offset =
+                                  viewport.scrollOffset +
+                                  settings.calibrationMs *
+                                      viewport.pixelsPerSample;
+                              return CustomPaint(
+                                size: Size(size.maxWidth, size.maxHeight),
+                                painter: !hasAudio
+                                    ? null
+                                    : WaveformPainter(
                                         data: widget.history.data(
                                           channel,
                                           pixelsPerBin:
@@ -284,38 +264,38 @@ class _SessionWaveformState extends State<SessionWaveform> {
                                         viewportWidth: size.maxWidth,
                                         cuePoints: const [],
                                       ),
-                                      foregroundPainter: _Grid(
-                                        settings,
-                                        viewport.pixelsPerSample,
-                                        viewport.scrollOffset,
-                                        widget.onsets.value,
-                                        channel,
-                                        widget.practiceStartMs,
-                                        widget.history.durationSeconds * 1000,
-                                        playheadX,
-                                        DefaultTextStyle.of(
-                                          context,
-                                        ).style.fontFamily,
-                                      ),
-                                    );
-                                  },
+                                foregroundPainter: _Grid(
+                                  settings,
+                                  scale,
+                                  hasAudio ? viewport.scrollOffset : 0,
+                                  hasAudio ? widget.onsets.value : const [],
+                                  channel,
+                                  widget.practiceStartMs,
+                                  widget.history.durationSeconds * 1000,
+                                  playheadX,
+                                  DefaultTextStyle.of(context).style.fontFamily,
                                 ),
-                              ),
-                            ),
+                              );
+                            },
                           ),
+                        ),
+                      ),
+                    ),
                   ),
                 ),
               ),
             ),
-            if (!widget.recording && maxScroll > 0)
+            if (maxScroll > 0)
               RhythmSlider(
                 key: const Key('wave-scroll'),
                 max: math.max(1, maxScroll),
                 value: viewport.scrollOffset,
-                onChanged: (value) => setState(() {
-                  fit = false;
-                  viewport.scrollOffset = value;
-                }),
+                onChanged: widget.recording
+                    ? null
+                    : (value) => setState(() {
+                        fit = false;
+                        viewport.scrollOffset = value;
+                      }),
               ),
           ],
         );
@@ -345,6 +325,12 @@ class _Grid extends CustomPainter {
   final String? fontFamily;
   @override
   void paint(Canvas canvas, Size size) {
+    final center = size.height / 2;
+    canvas.drawLine(
+      Offset(0, center),
+      Offset(size.width, center),
+      Paint()..color = RhythmColors.muted.withValues(alpha: .36),
+    );
     if (practiceStartMs > 0) {
       final end = (practiceStartMs - settings.calibrationMs) * scale - offset;
       canvas.drawRect(
@@ -442,15 +428,8 @@ class _Grid extends CustomPainter {
       final x = onset.timestampMs * scale - offset;
       if (x < 0 || x > size.width) continue;
       final paint = Paint()
-        ..color = onset.isMerged
-            ? RhythmColors.muted
-            : onset.isOnTime
-            ? RhythmColors.success
-            : onset.deltaMs < 0
-            ? RhythmColors.warning
-            : RhythmColors.danger;
+        ..color = timingMarkColor(onset, settings.toleranceMs);
       canvas.drawLine(Offset(x, 15), Offset(x, size.height), paint);
-      canvas.drawCircle(Offset(x, size.height / 2), 4, paint);
     }
     final label = TextPainter(
       text: TextSpan(

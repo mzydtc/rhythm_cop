@@ -7,7 +7,6 @@ import '../services/practice_log.dart';
 import 'global_practice_statistics.dart';
 import 'practice_schedule.dart';
 
-import 'practice_history.dart';
 import 'practice_tree.dart';
 import 'rhythm_theme.dart';
 import 'practice_score.dart';
@@ -27,6 +26,7 @@ class PracticePage extends StatefulWidget {
     required this.onLibraryChanged,
     required this.onSelection,
     required this.onItemsMoved,
+    required this.onHistory,
   });
 
   final AudioController controller;
@@ -34,13 +34,13 @@ class PracticePage extends StatefulWidget {
   final VoidCallback onLibraryChanged;
   final void Function(List<PracticeItemDrag>, PracticeProject) onItemsMoved;
   final void Function(PracticeProject?, PracticeItem?) onSelection;
+  final void Function(PracticeProject, PracticeItem?) onHistory;
 
   @override
   State<PracticePage> createState() => PracticePageState();
 }
 
 typedef _PracticeData = ({
-  List<PracticeSession> sessions,
   PracticeAgenda agenda,
   List<PracticeItem> items,
   Map<String, PracticeAgenda> itemAgendas,
@@ -61,13 +61,11 @@ class PracticePageState extends State<PracticePage> {
   Future<Map<PracticeProject, List<PracticeItem>>>? _overview;
   PracticeLocation? _overviewLocation;
   bool _saving = false;
-  bool _information = true;
   bool _showSchedule = false;
   DateTime _scheduleDate = DateUtils.dateOnly(DateTime.now());
   late Future<List<PracticeScheduleEntry>> _schedule = _log.schedule(
     _scheduleDate,
   );
-  DateTime _day = DateUtils.dateOnly(DateTime.now());
   String? _error;
   Future<_PracticeData>? _load() {
     final project = _project;
@@ -78,12 +76,8 @@ class PracticePageState extends State<PracticePage> {
     PracticeProject project,
     PracticeItem? item,
   ) async {
-    final sessions = await _log.sessions(project);
     final items = await _log.items(project);
     return (
-      sessions: item == null
-          ? sessions
-          : sessions.where((s) => s.itemId == item.id).toList(),
       agenda: await _log.agenda(project, item),
       items: items,
       itemAgendas: {
@@ -95,7 +89,7 @@ class PracticePageState extends State<PracticePage> {
     );
   }
 
-  void showScope(PracticeProject project, PracticeItem? item, {DateTime? day}) {
+  void showScope(PracticeProject project, PracticeItem? item) {
     final data = _loadScope(project, item);
     setState(() {
       _project = project;
@@ -104,9 +98,7 @@ class PracticePageState extends State<PracticePage> {
       _overview = null;
       _statistics = null;
       _showSchedule = false;
-      _information = true;
       _error = null;
-      _day = day ?? DateUtils.dateOnly(DateTime.now());
     });
     widget.onSelection(project, item);
   }
@@ -159,18 +151,6 @@ class PracticePageState extends State<PracticePage> {
       _schedule = schedule;
       _scheduleDate = date;
       _showSchedule = true;
-    });
-  }
-
-  void showHistory() {
-    final project = _project ?? _controller.practiceProject;
-    if (project != null) {
-      showScope(project, _project == null ? _controller.practiceItem : _item);
-    }
-    setState(() {
-      _statistics = null;
-      _showSchedule = false;
-      _information = false;
     });
   }
 
@@ -526,9 +506,7 @@ class PracticePageState extends State<PracticePage> {
       );
     }
     if (_overview case final projects?) return _overviewPage(projects);
-    return _information && !_showSchedule && _project != null
-        ? _informationPage()
-        : _content();
+    return !_showSchedule && _project != null ? _informationPage() : _content();
   }
 
   Widget _overviewPage(
@@ -681,21 +659,13 @@ class PracticePageState extends State<PracticePage> {
                       onPressed: _saving || !snapshot.hasData
                           ? null
                           : () => _startPlan(project, item, plan),
-                      child: const Text('开始练习'),
+                      child: const Text('进入练习'),
                     ),
                 ],
               );
             },
           ),
           const SizedBox(height: 12),
-          if (!project.isQuickStart)
-            Align(
-              alignment: Alignment.centerLeft,
-              child: TextButton(
-                onPressed: showHistory,
-                child: const Text('练习历史与打卡'),
-              ),
-            ),
           Expanded(
             child: project.isQuickStart
                 ? Center(
@@ -710,7 +680,7 @@ class PracticePageState extends State<PracticePage> {
                           spacing: 12,
                           children: [
                             OutlinedButton(
-                              onPressed: showHistory,
+                              onPressed: () => widget.onHistory(project, item),
                               child: const Text('练习历史'),
                             ),
                             OutlinedButton(
@@ -793,15 +763,8 @@ class PracticePageState extends State<PracticePage> {
   }
 
   Widget _content() {
-    final project = _project;
-    final item = _item;
-    final editable = _location == PracticeLocation.active;
     return ListView(
-      key: ValueKey((
-        _showSchedule,
-        _showSchedule ? _scheduleDate : project?.id,
-        _showSchedule ? null : item?.id,
-      )),
+      key: ValueKey(_showSchedule ? _scheduleDate : null),
       padding: const EdgeInsets.fromLTRB(20, 18, 20, 22),
       children: [
         if (_saving) const LinearProgressIndicator(),
@@ -825,8 +788,7 @@ class PracticePageState extends State<PracticePage> {
           PracticeSchedule(
             entries: _schedule,
             canStart: DateUtils.isSameDay(_scheduleDate, DateTime.now()),
-            onView: (entry) =>
-                showScope(entry.project, entry.item, day: _scheduleDate),
+            onView: (entry) => showScope(entry.project, entry.item),
             onStart: (entry) =>
                 _startPlan(entry.project, entry.item, entry.plan),
             onStartAll: (entries) => widget.onStart([
@@ -834,7 +796,7 @@ class PracticePageState extends State<PracticePage> {
                 (project: entry.project, item: entry.item, plan: entry.plan),
             ]),
           ),
-        ] else if (project == null) ...[
+        ] else ...[
           const Text('在左侧选择项目，或先创建一个练习项目。'),
           Align(
             alignment: Alignment.centerLeft,
@@ -843,47 +805,6 @@ class PracticePageState extends State<PracticePage> {
               icon: const Icon(Icons.add),
               label: const Text('新建项目'),
             ),
-          ),
-        ] else ...[
-          Wrap(
-            spacing: 12,
-            crossAxisAlignment: WrapCrossAlignment.center,
-            children: [
-              Text(
-                '${item?.name ?? project.name} · 练习历史',
-                style: Theme.of(context).textTheme.headlineSmall,
-              ),
-              TextButton(
-                onPressed: () => showScope(project, item),
-                child: const Text('返回详情'),
-              ),
-            ],
-          ),
-          const SizedBox(height: 4),
-          const SizedBox(height: 8),
-          if (!editable)
-            Text(_location == PracticeLocation.trash ? '在回收站中' : '已归档'),
-          const SizedBox(height: 8),
-          FutureBuilder(
-            key: ValueKey((project.id, item?.id)),
-            future: _data,
-            builder: (context, snapshot) {
-              if (snapshot.hasError) return Text('无法读取练习数据：${snapshot.error}');
-              final data = snapshot.data;
-              if (data == null) return const LinearProgressIndicator();
-              return PracticeHistory(
-                day: _day,
-                agenda: data.agenda,
-                sessions: data.sessions,
-                onDay: (day) => setState(() => _day = day),
-                onCheckIn: _saving || !editable
-                    ? null
-                    : () => _save(() async {
-                        await _log.checkIn(project, item, _day);
-                        _reloadScope();
-                      }),
-              );
-            },
           ),
         ],
       ],

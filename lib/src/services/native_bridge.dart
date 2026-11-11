@@ -20,6 +20,7 @@ class NativeBridge
         AudioBackend,
         SessionBackend,
         LiveAudioIssueSource,
+        LiveAnalysisProgress,
         LiveTakeTimeline {
   NativeBridge({String? libraryPath}) : _libraryPath = libraryPath;
 
@@ -48,6 +49,8 @@ class NativeBridge
   final ValueNotifier<AudioChunk?> audioChunk = ValueNotifier<AudioChunk?>(
     null,
   );
+  @override
+  final ValueNotifier<double?> analyzedThroughMs = ValueNotifier(null);
 
   @override
   final ValueNotifier<double> outputLevel = ValueNotifier<double>(0);
@@ -76,6 +79,7 @@ class NativeBridge
   late double Function(int) _position;
   late int Function(Pointer<Uint8>, int, int, int) _recordBegin;
   late int Function() _captureStatus;
+  int Function()? _analysisProgress;
   DynamicLibrary? _lib;
   bool _available = false;
 
@@ -143,6 +147,11 @@ class NativeBridge
       _captureStatus = _lib!.lookupFunction<Uint32 Function(), int Function()>(
         'ac_capture_status',
       );
+      _analysisProgress = _lib!.providesSymbol('ac_analysis_progress')
+          ? _lib!.lookupFunction<Int64 Function(), int Function()>(
+              'ac_analysis_progress',
+            )
+          : null;
       if (_acInit() == 0) {
         throw AudioBackendException('音频引擎初始化失败：${_readNativeError()}');
       }
@@ -354,14 +363,13 @@ class NativeBridge
     if (_available) _control(key, value);
   }
 
+  bool _tempoTimelineInstalled = false;
+
   void setTempoTimeline(MetronomeSettings settings, {double? endMs}) {
-    if (settings.tempoChanges.isEmpty && endMs == null) return;
-    final install = _lib!
-        .lookupFunction<
-          Bool Function(Pointer<Double>, IntPtr, Double),
-          bool Function(Pointer<Double>, int, double)
-        >('ac_tempo_timeline');
     final changes = settings.tempoChanges;
+    final loop = settings.tempoLoop;
+    final hasTimeline = changes.isNotEmpty || loop != null || endMs != null;
+    if (!hasTimeline && !_tempoTimelineInstalled) return;
     final framesPerMs = sampleRate / 1000;
     final data = changes.isEmpty
         ? nullptr.cast<Double>()
@@ -373,9 +381,51 @@ class NativeBridge
         data[i * 3 + 1] = change.beat.toDouble();
         data[i * 3 + 2] = settings.beatDurationAt(change.bpm) * framesPerMs;
       }
-      if (!install(data, changes.length, (endMs ?? 0) * framesPerMs)) {
+      final endFrame = (endMs ?? 0) * framesPerMs;
+      final bool installed;
+      if (loop == null) {
+        final install = _lib!
+            .lookupFunction<
+              Bool Function(Pointer<Double>, IntPtr, Double),
+              bool Function(Pointer<Double>, int, double)
+            >('ac_tempo_timeline');
+        installed = install(data, changes.length, endFrame);
+      } else {
+        final install = _lib!
+            .lookupFunction<
+              Bool Function(
+                Pointer<Double>,
+                IntPtr,
+                Double,
+                Double,
+                Double,
+                Double,
+                Double,
+              ),
+              bool Function(
+                Pointer<Double>,
+                int,
+                double,
+                double,
+                double,
+                double,
+                double,
+              )
+            >('ac_tempo_loop');
+        installed = install(
+          data,
+          changes.length,
+          endFrame,
+          loop.startMs * framesPerMs,
+          loop.startBeat,
+          loop.durationMs * framesPerMs,
+          loop.durationBeats,
+        );
+      }
+      if (!installed) {
         throw AudioBackendException(_readNativeError());
       }
+      _tempoTimelineInstalled = hasTimeline;
     } finally {
       if (changes.isNotEmpty) calloc.free(data);
     }
@@ -428,6 +478,7 @@ class NativeBridge
       _recording = false;
       _analyzing = false;
       _liveTakeOpen = false;
+      analyzedThroughMs.value = null;
       audioChunk.value = null;
     }
   }
@@ -486,6 +537,7 @@ class NativeBridge
   }
 
   void _beginLiveTake() {
+    analyzedThroughMs.value = null;
     _liveTakeOpen = true;
     _reportedCaptureStatus &= _deviceFailure;
     _reportedPreviewFailure = false;
@@ -555,6 +607,7 @@ class NativeBridge
     _stopReadLoop();
     _engineOpen = false;
     _activeBufferFrames = null;
+    analyzedThroughMs.value = null;
     inputLevel.value = 0;
     outputLevel.value = 0;
     await _stopEngineCapture();
@@ -671,7 +724,18 @@ class NativeBridge
     if (_endOperation != null) return;
     _pollLiveStatus();
     if (_endOperation != null) return;
-    if (_analyzing) _drainOnsets();
+    if (_analyzing) {
+      // The worker publishes progress after enqueuing its onsets. Read that
+      // snapshot before draining, then advance the scorer after delivery.
+      final frame = _analysisProgress?.call();
+      _drainOnsets();
+      if (frame != null && frame >= 0) {
+        _pollLiveStatus();
+        if (_endOperation == null && _liveTakeOpen && _analyzing) {
+          analyzedThroughMs.value = frame * 1000 / sampleRate;
+        }
+      }
+    }
     streamTimeMs.value = _position(0) * 1000 / sampleRate;
     playbackTimeMs.value = _position(1) * 1000 / sampleRate;
     playing.value = _position(2) != 0;

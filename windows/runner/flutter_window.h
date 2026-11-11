@@ -35,6 +35,8 @@ class FlutterWindow : public Win32Window {
   std::unique_ptr<flutter::FlutterViewController> flutter_controller_;
   std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>>
       simulated_input_channel_;
+  std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>>
+      score_drop_channel_;
   HWND simulated_input_window_ = nullptr;
 };
 

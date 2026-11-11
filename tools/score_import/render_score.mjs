@@ -50,28 +50,33 @@ function collectPages(layouts) {
   return pages;
 }
 
-function playbackAnchors(renderer, pages, projection, trackIndex) {
+function playbackAnchors(renderer, barPages, projection, trackIndex) {
   const { attacks } = projection.tracks[trackIndex];
   if (attacks.length > 100000) return [];
   const anchors = [];
-  let previousBeat;
-  let previousMeasure;
+  const seenBeats = new Map();
   for (const { position, beat, measure } of attacks) {
     // A simile or ornament can score attacks without separate engraved notes.
-    if (beat.voice.bar.masterBar !== measure.bar ||
-        (beat === previousBeat && measure === previousMeasure)) return [];
-    previousBeat = beat;
-    previousMeasure = measure;
+    if (beat.voice.bar.masterBar !== measure.bar) continue;
+    let beats = seenBeats.get(measure);
+    if (!beats) {
+      beats = new Set();
+      seenBeats.set(measure, beats);
+    }
+    if (beats.has(beat)) continue;
+    beats.add(beat);
     const beatBounds = renderer.boundsLookup?.findBeat(beat);
-    if (!beatBounds) return [];
-    const bounds = beatBounds.barBounds.masterBarBounds.visualBounds;
-    const page = pages.findIndex(page => bounds.y >= page.top && bounds.y < page.bottom);
-    if (page < 0) return [];
-    const top = bounds.y - pages[page].top;
+    if (!beatBounds) continue;
+    const bar = beatBounds.barBounds.masterBarBounds;
+    // The page margins overlap. The owning render chunk identifies the page.
+    const page = barPages.get(bar.index);
+    if (!page) continue;
+    const bounds = bar.visualBounds;
+    const top = bounds.y - page.top;
     const offset = position.subtract(projection.origin);
     anchors.push({
       position: Number(offset.numerator) / Number(offset.denominator),
-      page,
+      page: page.index,
       x: beatBounds.onNotesX,
       top,
       bottom: top + bounds.h,
@@ -80,7 +85,7 @@ function playbackAnchors(renderer, pages, projection, trackIndex) {
   return anchors;
 }
 
-function renderPages(score, trackIndex, settings, backend, projection) {
+function renderPages(score, trackIndex, settings, backend, playback) {
   const renderer = new alphaTab.rendering.ScoreRenderer(settings);
   renderer.width = pageWidth;
   const layouts = [];
@@ -108,11 +113,21 @@ function renderPages(score, trackIndex, settings, backend, projection) {
     if (!Number.isInteger(width) || width <= 0 || width > 4096) throw new Error('谱面宽度超出可渲染范围。');
 
     const layoutPages = collectPages(layouts);
-    const anchors = projection && playbackAnchors(renderer, layoutPages, projection, trackIndex);
+    const barPages = new Map();
     let bytes = 0;
-    const pages = layoutPages.map(page => {
+    const pages = layoutPages.map((page, index) => {
       const height = page.bottom - page.top;
       if (height > 4096) throw new Error('单行谱面过高。');
+      const systems = [];
+      const pageLocation = { index, top: page.top };
+      for (const chunk of page.layouts) {
+        if (chunk.firstMasterBarIndex < 0) continue;
+        const top = chunk.y - page.top;
+        systems.push({ top, bottom: top + chunk.height });
+        for (let bar = chunk.firstMasterBarIndex; bar <= chunk.lastMasterBarIndex; bar++) {
+          barPages.set(bar, pageLocation);
+        }
+      }
       const canvas = new backend.AlphaSkiaCanvas();
       currentCanvas = canvas;
       currentTop = page.top;
@@ -129,7 +144,7 @@ function renderPages(score, trackIndex, settings, backend, projection) {
           const png = Buffer.from(encoded).toString('base64');
           bytes += png.length;
           if (bytes > maxEncodedBytes) throw new Error('谱面预览过大，请选择较短的谱例。');
-          return { width, height, png };
+          return { width, height, png, systems };
         } finally {
           image[Symbol.dispose]();
         }
@@ -138,13 +153,24 @@ function renderPages(score, trackIndex, settings, backend, projection) {
         canvas[Symbol.dispose]();
       }
     });
+    let anchors;
+    if (playback) {
+      try {
+        // Keep MIDI projection independent of the preview engraving.
+        const projection = playbackProjection(score, settings);
+        anchors = playbackAnchors(renderer, barPages, projection, trackIndex);
+      } catch {
+        // Engraving is still usable when the importer cannot project playback.
+        anchors = [];
+      }
+    }
     return { pages, anchors };
   } finally {
     renderer.destroy();
   }
 }
 
-export async function renderScoreFile(file, trackIndex = 0, mode = 'combined', playback = false) {
+export async function renderScoreFile(file, trackIndex = 0, mode = 'combined', playback = false, usePracticeTempo = false) {
   if (!modes.has(mode)) throw new Error('未知的谱面显示方式。');
   if ((await stat(file)).size > maxScoreBytes) throw new Error('谱例文件过大。');
   const settings = new alphaTab.Settings();
@@ -152,7 +178,6 @@ export async function renderScoreFile(file, trackIndex = 0, mode = 'combined', p
   const score = alphaTab.importer.ScoreLoader.loadScoreFromBytes(await readFile(file), settings);
   const track = score.tracks[trackIndex];
   if (!track) throw new Error('找不到要显示的轨道。');
-  const projection = playback ? playbackProjection(score, settings) : undefined;
   const tracks = score.tracks.map((track, index) => ({
     index,
     name: track.name || `Track ${index + 1}`,
@@ -171,11 +196,11 @@ export async function renderScoreFile(file, trackIndex = 0, mode = 'combined', p
   }
 
   settings.core.engine = 'skia';
+  if (usePracticeTempo) settings.notation.elements.set(alphaTab.NotationElement.EffectTempo, false);
   settings.core.enableLazyLoading = true;
   settings.display.scale = 1.6;
-  if (playback) settings.display.systemPaddingBottom = 22;
   const backend = await skia();
-  const { pages, anchors } = renderPages(score, trackIndex, settings, backend, projection);
+  const { pages, anchors } = renderPages(score, trackIndex, settings, backend, playback);
   return { title: score.title ?? '', tracks, pages, actualMode, anchors };
 }
 
@@ -185,7 +210,8 @@ if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) 
     if (!file) throw new Error('请提供谱例文件。');
     const index = trackIndex === undefined ? 0 : Number(trackIndex);
     if (!Number.isSafeInteger(index) || index < 0) throw new Error('轨道编号无效。');
-    process.stdout.write(JSON.stringify(await renderScoreFile(file, index, mode, playback === 'playback')));
+    const practice = playback === 'practice';
+    process.stdout.write(JSON.stringify(await renderScoreFile(file, index, mode, practice || playback === 'playback', practice || playback === 'practice-preview')));
   } catch (error) {
     process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`);
     process.exitCode = 1;

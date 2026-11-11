@@ -7,13 +7,14 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:shadcn_ui/shadcn_ui.dart';
 import 'package:rhythm_cop/src/models/metronome_settings.dart';
 import 'package:rhythm_cop/src/models/onset_event.dart';
+import 'package:rhythm_cop/src/models/rhythm_score.dart';
 import 'package:rhythm_cop/src/models/subdivision.dart';
 import 'package:rhythm_cop/src/services/audio_backend.dart';
 import 'package:rhythm_cop/src/services/audio_controller.dart';
 import 'package:rhythm_cop/src/ui/home_page.dart';
 import 'package:rhythm_cop/src/ui/rhythm_theme.dart';
 import 'package:rhythm_cop/src/ui/rhythm_number_field.dart';
-import 'package:window_manager/window_manager.dart';
+import 'package:rhythm_cop/src/ui/session_score.dart';
 
 import 'support/fake_audio_backend.dart';
 
@@ -158,7 +159,7 @@ void main() {
     await tester.pumpAndSettle();
     await tester.tap(find.byKey(const ValueKey('detection-gate-settings')));
     await tester.pumpAndSettle();
-    await tester.tap(find.text('GATE'));
+    await tester.tap(find.text('启用检测门限'));
     await tester.pumpAndSettle();
     await tester.drag(
       find.byKey(const ValueKey('detection-gate-knob')),
@@ -184,7 +185,11 @@ void main() {
     final navigation = find.byKey(const ValueKey('workspace-navigation'));
     final expand = find.byTooltip('展开项目栏');
     expect(tester.getRect(header).contains(tester.getCenter(expand)), isTrue);
-    expect(tester.getSize(header).height, 32);
+    expect(
+      tester.getCenter(find.byKey(const ValueKey('workspace-logo'))).dx,
+      tester.getCenter(find.byIcon(Icons.today_outlined)).dx,
+    );
+    expect(tester.getSize(header).height, 24);
     expect(
       find.descendant(of: navigation, matching: find.byTooltip('今日练习')),
       findsOneWidget,
@@ -194,6 +199,12 @@ void main() {
     await tester.pump();
     final sidebar = find.byKey(const ValueKey('project-pane'));
     expect(sidebar, findsOneWidget);
+    final statusBar = find.byKey(const ValueKey('workspace-status-bar'));
+    expect(
+      tester.getRect(statusBar).left,
+      greaterThan(tester.getRect(sidebar).right),
+    );
+    expect(tester.getRect(statusBar).bottom, tester.getRect(sidebar).bottom);
     expect(find.text('管理项目与计划'), findsNothing);
 
     final collapse = find.descendant(
@@ -210,7 +221,7 @@ void main() {
     'history menu shows recordings and the opt-in switch in the workspace',
     (tester) async {
       await openHome(tester);
-      await tester.tap(find.byTooltip('录音历史'));
+      await tester.tap(find.byTooltip('历史'));
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 300));
       expect(find.text('全部录音'), findsOneWidget);
@@ -227,7 +238,7 @@ void main() {
       await tester.pump();
       expect(controller.historyEnabled, isTrue);
       await tester.tap(find.byTooltip('快速开始'));
-      await tester.pumpAndSettle();
+      await tester.pump();
       expect(find.text('自动保存录音历史'), findsNothing);
     },
   );
@@ -261,12 +272,19 @@ void main() {
       await tester.tap(metronome);
       await tester.pumpAndSettle();
       expect(find.text('节拍器设置'), findsOneWidget);
+      expect(find.text('音色'), findsOneWidget);
+      expect(find.text('声像（左 / 右）'), findsOneWidget);
+      expect(find.byKey(const ValueKey('metronome-beats')), findsOneWidget);
       expect(find.text('随机空拍'), findsNothing);
       expect(find.text('训练模式'), findsNothing);
       await tester.tap(find.text('高级'));
       await tester.pumpAndSettle();
       expect(find.text('随机空拍'), findsOneWidget);
       expect(find.text('训练模式'), findsOneWidget);
+      expect(
+        tester.getRect(find.byKey(const ValueKey('metronome-advanced'))).left,
+        greaterThan(tester.getRect(find.text('TAP')).right),
+      );
       await tester.tap(find.text('高级'));
       await tester.pumpAndSettle();
       final bpmField = find.descendant(
@@ -313,6 +331,16 @@ void main() {
       await tester.tap(find.byTooltip('设置'));
       await tester.pumpAndSettle();
       expect(find.text('声卡设置'), findsOneWidget);
+      final settingsFrame = find.descendant(
+        of: find.byType(ShadDialog),
+        matching: find.byWidgetPredicate(
+          (widget) =>
+              widget is ConstrainedBox &&
+              widget.constraints.hasTightWidth &&
+              widget.constraints.maxWidth == 480,
+        ),
+      );
+      expect(tester.getSize(settingsFrame).width, 480);
       expect(find.text('采样率'), findsOneWidget);
       expect(find.text('缓冲区'), findsOneWidget);
       final bufferField = find.descendant(
@@ -504,7 +532,11 @@ void main() {
     final reset = find.text('重置');
     final save = find.text('保存');
     expect(
-      tester.getCenter(reset).dx,
+      tester.getCenter(find.text('开始练习')).dx,
+      greaterThan(tester.getCenter(save).dx),
+    );
+    expect(
+      tester.getCenter(find.text('导入音频')).dx,
       greaterThan(tester.getCenter(find.text('开始练习')).dx),
     );
     expect(tester.getCenter(save).dx, greaterThan(tester.getCenter(reset).dx));
@@ -534,6 +566,82 @@ void main() {
   });
 
   testWidgets(
+    'loop practice opens a larger score with the recorded repetitions',
+    (tester) async {
+      await openHome(tester);
+      final loop = find.byKey(const Key('score-loop-toggle'));
+      expect(tester.widget<ShadToggle>(loop).value, isFalse);
+      await tester.tap(loop);
+      await tester.pump();
+      expect(tester.widget<ShadToggle>(loop).value, isTrue);
+      await tester.tap(find.text('谱面'));
+      await tester.pumpAndSettle();
+
+      await controller.start(
+        score: RhythmScore(
+          attacks: const [(numerator: 0, denominator: 1)],
+          duration: (numerator: 1, denominator: 1),
+        ),
+      );
+      await tester.pump();
+      expect(tester.widget<ShadToggle>(loop).enabled, isFalse);
+      final score = find.byType(SessionScore);
+      expect(tester.widget<SessionScore>(score).recording, isTrue);
+      expect(
+        tester.widget<SessionScore>(score).displayedRepeats,
+        greaterThanOrEqualTo(2),
+      );
+      final review = find.byKey(const Key('open-score-review'));
+      expect(review, findsNothing);
+
+      final targets = controller.takeScoreTimeline!.targetsMs;
+      final secondTarget = targets[1];
+      backend.events.add(DetectedOnset(timestampMs: targets.first));
+      backend.events.add(DetectedOnset(timestampMs: secondTarget + 30));
+      backend.audioChunk.value = AudioChunk(
+        const [0],
+        1,
+        1000,
+        secondTarget + 65,
+      );
+      await tester.pump();
+      await tester.runAsync(controller.stop);
+      await tester.pumpAndSettle();
+      expect(tester.widget<ShadToggle>(loop).enabled, isTrue);
+      expect(controller.originalStatistics.onTime, 1);
+      expect(review, findsOneWidget);
+      await tester.tap(review);
+      await tester.pumpAndSettle();
+
+      final dialog = find.byKey(const Key('score-review-dialog'));
+      expect(dialog, findsOneWidget);
+      expect(tester.getSize(dialog).height, greaterThan(500));
+      final fullScore = tester.widget<SessionScore>(
+        find.descendant(of: dialog, matching: score),
+      );
+      expect(fullScore.expanded, isTrue);
+      expect(fullScore.displayedRepeats, 2);
+      expect(
+        find.descendant(of: dialog, matching: find.text('50.0%')),
+        findsOneWidget,
+      );
+      Icon marker(int index) => tester.widget<Icon>(
+        find.descendant(
+          of: dialog,
+          matching: find.byKey(ValueKey('score-mark-$index')),
+        ),
+      );
+      expect(marker(0).color, RhythmColors.success);
+      expect(marker(1).color!.r, greaterThan(marker(1).color!.g));
+      expect(tester.takeException(), isNull);
+
+      await tester.tap(find.byTooltip('关闭完整谱面'));
+      await tester.pumpAndSettle();
+      expect(dialog, findsNothing);
+    },
+  );
+
+  testWidgets(
     'count-in locks settings and stop exposes separate original and analysis',
     (tester) async {
       await openHome(tester);
@@ -544,13 +652,16 @@ void main() {
       expect(controller.statistics.value.total, 1);
       expect(find.textContaining('预备拍 · 第'), findsOneWidget);
       expect(controller.settingsLocked, isTrue);
+      final panel = find.byKey(const Key('waveform-panel'));
+      final before = tester.getRect(panel);
       await tester.runAsync(controller.stop);
       await tester.pumpAndSettle();
-      expect(find.text('原始成绩', skipOffstage: false), findsOneWidget);
-      expect(find.text('重新分析'), findsWidgets);
+      expect(tester.getRect(panel), before);
+      expect(find.text('原始成绩', skipOffstage: false), findsNothing);
+      expect(find.byTooltip('重新分析'), findsOneWidget);
       controller.updateMetronome(calibrationMs: 25);
       await tester.pump();
-      expect(find.textContaining('待重新分析'), findsOneWidget);
+      expect(find.byTooltip('待重新分析'), findsOneWidget);
       expect(controller.analysisStatistics.value, isNull);
       controller.reanalyze();
       await tester.pump();

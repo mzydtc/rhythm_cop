@@ -17,16 +17,27 @@ String scoreFileExtension(String name) {
 
 String scoreDisplayText(String value) => value.replaceAll('\u00a0', ' ').trim();
 
+enum ScoreNotation {
+  standard,
+  tablature,
+  combined;
+
+  static ScoreNotation fromStoredName(Object? name) =>
+      values.asNameMap()[name] ?? combined;
+}
+
 typedef PlaybackScoreSource = ({
   String extension,
   int trackIndex,
   Uint8List bytes,
+  ScoreNotation notation,
 });
 
 Future<PlaybackScoreSource?> readPlaybackScoreSource(
   File file,
-  int trackIndex,
-) async {
+  int trackIndex, {
+  ScoreNotation notation = ScoreNotation.combined,
+}) async {
   final extension = scoreFileExtension(file.path);
   if (!notationScoreExtensions.contains(extension)) return null;
   const maxBytes = 32 * 1024 * 1024;
@@ -34,7 +45,12 @@ Future<PlaybackScoreSource?> readPlaybackScoreSource(
     if (await file.length() > maxBytes) return null;
     final bytes = await file.readAsBytes();
     if (bytes.isEmpty || bytes.length > maxBytes) return null;
-    return (extension: extension, trackIndex: trackIndex, bytes: bytes);
+    return (
+      extension: extension,
+      trackIndex: trackIndex,
+      bytes: bytes,
+      notation: notation,
+    );
   } on FileSystemException {
     return null;
   }

@@ -4,6 +4,113 @@ import '../services/practice_log.dart';
 import 'practice_calendar.dart';
 import 'practice_timing_analysis.dart';
 
+class ScopedPracticeHistory extends StatefulWidget {
+  const ScopedPracticeHistory({
+    super.key,
+    required this.log,
+    required this.project,
+    required this.item,
+    required this.day,
+    required this.onDay,
+    required this.onCheckedIn,
+    required this.canEdit,
+    required this.onDetails,
+  });
+
+  final PracticeLog log;
+  final PracticeProject project;
+  final PracticeItem? item;
+  final DateTime day;
+  final ValueChanged<DateTime> onDay;
+  final VoidCallback onCheckedIn, onDetails;
+  final bool canEdit;
+
+  @override
+  State<ScopedPracticeHistory> createState() => _ScopedPracticeHistoryState();
+}
+
+class _ScopedPracticeHistoryState extends State<ScopedPracticeHistory> {
+  late var _data = _load();
+  bool _saving = false;
+  String? _error;
+
+  Future<(PracticeAgenda, List<PracticeSession>)> _load() async {
+    final project = widget.project;
+    final item = widget.item;
+    final (agenda, sessions) = await (
+      widget.log.agenda(project, item),
+      widget.log.sessions(project),
+    ).wait;
+    return (
+      agenda,
+      item == null
+          ? sessions
+          : sessions.where((session) => session.itemId == item.id).toList(),
+    );
+  }
+
+  Future<void> _checkIn() async {
+    if (_saving || !widget.canEdit) return;
+    setState(() {
+      _saving = true;
+      _error = null;
+    });
+    try {
+      await widget.log.checkIn(widget.project, widget.item, widget.day);
+      if (!mounted) return;
+      _data = _load();
+      widget.onCheckedIn();
+    } catch (error) {
+      if (mounted) _error = '打卡失败：$error';
+    } finally {
+      if (mounted) setState(() => _saving = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) => ListView(
+    padding: const EdgeInsets.fromLTRB(20, 12, 20, 22),
+    children: [
+      Wrap(
+        spacing: 12,
+        crossAxisAlignment: WrapCrossAlignment.center,
+        children: [
+          Text(
+            '${widget.item?.name ?? widget.project.name} · 练习历史',
+            style: Theme.of(context).textTheme.headlineSmall,
+          ),
+          TextButton(onPressed: widget.onDetails, child: const Text('返回详情')),
+        ],
+      ),
+      if (_saving) const LinearProgressIndicator(),
+      if (_error case final error?) Text(error),
+      FutureBuilder(
+        future: _data,
+        builder: (context, snapshot) {
+          if (snapshot.hasError) return const Text('无法读取练习记录');
+          final data = snapshot.data;
+          if (data == null) return const LinearProgressIndicator();
+          final (agenda, sessions) = data;
+          return PracticeHistory(
+            day: widget.day,
+            agenda: agenda,
+            sessions: sessions,
+            onDay: widget.onDay,
+            onCheckIn:
+                widget.canEdit &&
+                    !_saving &&
+                    widget.project.state.active &&
+                    !widget.project.isQuickStart &&
+                    (widget.item?.state.active ?? true)
+                ? _checkIn
+                : null,
+          );
+        },
+      ),
+    ],
+  );
+}
+
 class PracticeHistory extends StatelessWidget {
   const PracticeHistory({
     super.key,

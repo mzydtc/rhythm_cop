@@ -21,6 +21,9 @@ pub struct Controls {
     pub monitor_gain: AtomicU32,
     pub click: AtomicBool,
     pub click_gain: AtomicU32,
+    click_sound: AtomicU32,
+    click_pan: AtomicU32,
+    click_divisions: AtomicU32,
     max_silent_beats: AtomicU32,
     silent_beat_number: AtomicU64,
     tempo_timeline_enabled: AtomicBool,
@@ -41,6 +44,9 @@ impl Default for Controls {
             monitor_gain: AtomicU32::new(0.7f32.to_bits()),
             click: AtomicBool::new(false),
             click_gain: AtomicU32::new(0.25f32.to_bits()),
+            click_sound: AtomicU32::new(0),
+            click_pan: AtomicU32::new(0),
+            click_divisions: AtomicU32::new(1),
             max_silent_beats: AtomicU32::new(0),
             silent_beat_number: AtomicU64::new(0),
             tempo_timeline_enabled: AtomicBool::new(false),
@@ -62,13 +68,25 @@ pub enum Action {
     Finish(mpsc::Sender<(u64, Option<RecordSink>)>),
     Load(Vec<f32>, u32, u32, mpsc::Sender<Vec<f32>>),
     Anchor(mpsc::Sender<Result<u64, &'static str>>),
-    TempoTimeline(Vec<TempoStage>, f64, mpsc::Sender<Vec<TempoStage>>),
+    TempoTimeline(
+        Vec<TempoStage>,
+        f64,
+        Option<TempoLoop>,
+        mpsc::Sender<Vec<TempoStage>>,
+    ),
 }
 
 pub struct TempoStage {
     frame: f64,
     beat: f64,
     beat_frames: f64,
+}
+
+pub struct TempoLoop {
+    start_frame: f64,
+    start_beat: f64,
+    frames: f64,
+    beats: f64,
 }
 static ACTIONS: Lazy<Mutex<Option<mpsc::Sender<Action>>>> = Lazy::new(|| Mutex::new(None));
 static RECORD_FAILED: AtomicBool = AtomicBool::new(false);
@@ -190,13 +208,13 @@ pub struct Mixer {
     input_channels: usize,
     output_channels: usize,
     preview_input: bool,
-    click_normal: Vec<f32>,
-    click_accent: Vec<f32>,
+    click_waves: [(Vec<f32>, Vec<f32>); 3],
     silence_origin: u64,
     silence_beat: Option<u64>,
     silent_streak: u32,
     silence_rng: u64,
     tempo_timeline: Vec<TempoStage>,
+    tempo_loop: Option<TempoLoop>,
     training_end_frame: f64,
 }
 impl Mixer {
@@ -225,8 +243,17 @@ impl Mixer {
             input_channels,
             output_channels,
             preview_input,
-            click_normal: click_wave(rate, 1000.0),
-            click_accent: click_wave(rate, 1600.0),
+            click_waves: [
+                (click_wave(rate, 1000.0), click_wave(rate, 1600.0)),
+                (
+                    colored_click(rate, 670.0, 2.7, 360.0),
+                    colored_click(rate, 930.0, 2.7, 360.0),
+                ),
+                (
+                    colored_click(rate, 560.0, 1.48, 125.0),
+                    colored_click(rate, 805.0, 1.48, 125.0),
+                ),
+            ],
             silence_origin: 0,
             silence_beat: None,
             silent_streak: 0,
@@ -236,6 +263,7 @@ impl Mixer {
                 .as_nanos() as u64)
                 .max(1),
             tempo_timeline: Vec::new(),
+            tempo_loop: None,
             training_end_frame: 0.0,
         }
     }
@@ -275,9 +303,10 @@ impl Mixer {
                     self.controls.position.store(0, Ordering::Relaxed);
                     let _ = reply.send(previous);
                 }
-                Action::TempoTimeline(stages, end, reply) => {
+                Action::TempoTimeline(stages, end, tempo_loop, reply) => {
                     let previous = std::mem::replace(&mut self.tempo_timeline, stages);
                     self.training_end_frame = end;
+                    self.tempo_loop = tempo_loop;
                     let _ = reply.send(previous);
                 }
             }
@@ -348,6 +377,12 @@ impl Mixer {
             0.0
         };
         let cg = f32::from_bits(self.controls.click_gain.load(Ordering::Relaxed));
+        let sound = self.controls.click_sound.load(Ordering::Relaxed) as usize;
+        let sound = sound.min(self.click_waves.len() - 1);
+        let pan = f32::from_bits(self.controls.click_pan.load(Ordering::Relaxed));
+        let divisions = self.controls.click_divisions.load(Ordering::Relaxed).max(1) as u64;
+        let left_click_gain = 1.0 - pan.max(0.0);
+        let right_click_gain = 1.0 + pan.min(0.0);
         let pg = f32::from_bits(self.controls.playback_gain.load(Ordering::Relaxed));
         let beat = f64::from_bits(self.controls.beat_frames.load(Ordering::Relaxed));
         let bar = self.controls.beats_per_bar.load(Ordering::Relaxed).max(1) as u64;
@@ -387,12 +422,21 @@ impl Mixer {
                 let silent =
                     silence_limit > 0 && !playing && self.skip_beat(beat_index, silence_limit);
                 if click && !silent {
-                    let wave = if beat_index.is_multiple_of(bar) {
-                        &self.click_accent
+                    let (normal, accent) = &self.click_waves[sound];
+                    let (offset, subdivision) = if divisions > 1 && !timeline_enabled {
+                        let (pulse_index, pulse_offset) =
+                            click_position(time, beat / divisions as f64);
+                        (pulse_offset, !pulse_index.is_multiple_of(divisions))
                     } else {
-                        &self.click_normal
+                        (offset, false)
                     };
-                    wave.get(offset).copied().unwrap_or(0.0) * cg
+                    let wave = if !subdivision && beat_index.is_multiple_of(bar) {
+                        accent
+                    } else {
+                        normal
+                    };
+                    let gain = if subdivision { cg * 0.45 } else { cg };
+                    wave.get(offset).copied().unwrap_or(0.0) * gain
                 } else {
                     0.0
                 }
@@ -410,7 +454,12 @@ impl Mixer {
                 } else {
                     0.0
                 };
-                let sample = (dry + play + pulse).clamp(-1.0, 1.0);
+                let pan_gain = match (self.output_channels, channel) {
+                    (2.., 0) => left_click_gain,
+                    (2.., 1) => right_click_gain,
+                    _ => 1.0,
+                };
+                let sample = (dry + play + pulse * pan_gain).clamp(-1.0, 1.0);
                 if i * self.output_channels + channel < output.len() {
                     output[i * self.output_channels + channel] = sample;
                 }
@@ -441,6 +490,9 @@ impl Mixer {
             .store(peak.to_bits(), Ordering::Relaxed);
     }
     fn timeline_click_position(&self, time: u64, initial_beat: f64) -> (u64, usize) {
+        if let Some(tempo_loop) = &self.tempo_loop {
+            return self.loop_click_position(time, initial_beat, tempo_loop);
+        }
         let frame = time as f64;
         let index = self
             .tempo_timeline
@@ -463,6 +515,45 @@ impl Mixer {
             stage.frame + (beat - stage.beat) * stage.beat_frames
         }
         .round() as u64;
+        (beat as u64, time.saturating_sub(start) as usize)
+    }
+
+    fn loop_click_position(
+        &self,
+        time: u64,
+        initial_beat: f64,
+        tempo_loop: &TempoLoop,
+    ) -> (u64, usize) {
+        let frame = time as f64;
+        let cycle = ((frame - tempo_loop.start_frame) / tempo_loop.frames)
+            .floor()
+            .max(0.0);
+        let local_frame = frame - cycle * tempo_loop.frames;
+        let index = self
+            .tempo_timeline
+            .partition_point(|stage| stage.frame <= local_frame);
+        let local_beat = if index == 0 {
+            local_frame / initial_beat
+        } else {
+            let stage = &self.tempo_timeline[index - 1];
+            stage.beat + (local_frame - stage.frame) / stage.beat_frames
+        };
+        let beat = (local_beat + cycle * tempo_loop.beats).floor();
+        // A loop boundary can fall in the middle of an already sounding beat.
+        let pulse_cycle = ((beat - tempo_loop.start_beat) / tempo_loop.beats)
+            .floor()
+            .max(0.0);
+        let local_pulse = beat - pulse_cycle * tempo_loop.beats;
+        let pulse_stage = self
+            .tempo_timeline
+            .partition_point(|stage| stage.beat <= local_pulse);
+        let local_start = if pulse_stage == 0 {
+            local_pulse * initial_beat
+        } else {
+            let stage = &self.tempo_timeline[pulse_stage - 1];
+            stage.frame + (local_pulse - stage.beat) * stage.beat_frames
+        };
+        let start = (local_start + pulse_cycle * tempo_loop.frames).round() as u64;
         (beat as u64, time.saturating_sub(start) as usize)
     }
     fn skip_beat(&mut self, beat: u64, limit: u32) -> bool {
@@ -513,6 +604,17 @@ pub(crate) fn click_wave(rate: u32, frequency: f64) -> Vec<f32> {
         .map(|frame| {
             let elapsed = frame as f64 / rate as f64;
             ((elapsed * frequency * std::f64::consts::TAU).sin() * (-elapsed * 180.0).exp()) as f32
+        })
+        .collect()
+}
+
+fn colored_click(rate: u32, frequency: f64, overtone: f64, decay: f64) -> Vec<f32> {
+    (0..rate.div_ceil(25))
+        .map(|frame| {
+            let elapsed = frame as f64 / rate as f64;
+            let phase = elapsed * frequency * std::f64::consts::TAU;
+            ((phase.sin() * 0.65 + (phase * overtone).sin() * 0.35) * (-elapsed * decay).exp())
+                as f32
         })
         .collect()
 }
@@ -682,6 +784,15 @@ pub extern "C" fn ac_control(key: u32, value: f64) {
         11 => c
             .tempo_timeline_enabled
             .store(value != 0.0, Ordering::Relaxed),
+        12 => c
+            .click_sound
+            .store(value.clamp(0.0, 2.0) as u32, Ordering::Relaxed),
+        13 => c
+            .click_pan
+            .store((value.clamp(-1.0, 1.0) as f32).to_bits(), Ordering::Relaxed),
+        14 => c
+            .click_divisions
+            .store(value.round().clamp(1.0, 6.0) as u32, Ordering::Relaxed),
         _ => (),
     }
 }
@@ -693,11 +804,54 @@ pub unsafe extern "C" fn ac_tempo_timeline(
     count: usize,
     end_frame: f64,
 ) -> bool {
+    install_tempo_timeline(values, count, end_frame, None)
+}
+
+/// Installs one pass of a tempo map and repeats it at the specified boundary.
+#[no_mangle]
+pub unsafe extern "C" fn ac_tempo_loop(
+    values: *const f64,
+    count: usize,
+    end_frame: f64,
+    start_frame: f64,
+    start_beat: f64,
+    frames: f64,
+    beats: f64,
+) -> bool {
+    install_tempo_timeline(
+        values,
+        count,
+        end_frame,
+        Some(TempoLoop {
+            start_frame,
+            start_beat,
+            frames,
+            beats,
+        }),
+    )
+}
+
+unsafe fn install_tempo_timeline(
+    values: *const f64,
+    count: usize,
+    end_frame: f64,
+    tempo_loop: Option<TempoLoop>,
+) -> bool {
     let result = (|| {
         if count > 100_000
             || (count != 0 && values.is_null())
             || !end_frame.is_finite()
             || end_frame < 0.0
+            || tempo_loop.as_ref().is_some_and(|cycle| {
+                !cycle.start_frame.is_finite()
+                    || cycle.start_frame < 0.0
+                    || !cycle.start_beat.is_finite()
+                    || cycle.start_beat < 0.0
+                    || !cycle.frames.is_finite()
+                    || cycle.frames < 1.0
+                    || !cycle.beats.is_finite()
+                    || cycle.beats <= 0.0
+            })
         {
             return Err("节拍器速度计划无效".into());
         }
@@ -726,7 +880,7 @@ pub unsafe extern "C" fn ac_tempo_timeline(
             }
         }
         let (tx, rx) = mpsc::channel();
-        send(Action::TempoTimeline(stages, end_frame, tx))?;
+        send(Action::TempoTimeline(stages, end_frame, tempo_loop, tx))?;
         receive(rx).map(drop)
     })();
     match result {
@@ -770,6 +924,31 @@ pub extern "C" fn ac_position(key: u32) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn standalone_click_uses_tone_pan_and_subdivision() {
+        let mut mixer = Mixer::new(48000, 1, 2, false);
+        mixer.controls = Arc::new(Controls::default());
+        mixer.controls.click.store(true, Ordering::Relaxed);
+        mixer
+            .controls
+            .click_pan
+            .store(1f32.to_bits(), Ordering::Relaxed);
+        mixer.controls.click_sound.store(2, Ordering::Relaxed);
+        mixer.controls.click_divisions.store(2, Ordering::Relaxed);
+        let mut output = [0f32; 32];
+        mixer.process(&[0.0; 16], &mut output);
+        assert!(output.chunks_exact(2).all(|sample| sample[0] == 0.0));
+        assert_eq!(output[3], mixer.click_waves[2].1[1] * 0.25);
+        mixer.frame = 14400;
+        mixer.process(&[0.0; 16], &mut output);
+        assert_eq!(output[3], mixer.click_waves[2].0[1] * (0.25 * 0.45));
+        mixer.controls.click_divisions.store(1, Ordering::Relaxed);
+        mixer.frame = 14400;
+        mixer.process(&[0.0; 16], &mut output);
+        assert_eq!(output, [0.0; 32]);
+    }
+
     #[test]
     fn click_has_no_subdivisions_and_no_long_term_drift() {
         let normal = click_wave(48000, 1000.0);
@@ -868,6 +1047,28 @@ mod tests {
         assert_eq!(mixer.timeline_click_position(108000, 24000.0), (4, 12000));
         assert_eq!(mixer.timeline_click_position(131999, 24000.0), (4, 35999));
         assert_eq!(mixer.timeline_click_position(132000, 24000.0), (5, 0));
+    }
+
+    #[test]
+    fn score_loop_repeats_tempo_without_resetting_beat_numbers() {
+        let mut mixer = Mixer::new(48000, 1, 1, false);
+        mixer.tempo_timeline.push(TempoStage {
+            frame: 120000.0,
+            beat: 5.0,
+            beat_frames: 48000.0,
+        });
+        mixer.tempo_loop = Some(TempoLoop {
+            start_frame: 96000.0,
+            start_beat: 4.0,
+            frames: 48000.0,
+            beats: 1.5,
+        });
+        assert_eq!(mixer.timeline_click_position(96000, 24000.0), (4, 0));
+        assert_eq!(mixer.timeline_click_position(120000, 24000.0), (5, 0));
+        assert_eq!(mixer.timeline_click_position(144000, 24000.0), (5, 24000));
+        assert_eq!(mixer.timeline_click_position(156000, 24000.0), (6, 0));
+        assert_eq!(mixer.timeline_click_position(192000, 24000.0), (7, 0));
+        assert_eq!(mixer.timeline_click_position(216010, 24000.0), (8, 10));
     }
 
     #[test]

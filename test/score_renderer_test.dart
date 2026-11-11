@@ -2,6 +2,7 @@ import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:rhythm_cop/src/models/rhythm_draft.dart';
+import 'package:rhythm_cop/src/models/rhythm_score.dart';
 import 'package:rhythm_cop/src/services/musicxml_score_loader.dart';
 import 'package:rhythm_cop/src/services/rhythm_draft_codec.dart';
 import 'package:rhythm_cop/src/services/score_loader.dart';
@@ -57,12 +58,24 @@ void main() {
         source!,
         rhythm,
       );
-      expect(playback.anchors.single.page, 0);
-      expect(playback.anchors.single.x, greaterThan(0));
-      expect(
-        playback.anchors.single.bottom,
-        lessThan(playback.pages.single.height),
+      expect(playback.pages.single.bytes, score.pages.single.bytes);
+      final anchor = playback.anchors.single!;
+      expect(anchor.page, 0);
+      expect(anchor.x, greaterThan(0));
+      expect(anchor.bottom, lessThan(playback.pages.single.height));
+      final system = playback.pages.single.systems.single;
+      expect(system.top, lessThanOrEqualTo(anchor.top));
+      expect(system.bottom, greaterThanOrEqualTo(anchor.bottom));
+
+      final partial = await const AlphaTabScoreRenderer().renderForPlayback(
+        source,
+        RhythmScore(
+          attacks: [...rhythm.attacks, (numerator: 1, denominator: 1)],
+          duration: rhythm.duration,
+        ),
       );
+      expect(partial.pages.single.bytes, score.pages.single.bytes);
+      expect(partial.anchors, [anchor, null]);
     },
     skip: rendererSkip,
   );

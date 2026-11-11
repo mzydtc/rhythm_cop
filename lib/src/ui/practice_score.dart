@@ -1,11 +1,15 @@
+import 'dart:async';
 import 'dart:io';
 import 'dart:math' as math;
 import 'dart:ui' as ui;
 
 import 'package:file_selector/file_selector.dart';
+import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
 import '../models/rhythm_draft.dart';
+import '../models/metronome_settings.dart';
 import '../services/practice_log.dart';
 import '../services/rhythm_draft_codec.dart';
 import '../services/score_loader.dart';
@@ -19,17 +23,22 @@ class PracticeScore extends StatefulWidget {
     required this.project,
     required this.item,
     required this.editable,
+    this.showDropHint = false,
+    this.onScaleChanged,
+    this.practiceSettings,
     this.renderer = const AlphaTabScoreRenderer(),
   });
 
   final PracticeLog log;
   final PracticeProject project;
   final PracticeItem? item;
-  final bool editable;
+  final bool editable, showDropHint;
   final ScoreRenderer renderer;
+  final ValueChanged<double>? onScaleChanged;
+  final MetronomeSettings? practiceSettings;
 
   @override
-  State<PracticeScore> createState() => _PracticeScoreState();
+  State<PracticeScore> createState() => PracticeScoreState();
 }
 
 typedef _PreviewPage = ({ImageProvider<Object> image, Size size, String label});
@@ -38,7 +47,7 @@ typedef _PageAnchor = ({int index, double fraction});
 
 enum _FitShortcut { page, width }
 
-class _PracticeScoreState extends State<PracticeScore> {
+class PracticeScoreState extends State<PracticeScore> {
   static const _imageExtensions = ['png', 'jpg', 'jpeg', 'webp', 'bmp'];
   static const _draftCodec = RhythmDraftCodec();
 
@@ -52,6 +61,7 @@ class _PracticeScoreState extends State<PracticeScore> {
   Offset _scrollOffset = Offset.zero;
   double? _zoom;
   _FitShortcut? _fitShortcut;
+  bool _tilePages = false;
   int _trackIndex = 0;
   bool _working = false;
   String? _error;
@@ -62,10 +72,14 @@ class _PracticeScoreState extends State<PracticeScore> {
     final log = widget.log;
     final project = widget.project;
     final item = widget.item;
+    final savedView = log.scoreView(project, item);
+    _zoom = savedView?.scale;
+    _tilePages = savedView?.tilePages ?? false;
     try {
       final selection = await log.scoreSelection(project, item);
       _source = selection?.file;
       _trackIndex = selection?.trackIndex ?? 0;
+      _notation = selection?.notation ?? ScoreNotation.combined;
       if (selection == null) {
         final images = await log.scorePages(project, item);
         if (images.isEmpty) {
@@ -173,6 +187,7 @@ class _PracticeScoreState extends State<PracticeScore> {
     File file, {
     int trackIndex = 0,
     String? trackName,
+    ScoreNotation? notation,
   }) async {
     if (!widget.editable) return;
     await widget.log.selectNotationScore(
@@ -181,6 +196,7 @@ class _PracticeScoreState extends State<PracticeScore> {
       file: file,
       trackIndex: trackIndex,
       trackName: trackName,
+      notation: notation ?? _notation,
     );
   }
 
@@ -201,8 +217,14 @@ class _PracticeScoreState extends State<PracticeScore> {
         const XTypeGroup(label: '谱例图片', extensions: _imageExtensions),
       ],
     );
-    if (input == null || !mounted) return;
+    if (input != null && mounted) await _importFile(input);
+  });
 
+  Future<void> importDroppedFile(String path) => widget.editable
+      ? _update('导入失败', () => _importFile(XFile(path)))
+      : Future<void>.value();
+
+  Future<void> _importFile(XFile input) async {
     final file = File(input.path);
     final extension = scoreFileExtension(_name(file));
     if (notationScoreExtensions.contains(extension)) {
@@ -217,7 +239,11 @@ class _PracticeScoreState extends State<PracticeScore> {
         widget.item,
         file,
       );
-      await _persist(stored, trackName: _trackName(score, 0));
+      await _persist(
+        stored,
+        trackName: _trackName(score, 0),
+        notation: draft == null ? _notation : ScoreNotation.standard,
+      );
       _show(stored, score, 0, draft: draft);
     } else if (_imageExtensions.contains(extension)) {
       final bytes = await input.readAsBytes();
@@ -243,7 +269,7 @@ class _PracticeScoreState extends State<PracticeScore> {
     } else {
       throw const FormatException('不支持的谱例格式');
     }
-  });
+  }
 
   Future<void> _editRhythm({bool replace = false}) async {
     if (_working) return;
@@ -265,7 +291,7 @@ class _PracticeScoreState extends State<PracticeScore> {
         replace: original,
       );
       if (!mounted) return;
-      await _persist(file);
+      await _persist(file, notation: ScoreNotation.standard);
       _show(file, null, 0, draft: draft);
       await _renderAuthoredScore(file, draft);
     });
@@ -307,6 +333,13 @@ class _PracticeScoreState extends State<PracticeScore> {
           trackIndex: _trackIndex,
           notation: notation,
         );
+        if (!mounted) return;
+        await _persist(
+          file,
+          trackIndex: _trackIndex,
+          trackName: _trackName(score, _trackIndex),
+          notation: notation,
+        );
         _notation = notation;
         _show(file, score, _trackIndex, draft: _draft, preserveView: true);
       });
@@ -327,7 +360,9 @@ class _PracticeScoreState extends State<PracticeScore> {
     _pages = image == null ? _renderedPages(score) : [image];
     if (!preserveView) {
       _layout = null;
-      _zoom = null;
+      final view = widget.log.scoreView(widget.project, widget.item);
+      _zoom = view?.scale;
+      _tilePages = view?.tilePages ?? false;
       _scrollOffset = Offset.zero;
       _fitShortcut = null;
     }
@@ -360,6 +395,20 @@ class _PracticeScoreState extends State<PracticeScore> {
         return Column(
           children: [
             if (_hasContent) _toolbar(context),
+            if (widget.practiceSettings case final settings? when _hasContent)
+              Align(
+                alignment: Alignment.centerLeft,
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 10,
+                    vertical: 4,
+                  ),
+                  child: Text(
+                    '节拍器 ${settings.bpm.toStringAsFixed(settings.bpm % 1 == 0 ? 0 : 1)} BPM · '
+                    '${settings.beatsPerBar}/${settings.beatUnit}',
+                  ),
+                ),
+              ),
             if (_error case final message?) _errorBanner(context, message),
             Expanded(
               child: Stack(
@@ -397,23 +446,34 @@ class _PracticeScoreState extends State<PracticeScore> {
       children: [
         const Icon(Icons.library_music_outlined, size: 44),
         const SizedBox(height: 12),
-        const Text('添加练习谱例'),
-        if (widget.editable) Wrap(spacing: 8, children: _entryActions()),
+        Text(widget.editable ? '添加练习谱例' : '暂无谱面'),
+        if (widget.editable && widget.showDropHint) const Text('也可将谱例文件拖到这里'),
+        if (widget.editable && widget.project.isQuickStart)
+          TextButton.icon(
+            onPressed: _working ? null : _import,
+            icon: const Icon(Icons.file_upload_outlined),
+            label: const Text('上传谱面'),
+          )
+        else if (widget.editable)
+          Wrap(spacing: 8, children: _entryActions()),
       ],
     ),
   );
 
-  Widget _tool(IconData icon, String tooltip, VoidCallback? onPressed) =>
-      IconButton(
-        icon: Icon(icon),
-        tooltip: tooltip,
-        iconSize: 19,
-        visualDensity: VisualDensity.compact,
-        style: const ButtonStyle(
-          tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-        ),
-        onPressed: onPressed,
-      );
+  Widget _tool(
+    IconData icon,
+    String tooltip,
+    VoidCallback? onPressed, {
+    bool? selected,
+  }) => IconButton(
+    icon: Icon(icon),
+    isSelected: selected,
+    tooltip: tooltip,
+    iconSize: 19,
+    visualDensity: VisualDensity.compact,
+    style: const ButtonStyle(tapTargetSize: MaterialTapTargetSize.shrinkWrap),
+    onPressed: onPressed,
+  );
 
   List<Widget> _entryActions() => [
     _tool(
@@ -466,29 +526,17 @@ class _PracticeScoreState extends State<PracticeScore> {
             score.tracks.any(
               (track) => track.index == _trackIndex && track.hasTab,
             ))
-          Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 4),
-            child: SegmentedButton<ScoreNotation>(
-              style: const ButtonStyle(
-                iconSize: WidgetStatePropertyAll(17),
-                visualDensity: VisualDensity.compact,
-                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-              ),
-              showSelectedIcon: false,
-              selected: {score.notation},
-              onSelectionChanged: _working
+          for (final notation in ScoreNotation.values)
+            _tool(
+              _notationIcon(notation),
+              _notationLabel(notation),
+              _working
                   ? null
-                  : (selection) => _selectNotation(selection.single),
-              segments: [
-                for (final notation in ScoreNotation.values)
-                  ButtonSegment(
-                    value: notation,
-                    icon: Icon(_notationIcon(notation)),
-                    tooltip: _notationLabel(notation),
-                  ),
-              ],
+                  : () {
+                      if (score.notation != notation) _selectNotation(notation);
+                    },
+              selected: score.notation == notation,
             ),
-          ),
       ],
     );
     final viewTools = Wrap(
@@ -559,7 +607,18 @@ class _PracticeScoreState extends State<PracticeScore> {
               math.max(widthFit * 5, layout.scale),
             );
       _fitShortcut = fit;
+      _tilePages = fit == _FitShortcut.page;
     });
+    unawaited(
+      widget.log
+          .saveScoreView(widget.project, widget.item, (
+            scale: _zoom!,
+            tilePages: _tilePages,
+          ))
+          .catchError((Object error) {
+            if (mounted) setState(() => _error = '无法保存谱面缩放：${_message(error)}');
+          }),
+    );
   }
 
   Widget _preview() => LayoutBuilder(
@@ -573,7 +632,12 @@ class _PracticeScoreState extends State<PracticeScore> {
           previous.viewport != viewport ||
           previous.scale != zoom ||
           _fitShortcut != null) {
-        final layout = _ScoreLayout(_pages, viewport, zoom);
+        final layout = _ScoreLayout(
+          _pages,
+          viewport,
+          zoom,
+          tilePages: _tilePages,
+        );
         final anchor =
             previous?.anchorAt(_scrollOffset.dy) ?? (index: 0, fraction: .5);
         final horizontalAnchor = previous == null || _fitShortcut != null
@@ -593,47 +657,85 @@ class _PracticeScoreState extends State<PracticeScore> {
         _layout = layout;
         _zoom = zoom;
         _fitShortcut = null;
+        widget.onScaleChanged?.call(zoom);
       }
       final layout = _layout!;
-      return _ScorePages(
-        key: ObjectKey(layout),
-        layout: layout,
-        initialOffset: _scrollOffset,
-        onScroll: (metrics) {
-          if (_layout != layout) return;
-          _scrollOffset = metrics.axis == Axis.vertical
-              ? Offset(_scrollOffset.dx, metrics.pixels)
-              : Offset(metrics.pixels, _scrollOffset.dy);
+      return Listener(
+        onPointerSignal: (event) {
+          if (event is! PointerScrollEvent ||
+              !HardwareKeyboard.instance.isControlPressed ||
+              event.scrollDelta.dy == 0) {
+            return;
+          }
+          GestureBinding.instance.pointerSignalResolver.register(event, (_) {
+            event.respond(allowPlatformDefault: false);
+            _changeZoom(factor: event.scrollDelta.dy < 0 ? 1.25 : 1 / 1.25);
+          });
         },
+        child: _ScorePages(
+          key: ObjectKey(layout),
+          layout: layout,
+          initialOffset: _scrollOffset,
+          onScroll: (metrics) {
+            if (_layout != layout) return;
+            _scrollOffset = metrics.axis == Axis.vertical
+                ? Offset(_scrollOffset.dx, metrics.pixels)
+                : Offset(metrics.pixels, _scrollOffset.dy);
+          },
+        ),
       );
     },
   );
 }
 
 class _ScoreLayout {
-  _ScoreLayout(this.pages, this.viewport, this.scale)
+  _ScoreLayout(this.pages, this.viewport, this.scale, {required bool tilePages})
     : contentWidth = viewport.width {
-    for (final (index, page) in pages.indexed) {
-      final size = page.size * scale;
-      final height = math.max(viewport.height, size.height);
-      final gap = index + 1 < pages.length ? 12.0 : 0.0;
-      rows.add((
+    final sizes = [
+      for (final page in pages)
+        page.size *
+            (tilePages ? math.min(scale, fitPage(viewport, page.size)) : scale),
+    ];
+    var first = 0;
+    while (first < sizes.length) {
+      var end = first + 1;
+      var width = sizes[first].width;
+      var height = math.max(viewport.height, sizes[first].height);
+      while (tilePages &&
+          end < sizes.length &&
+          width + gap + sizes[end].width <= viewport.width) {
+        width += gap + sizes[end].width;
+        height = math.max(height, sizes[end].height);
+        end++;
+      }
+      final trailingGap = end < sizes.length ? gap : 0.0;
+      bands.add((
+        first: first,
+        end: end,
         top: contentHeight,
-        extent: height + gap,
-        imageTop: contentHeight + (height - size.height) / 2,
-        size: size,
-        gap: gap,
+        extent: height + trailingGap,
+        gap: trailingGap,
       ));
-      contentHeight += height + gap;
-      contentWidth = math.max(contentWidth, size.width);
+      for (var index = first; index < end; index++) {
+        final size = sizes[index];
+        rows.add((
+          imageTop: contentHeight + (height - size.height) / 2,
+          size: size,
+        ));
+      }
+      contentHeight += height + trailingGap;
+      contentWidth = math.max(contentWidth, width);
+      first = end;
     }
   }
 
+  static const gap = 12.0;
   final List<_PreviewPage> pages;
   final Size viewport;
   final double scale;
-  final rows =
-      <({double top, double extent, double imageTop, Size size, double gap})>[];
+  final rows = <({double imageTop, Size size})>[];
+  final bands =
+      <({int first, int end, double top, double extent, double gap})>[];
   double contentWidth;
   double contentHeight = 0;
 
@@ -642,8 +744,8 @@ class _ScoreLayout {
 
   _PageAnchor anchorAt(double offset) {
     final center = offset + viewport.height / 2;
-    final index = rows.indexWhere((row) => center < row.top + row.extent);
-    final page = index < 0 ? rows.length - 1 : index;
+    final index = bands.indexWhere((band) => center < band.top + band.extent);
+    final page = (index < 0 ? bands.last : bands[index]).first;
     final row = rows[page];
     return (
       index: page,
@@ -697,27 +799,32 @@ class _ScorePagesState extends State<_ScorePages> {
   Widget build(BuildContext context) {
     final layout = widget.layout;
     final pages = ListView.builder(
+      physics: const _ScoreScrollPhysics(),
       controller: _vertical,
       padding: EdgeInsets.zero,
-      itemCount: layout.pages.length,
-      itemExtentBuilder: (index, _) => layout.rows[index].extent,
+      itemCount: layout.bands.length,
+      itemExtentBuilder: (index, _) => layout.bands[index].extent,
       itemBuilder: (context, index) {
-        final page = layout.pages[index];
-        final row = layout.rows[index];
+        final band = layout.bands[index];
         return Padding(
-          padding: EdgeInsets.only(bottom: row.gap),
-          child: Center(
-            child: SizedBox.fromSize(
-              size: row.size,
-              child: Image(
-                image: page.image,
-                fit: BoxFit.contain,
-                filterQuality: FilterQuality.medium,
-                semanticLabel: page.label,
-                errorBuilder: (_, _, _) =>
-                    const Center(child: Text('无法显示这张谱例')),
-              ),
-            ),
+          padding: EdgeInsets.only(bottom: band.gap),
+          child: Row(
+            mainAxisAlignment: MainAxisAlignment.center,
+            spacing: _ScoreLayout.gap,
+            children: [
+              for (var page = band.first; page < band.end; page++)
+                SizedBox.fromSize(
+                  size: layout.rows[page].size,
+                  child: Image(
+                    image: layout.pages[page].image,
+                    fit: BoxFit.contain,
+                    filterQuality: FilterQuality.medium,
+                    semanticLabel: layout.pages[page].label,
+                    errorBuilder: (_, _, _) =>
+                        const Center(child: Text('无法显示这张谱例')),
+                  ),
+                ),
+            ],
           ),
         );
       },
@@ -741,6 +848,7 @@ class _ScorePagesState extends State<_ScorePages> {
                   notificationPredicate: (notification) =>
                       notification.metrics.axis == Axis.horizontal,
                   child: SingleChildScrollView(
+                    physics: const _ScoreScrollPhysics(),
                     scrollDirection: Axis.horizontal,
                     controller: _horizontal,
                     child: SizedBox(width: layout.contentWidth, child: pages),
@@ -750,4 +858,17 @@ class _ScorePagesState extends State<_ScorePages> {
       ),
     );
   }
+}
+
+class _ScoreScrollPhysics extends ScrollPhysics {
+  const _ScoreScrollPhysics({super.parent});
+
+  @override
+  _ScoreScrollPhysics applyTo(ScrollPhysics? ancestor) =>
+      _ScoreScrollPhysics(parent: buildParent(ancestor));
+
+  @override
+  bool shouldAcceptUserOffset(ScrollMetrics position) =>
+      !HardwareKeyboard.instance.isControlPressed &&
+      super.shouldAcceptUserOffset(position);
 }

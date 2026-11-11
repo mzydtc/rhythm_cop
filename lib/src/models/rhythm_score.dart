@@ -1,3 +1,6 @@
+import 'dart:collection';
+import 'dart:math' as math;
+
 import 'metronome_settings.dart';
 
 /// A position or duration measured in quarter notes.
@@ -283,6 +286,32 @@ final class RhythmScore {
   List<TempoChange> tempoChangesFor(
     MetronomeSettings settings,
     double practiceStartMs,
+  ) => _tempoChangesFor(settings, practiceStartMs, repeats);
+
+  /// Uses the score's written tempo changes once per pass, unless practice
+  /// already supplied an explicit tempo timeline.
+  MetronomeSettings loopSettings(MetronomeSettings settings, double startMs) {
+    if (settings.tempoChanges.isNotEmpty || tempos.isEmpty) return settings;
+    final changes = _tempoChangesFor(settings, startMs, 1);
+    if (changes.isEmpty) return settings;
+    final firstPass = settings.copyWith(tempoChanges: changes);
+    final startBeat = settings.beatAt(startMs);
+    final beats = duration.asDouble * settings.beatUnit / 4;
+    final lengthMs = firstPass.timeAtBeat(startBeat + beats) - startMs;
+    if (!lengthMs.isFinite || lengthMs <= 0 || !beats.isFinite || beats <= 0) {
+      throw ArgumentError(
+        'The score loop falls outside the supported time range',
+      );
+    }
+    return firstPass.copyWith(
+      tempoLoop: TempoLoop(startMs, startBeat, lengthMs, beats),
+    );
+  }
+
+  List<TempoChange> _tempoChangesFor(
+    MetronomeSettings settings,
+    double practiceStartMs,
+    int passCount,
   ) {
     if (settings.tempoChanges.isNotEmpty || tempos.isEmpty) {
       return settings.tempoChanges;
@@ -314,7 +343,7 @@ final class RhythmScore {
     }
     if (scaledTempos.isEmpty) return const [];
     final resetCount = endingBpm == initialBpm ? 0 : 1;
-    if (repeats >
+    if (passCount >
         (_maxTimelineEvents + resetCount) ~/
             (scaledTempos.length + resetCount)) {
       throw ArgumentError('The repeated score has too many tempo changes');
@@ -345,7 +374,7 @@ final class RhythmScore {
       previousBpm = bpm;
     }
 
-    for (var repeat = 0; repeat < repeats; repeat++) {
+    for (var repeat = 0; repeat < passCount; repeat++) {
       final start = duration.scale(repeat);
       addChange(start, initialBpm);
       for (final tempo in scaledTempos) {
@@ -401,6 +430,73 @@ final class RhythmScore {
     }
     return (targetsMs: List.unmodifiable(targetsMs), endMs: endMs);
   }
+}
+
+/// Projects an arbitrary number of repeats without duplicating the score or
+/// allocating a second copy of all their target timestamps.
+final class RhythmScoreLoop {
+  RhythmScoreLoop(this.score, this.settings, this.startMs)
+    : _startBeat = settings.beatAt(startMs),
+      _beatsPerQuarter = settings.beatUnit / 4,
+      _beatsPerPass = score.duration.asDouble * settings.beatUnit / 4 {
+    if (!startMs.isFinite ||
+        startMs < 0 ||
+        !_startBeat.isFinite ||
+        !_beatsPerPass.isFinite ||
+        _beatsPerPass <= 0 ||
+        !_timeAtOffset(_beatsPerPass).isFinite ||
+        _timeAtOffset(_beatsPerPass) <= startMs) {
+      throw ArgumentError(
+        'The score loop falls outside the supported time range',
+      );
+    }
+  }
+
+  final RhythmScore score;
+  final MetronomeSettings settings;
+  final double startMs, _startBeat, _beatsPerQuarter, _beatsPerPass;
+
+  int passAt(double timeMs) => math.max(
+    0,
+    ((settings.beatAt(timeMs) - _startBeat) / _beatsPerPass).floor(),
+  );
+
+  double _timeAtOffset(double beatOffset) =>
+      beatOffset == 0 ? startMs : settings.timeAtBeat(_startBeat + beatOffset);
+
+  double _targetAt(int index) {
+    final attacks = score.attacks;
+    final pass = index ~/ attacks.length;
+    final position = attacks[index % attacks.length].asDouble;
+    return _timeAtOffset(pass * _beatsPerPass + position * _beatsPerQuarter);
+  }
+
+  ({List<double> targetsMs, double endMs}) through(int repeats) => (
+    targetsMs: _LoopTargets(this, score.attacks.length * repeats),
+    endMs: _timeAtOffset(repeats * _beatsPerPass),
+  );
+}
+
+final class _LoopTargets extends ListBase<double> {
+  _LoopTargets(this._loop, this.length);
+
+  final RhythmScoreLoop _loop;
+  @override
+  final int length;
+
+  @override
+  set length(int value) =>
+      throw UnsupportedError('Score targets are read-only');
+
+  @override
+  double operator [](int index) {
+    RangeError.checkValidIndex(index, this);
+    return _loop._targetAt(index);
+  }
+
+  @override
+  void operator []=(int index, double value) =>
+      throw UnsupportedError('Score targets are read-only');
 }
 
 List<Object?> _readList(Object? data) {

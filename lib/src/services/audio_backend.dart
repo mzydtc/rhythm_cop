@@ -47,6 +47,12 @@ abstract interface class LiveTakeTimeline {
   double anchorTimeline();
 }
 
+abstract interface class LiveAnalysisProgress {
+  /// Exclusive position on the capture clock. All earlier onsets have been
+  /// emitted, and null means the current take has no known position yet.
+  ValueListenable<double?> get analyzedThroughMs;
+}
+
 abstract interface class AudioBackend {
   ValueListenable<double> get inputLevel;
   ValueListenable<AudioChunk?> get audioChunk;
