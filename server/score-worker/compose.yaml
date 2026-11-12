@@ -1,0 +1,16 @@
+services:
+  score-worker:
+    image: rhythm-score-worker:local
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    mem_limit: 512m
+    cpus: 1.0
+    pids_limit: 48
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=48m,mode=1777
+    networks: [score-private]
+networks:
+  score-private:
+    internal: true
+    name: rhythm-score-private

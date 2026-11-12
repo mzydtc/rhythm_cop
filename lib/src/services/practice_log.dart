@@ -1,6 +1,9 @@
 import 'dart:convert';
 import 'dart:io';
 
+import 'cloud_library.dart';
+import 'cloud_assets.dart';
+import 'account_client.dart';
 import '../models/metronome_settings.dart';
 import '../models/generated_practice_plan.dart';
 import '../models/practice_plan.dart';
@@ -395,15 +398,109 @@ final class PracticeScoreSelection {
 typedef ScoreViewSettings = ({double scale, bool tilePages});
 
 class PracticeLog {
-  PracticeLog(this.root);
+  PracticeLog(this.root, {this.cloudLibrary});
 
   final Directory root;
+  final CloudLibrary? cloudLibrary;
   static final _generatedSaves = <String, Future<void>>{};
   final _scoreViews = <String, ScoreViewSettings?>{};
   final _scoreViewWrites = <String, Future<void>>{};
 
   Directory scoreDirectory(PracticeProject project, PracticeItem? item) =>
-      Directory('${_agendaDirectory(project, item).path}/score');
+      cloudLibrary == null
+      ? Directory('${_agendaDirectory(project, item).path}/score')
+      : Directory('${root.path}/scores/${_scope(project, item)}');
+
+  File _scoreDigest(Directory directory) =>
+      File('${directory.path}/.cloud-digest');
+  File _scorePending(Directory directory) =>
+      File('${directory.path}/.cloud-pending');
+
+  Future<void> _publishScore(
+    PracticeProject project,
+    PracticeItem? item,
+  ) async {
+    final assets = cloudLibrary?.assets;
+    if (assets == null) return;
+    final directory = scoreDirectory(project, item);
+    final digestFile = _scoreDigest(directory);
+    final pending = _scorePending(directory);
+    await pending.writeAsString('', flush: true);
+    final result = await assets.upload(
+      'score',
+      _scope(project, item),
+      'files',
+      await CloudAssets.pack(directory),
+      base: await digestFile.exists() ? await digestFile.readAsString() : null,
+    );
+    await digestFile.writeAsString(result.digest, flush: true);
+    await pending.delete();
+  }
+
+  Future<void> _hydrateScore(
+    PracticeProject project,
+    PracticeItem? item,
+  ) async {
+    final assets = cloudLibrary?.assets;
+    if (assets == null) return;
+    final directory = scoreDirectory(project, item);
+    final scope = _scope(project, item);
+    if (await _scorePending(directory).exists()) {
+      try {
+        await _publishScore(project, item);
+        return;
+      } on AccountApiException catch (error) {
+        if (error.code != 'ASSET_CHANGED') rethrow;
+        final backup = await directory.parent.createTemp('.conflict-');
+        await directory.rename('${backup.path}/$scope');
+      }
+    }
+    final remote = (await assets.list('score', scope)).firstOrNull;
+    if (remote == null) {
+      final previous = Directory(
+        '${_agendaDirectory(project, item).path}/score',
+      );
+      if (!await directory.exists() && await previous.exists()) {
+        await directory.parent.create(recursive: true);
+        final staging = await directory.parent.createTemp('.migration-');
+        try {
+          await CloudAssets.unpack(await CloudAssets.pack(previous), staging);
+          await staging.rename(directory.path);
+        } finally {
+          if (await staging.exists()) await staging.delete(recursive: true);
+        }
+        await _publishScore(project, item);
+      }
+      return;
+    }
+    final digest = _scoreDigest(directory);
+    if (await digest.exists() && await digest.readAsString() == remote.digest) {
+      return;
+    }
+    await directory.parent.create(recursive: true);
+    final staging = await directory.parent.createTemp('.download-');
+    try {
+      final incoming = await Directory('${staging.path}/score').create();
+      await CloudAssets.unpack(
+        await assets.download('score', scope, remote),
+        incoming,
+      );
+      final view = File('${directory.path}/view.json');
+      if (await view.exists()) await view.copy('${incoming.path}/view.json');
+      await _scoreDigest(incoming).writeAsString(remote.digest, flush: true);
+      final backup = await directory.exists()
+          ? await directory.rename('${staging.path}/previous')
+          : null;
+      try {
+        await incoming.rename(directory.path);
+      } catch (_) {
+        if (backup != null) await backup.rename(directory.path);
+        rethrow;
+      }
+    } finally {
+      await staging.delete(recursive: true);
+    }
+  }
 
   ScoreViewSettings? scoreView(PracticeProject project, PracticeItem? item) {
     final path = scoreDirectory(project, item).path;
@@ -492,6 +589,7 @@ class PracticeLog {
     await _write(directory, {
       'image': _name(page.parent),
     }, name: 'selection.json');
+    await _publishScore(project, item);
     return page;
   }
 
@@ -621,6 +719,7 @@ class PracticeLog {
     PracticeProject project,
     PracticeItem? item,
   ) async {
+    await _hydrateScore(project, item);
     final data = await _scoreSelectionData(scoreDirectory(project, item));
     final path = data?['file'];
     if (path == null) return null;
@@ -691,6 +790,7 @@ class PracticeLog {
       if (path != null && notation != ScoreNotation.combined)
         'notation': notation.name,
     }, name: 'selection.json');
+    await _publishScore(project, item);
   }
 
   Future<File?> _ownedNotationFile(
@@ -739,7 +839,42 @@ class PracticeLog {
 
   Directory _projectDirectory(String id) => Directory('${root.path}/$id');
 
+  PracticeProject _cloudProject(Map<String, dynamic> row) => PracticeProject(
+    row['id'] as String,
+    row['name'] as String,
+    row['currentBpm'] as int,
+    row['targetBpm'] as int,
+    PracticeEntryState.fromJson(row),
+  );
+
+  List<PracticeProject> _cloudProjects(LibrarySnapshot snapshot) => [
+    quickStartProject,
+    if (snapshot.items.any((row) => row['projectId'] == standalonePractice.id))
+      standalonePractice,
+    ...snapshot.projects.map(_cloudProject),
+  ]..sort((a, b) => _compare(a.state, a.name, b.state, b.name));
+
+  List<PracticeItem> _cloudItems(
+    LibrarySnapshot snapshot,
+    PracticeProject project,
+  ) =>
+      project.isQuickStart
+            ? [quickStartItem]
+            : [
+                for (final row in snapshot.items)
+                  if (row['projectId'] == project.id)
+                    PracticeItem(
+                      row['id'] as String,
+                      row['name'] as String,
+                      PracticeEntryState.fromJson(row),
+                    ),
+              ]
+        ..sort((a, b) => _compare(a.state, a.name, b.state, b.name));
+
   Future<List<PracticeProject>> projects() async {
+    if (cloudLibrary case final cloud?) {
+      return _cloudProjects(await cloud.read());
+    }
     if (!await root.exists()) return [quickStartProject];
     final projects = <PracticeProject>[
       quickStartProject,
@@ -779,11 +914,32 @@ class PracticeLog {
     if (name.isEmpty || currentBpm <= 0 || targetBpm <= 0) {
       throw ArgumentError('请填写项目名称和有效的速度。');
     }
+    final savedState = state ?? project?.state ?? const PracticeEntryState();
+    if (cloudLibrary case final cloud?) {
+      final id = project?.id ?? CloudLibrary.newId('project-');
+      await cloud.change((snapshot) {
+        final index = snapshot.projects.indexWhere((row) => row['id'] == id);
+        final row = {
+          'id': id,
+          'name': name,
+          'currentBpm': currentBpm,
+          'targetBpm': targetBpm,
+          ...savedState.toJson(),
+        };
+        if (project == null) {
+          snapshot.projects.add(row);
+        } else if (index >= 0) {
+          snapshot.projects[index] = row;
+        } else {
+          throw StateError('项目已删除，请刷新。');
+        }
+      });
+      return PracticeProject(id, name, currentBpm, targetBpm, savedState);
+    }
     await root.create(recursive: true);
     final directory = project == null
         ? await root.createTemp('project-')
         : _projectDirectory(project.id);
-    final savedState = state ?? project?.state ?? const PracticeEntryState();
     await _write(directory, {
       'name': name,
       'currentBpm': currentBpm,
@@ -800,13 +956,28 @@ class PracticeLog {
   }
 
   Future<void> record(PracticeProject project, PracticeSession session) async {
-    final directory = _projectDirectory(project.id);
+    final assets = cloudLibrary?.assets;
+    final scope = session.itemId ?? project.id;
+    final directory = assets == null
+        ? _projectDirectory(project.id)
+        : _progressDirectory(scope);
     await directory.create(recursive: true);
-    await _write(directory, session.toJson(), prefix: 'session-');
+    final name = await _write(directory, session.toJson(), prefix: 'session-');
+    if (assets != null) {
+      await assets.upload(
+        'progress',
+        scope,
+        name,
+        await File('${directory.path}/$name').readAsBytes(),
+      );
+    }
   }
 
   Future<List<PracticeItem>> items(PracticeProject project) async {
     if (project.isQuickStart) return [quickStartItem];
+    if (cloudLibrary case final cloud?) {
+      return _cloudItems(await cloud.read(), project);
+    }
     final items = <PracticeItem>[];
     await for (final entity in _files(_projectDirectory(project.id), 'item-')) {
       final data = await _read(entity);
@@ -821,8 +992,20 @@ class PracticeLog {
     return items..sort((a, b) => _compare(a.state, a.name, b.state, b.name));
   }
 
-  Future<Map<PracticeProject, List<PracticeItem>>> tree() async => {
-    for (final project in await projects()) project: await items(project),
+  Future<Map<PracticeProject, List<PracticeItem>>> tree() async {
+    if (cloudLibrary case final cloud?) {
+      return _cloudTree(await cloud.read());
+    }
+    return {
+      for (final project in await projects()) project: await items(project),
+    };
+  }
+
+  Map<PracticeProject, List<PracticeItem>> _cloudTree(
+    LibrarySnapshot snapshot,
+  ) => {
+    for (final project in _cloudProjects(snapshot))
+      project: _cloudItems(snapshot, project),
   };
 
   Future<PracticeItem> saveItem(
@@ -835,6 +1018,28 @@ class PracticeLog {
     name = name.trim();
     if (name.isEmpty) throw ArgumentError('请输入练习条目名称。');
     final savedState = state ?? item?.state ?? const PracticeEntryState();
+    if (cloudLibrary case final cloud?) {
+      final id = item?.id ?? CloudLibrary.newId('item-');
+      await cloud.change((snapshot) {
+        final index = snapshot.items.indexWhere(
+          (row) => row['id'] == id && row['projectId'] == project.id,
+        );
+        final row = {
+          'id': id,
+          'projectId': project.id,
+          'name': name,
+          ...savedState.toJson(),
+        };
+        if (item == null) {
+          snapshot.items.add(row);
+        } else if (index >= 0) {
+          snapshot.items[index] = row;
+        } else {
+          throw StateError('条目已删除或移动，请刷新。');
+        }
+      });
+      return PracticeItem(id, name, savedState);
+    }
     if (project.id == standalonePractice.id) {
       await _projectDirectory(project.id).create(recursive: true);
     }
@@ -875,9 +1080,11 @@ class PracticeLog {
       }
       final source = _projectDirectory(project.id);
       final metadata = File('${source.path}/${item.id}');
-      final state = PracticeEntryState.fromJson(await _read(metadata));
-      if (!state.active) throw StateError('此条目不能移动。');
-      moves.add((metadata, '${directory.path}/${item.id}'));
+      if (cloudLibrary == null) {
+        final state = PracticeEntryState.fromJson(await _read(metadata));
+        if (!state.active) throw StateError('此条目不能移动。');
+        moves.add((metadata, '${directory.path}/${item.id}'));
+      }
       final agenda = _agendaDirectory(project, item);
       if (await agenda.exists()) {
         moves.add((agenda, _agendaDirectory(destination, item).path));
@@ -897,12 +1104,29 @@ class PracticeLog {
         throw StateError('目标位置已有同名练习数据。');
       }
     }
-    if (moves.isEmpty) return;
+    if (moves.isEmpty && cloudLibrary == null) return;
     await directory.create(recursive: true);
     final completed = <(FileSystemEntity, String)>[];
     try {
       for (final (entity, path) in moves) {
         completed.add((await entity.rename(path), entity.path));
+      }
+      if (cloudLibrary case final cloud?) {
+        await cloud.change((snapshot) {
+          for (final (:project, :item) in entries) {
+            if (project.id == destination.id) continue;
+            final row = snapshot.items
+                .where(
+                  (row) =>
+                      row['id'] == item.id && row['projectId'] == project.id,
+                )
+                .firstOrNull;
+            if (row == null || !PracticeEntryState.fromJson(row).active) {
+              throw StateError('条目已变更，请刷新。');
+            }
+            row['projectId'] = destination.id;
+          }
+        });
       }
     } catch (_) {
       for (final (entity, path) in completed.reversed) {
@@ -918,11 +1142,39 @@ class PracticeLog {
     }
     final directory = _projectDirectory(project.id);
     final metadata = File('${directory.path}/${item?.id ?? 'project.json'}');
-    final state = PracticeEntryState.fromJson(await _read(metadata));
-    if (!state.deleted) throw StateError('只能彻底删除回收站中的项目或条目。');
-    await _pruneGeneratedPlans(project, item);
+    Set<String>? removedItemIds;
+    if (cloudLibrary case final cloud?) {
+      await cloud.change((snapshot) {
+        final rows = item == null ? snapshot.projects : snapshot.items;
+        final index = rows.indexWhere(
+          (row) => item == null
+              ? row['id'] == project.id
+              : row['id'] == item.id && row['projectId'] == project.id,
+        );
+        if (index < 0 || rows[index]['deleted'] != true) {
+          throw StateError('只能彻底删除回收站中的项目或条目。');
+        }
+        rows.removeAt(index);
+        final removed = {item?.id ?? project.id};
+        if (item == null) {
+          removedItemIds = snapshot.items
+              .where((row) => row['projectId'] == project.id)
+              .map((row) => row['id'] as String)
+              .toSet();
+          removed.addAll(removedItemIds!);
+          snapshot.items.removeWhere((row) => row['projectId'] == project.id);
+        }
+        snapshot.documents.removeWhere(
+          (key, _) => removed.contains(key.split('/').first),
+        );
+      });
+    } else {
+      final state = PracticeEntryState.fromJson(await _read(metadata));
+      if (!state.deleted) throw StateError('只能彻底删除回收站中的项目或条目。');
+    }
+    await _pruneGeneratedPlans(project, item, removedItemIds: removedItemIds);
     if (item == null) {
-      await directory.delete(recursive: true);
+      if (await directory.exists()) await directory.delete(recursive: true);
       return;
     }
     await for (final file in _files(directory, 'session-')) {
@@ -930,7 +1182,7 @@ class PracticeLog {
     }
     final agenda = _agendaDirectory(project, item);
     if (await agenda.exists()) await agenda.delete(recursive: true);
-    await metadata.delete();
+    if (await metadata.exists()) await metadata.delete();
   }
 
   Directory _agendaDirectory(PracticeProject project, PracticeItem? item) =>
@@ -938,19 +1190,77 @@ class PracticeLog {
         '${_projectDirectory(project.id).path}/agenda-${item?.id ?? 'project'}',
       );
 
-  Future<PracticeAgenda> agenda(
-    PracticeProject project,
-    PracticeItem? item,
+  String _scope(PracticeProject project, PracticeItem? item) =>
+      item?.id ?? project.id;
+
+  Future<Map<String, Map<String, dynamic>>> _documents(
+    Directory directory,
+    String scope, {
+    LibrarySnapshot? snapshot,
+  }) async {
+    if (cloudLibrary case final cloud?) {
+      final documents = (snapshot ?? await cloud.read()).documents;
+      return {
+        for (final entry in documents.entries)
+          if (entry.key.startsWith('$scope/'))
+            entry.key.substring(scope.length + 1):
+                entry.value as Map<String, dynamic>,
+      };
+    }
+    return {
+      await for (final file in _files(directory, ''))
+        file.uri.pathSegments.last: await _read(file),
+    };
+  }
+
+  Future<void> _writeDocument(
+    Directory directory,
+    String scope,
+    String name,
+    Map<String, dynamic>? data,
   ) async {
+    if (cloudLibrary case final cloud?) {
+      await cloud.change((snapshot) {
+        final key = '$scope/$name';
+        if (data == null) {
+          snapshot.documents.remove(key);
+        } else {
+          snapshot.documents[key] = data;
+        }
+      });
+    } else if (data != null) {
+      await directory.create(recursive: true);
+      await _write(directory, data, name: name);
+    } else {
+      final file = File('${directory.path}/$name');
+      if (await file.exists()) await file.delete();
+    }
+  }
+
+  Future<PracticeAgenda> agenda(PracticeProject project, PracticeItem? item) =>
+      _agenda(project, item);
+
+  Future<PracticeAgenda> _agenda(
+    PracticeProject project,
+    PracticeItem? item, {
+    LibrarySnapshot? snapshot,
+  }) async {
     if (project.isQuickStart) return PracticeAgenda([], {}, enabled: false);
     final directory = _agendaDirectory(project, item);
+    final documents = await _documents(
+      directory,
+      _scope(project, item),
+      snapshot: snapshot,
+    );
     final plans = <PracticePlan>[];
     final checkIns = <String>{};
     final skips = <String>{};
     final revisions =
         <(PracticePeriod, DateTime), List<PracticePlanRevision>>{};
-    await for (final file in _files(directory, 'plan-')) {
-      final data = await _read(file);
+    for (final entry in documents.entries.where(
+      (entry) => entry.key.startsWith('plan-'),
+    )) {
+      final data = entry.value;
       final plan = PracticePlan.fromJson(data);
       plans.add(plan);
       if (data['versions'] case final List<dynamic> versions) {
@@ -960,22 +1270,20 @@ class PracticeLog {
         ];
       }
     }
-    await for (final file in _files(directory, 'check-in-')) {
-      checkIns.add((await _read(file))['date'] as String);
+    for (final entry in documents.entries) {
+      if (entry.key.startsWith('check-in-')) {
+        checkIns.add(entry.value['date'] as String);
+      }
+      if (entry.key.startsWith('skip-') && entry.value['skipped'] == true) {
+        skips.add(entry.value['date'] as String);
+      }
     }
-    await for (final file in _files(directory, 'skip-')) {
-      final data = await _read(file);
-      if (data['skipped'] == true) skips.add(data['date'] as String);
-    }
-    final settings = File('${directory.path}/settings.json');
     return PracticeAgenda(
       plans,
       checkIns,
       revisions: revisions,
       skips: skips,
-      enabled:
-          !await settings.exists() ||
-          (await _read(settings))['enabled'] != false,
+      enabled: documents['settings.json']?['enabled'] != false,
     );
   }
 
@@ -986,8 +1294,9 @@ class PracticeLog {
   ) async {
     if (project.isQuickStart) throw StateError('快速开始不使用练习计划。');
     final directory = _agendaDirectory(project, item);
-    await directory.create(recursive: true);
-    await _write(directory, {'enabled': enabled}, name: 'settings.json');
+    await _writeDocument(directory, _scope(project, item), 'settings.json', {
+      'enabled': enabled,
+    });
   }
 
   Future<void> savePlan(
@@ -1007,30 +1316,42 @@ class PracticeLog {
       throw ArgumentError('练习计划参数超出范围。');
     }
     final directory = _agendaDirectory(project, item);
-    await directory.create(recursive: true);
     final name = 'plan-${plan.period.name}-${practiceDateKey(plan.start)}.json';
-    final file = File('${directory.path}/$name');
-    final existing = await file.exists() ? await _read(file) : null;
-    final today = DateTime.now();
-    final day = DateTime(today.year, today.month, today.day);
-    final previous = switch (existing?['versions']) {
-      final List<dynamic> versions => [
-        for (final version in versions)
-          PracticePlanRevision.fromJson(version as Map<String, dynamic>),
-      ],
-      _ when existing != null => [
-        PracticePlanRevision(plan.start, PracticePlan.fromJson(existing)),
-      ],
-      _ => <PracticePlanRevision>[],
-    };
-    final effective = previous.isEmpty || day.isBefore(plan.start)
-        ? plan.start
-        : day;
-    final versions = [...previous, PracticePlanRevision(effective, plan)];
-    await _write(directory, {
-      ...plan.toJson(),
-      'versions': [for (final version in versions) version.toJson()],
-    }, name: name);
+    Map<String, dynamic> revision(Map<String, dynamic>? existing) {
+      final today = DateTime.now();
+      final day = DateTime(today.year, today.month, today.day);
+      final previous = switch (existing?['versions']) {
+        final List<dynamic> versions => [
+          for (final version in versions)
+            PracticePlanRevision.fromJson(version as Map<String, dynamic>),
+        ],
+        _ when existing != null => [
+          PracticePlanRevision(plan.start, PracticePlan.fromJson(existing)),
+        ],
+        _ => <PracticePlanRevision>[],
+      };
+      final effective = previous.isEmpty || day.isBefore(plan.start)
+          ? plan.start
+          : day;
+      final versions = [...previous, PracticePlanRevision(effective, plan)];
+      return {
+        ...plan.toJson(),
+        'versions': [for (final version in versions) version.toJson()],
+      };
+    }
+
+    final scope = _scope(project, item);
+    if (cloudLibrary case final cloud?) {
+      await cloud.change((snapshot) {
+        final key = '$scope/$name';
+        snapshot.documents[key] = revision(
+          snapshot.documents[key] as Map<String, dynamic>?,
+        );
+      });
+    } else {
+      final existing = (await _documents(directory, scope))[name];
+      await _writeDocument(directory, scope, name, revision(existing));
+    }
   }
 
   Future<void> setPlanSkipped(
@@ -1047,10 +1368,10 @@ class PracticeLog {
       throw StateError('此日期没有可跳过的练习计划。');
     }
     final directory = _agendaDirectory(project, item);
-    await _write(directory, {
+    await _writeDocument(directory, _scope(project, item), 'skip-$key.json', {
       'date': key,
       'skipped': skipped,
-    }, name: 'skip-$key.json');
+    });
   }
 
   Future<void> checkIn(
@@ -1069,21 +1390,27 @@ class PracticeLog {
         ).canCheckIn) {
       throw StateError('练习时长和准时率均达到计划后可以打卡。');
     }
-    await _write(_agendaDirectory(project, item), {
-      'date': key,
-    }, name: 'check-in-$key.json');
+    await _writeDocument(
+      _agendaDirectory(project, item),
+      _scope(project, item),
+      'check-in-$key.json',
+      {'date': key},
+    );
   }
 
   Future<List<PracticeScheduleEntry>> schedule(DateTime date) async {
     final result = <PracticeScheduleEntry>[];
-    final tree = await this.tree();
+    final snapshot = await cloudLibrary?.read();
+    final tree = snapshot == null ? await this.tree() : _cloudTree(snapshot);
     final sessionCache = <String, List<PracticeSession>>{};
     for (final MapEntry(key: project, value: items) in tree.entries) {
       if (!project.state.active) continue;
       List<PracticeSession>? records;
       for (final item in [if (project.hasProjectLabel) null, ...items]) {
         if (item != null && !item.state.active) continue;
-        final scopeAgenda = await agenda(project, item);
+        final scopeAgenda = snapshot == null
+            ? await agenda(project, item)
+            : await _agenda(project, item, snapshot: snapshot);
         if (!scopeAgenda.enabled) continue;
         final plan = scopeAgenda.planFor(date);
         if (plan == null) continue;
@@ -1101,7 +1428,10 @@ class PracticeLog {
         );
       }
     }
-    for (final bundle in await generatedPlans()) {
+    final generated = snapshot == null
+        ? await generatedPracticeHistory()
+        : await _generatedPracticeHistory(snapshot: snapshot);
+    for (final bundle in generated.bundles) {
       for (final task in bundle.tasks.where((task) => task.plan.covers(date))) {
         final scope = _generatedScope(tree, task);
         if (scope == null) continue;
@@ -1115,9 +1445,7 @@ class PracticeLog {
             )
             .toList();
         final report = PracticeDayReport(rounds, task.plan);
-        final skipped = await File(
-          '${_generatedDirectory.path}/skip-${task.id}.json',
-        ).exists();
+        final skipped = generated.skipped.contains(task.id);
         result.add(
           PracticeScheduleEntry(
             project,
@@ -1137,24 +1465,35 @@ class PracticeLog {
   Directory get _generatedDirectory =>
       Directory('${root.path}/generated-plans');
 
-  Future<List<GeneratedPracticePlan>> generatedPlans() async {
-    final result = <GeneratedPracticePlan>[];
-    await for (final file in _files(_generatedDirectory, 'bundle-')) {
-      result.add(GeneratedPracticePlan.fromJson(await _read(file)));
-    }
-    return result..sort(
-      (a, b) => a.tasks.first.plan.start.compareTo(b.tasks.first.plan.start),
-    );
-  }
+  Future<List<GeneratedPracticePlan>> generatedPlans() async =>
+      (await generatedPracticeHistory()).bundles;
 
   Future<({List<GeneratedPracticePlan> bundles, Set<String> skipped})>
-  generatedPracticeHistory() async {
-    final skipped = <String>{};
-    await for (final file in _files(_generatedDirectory, 'skip-')) {
-      final name = file.uri.pathSegments.last;
-      skipped.add(name.substring(5, name.length - 5));
-    }
-    return (bundles: await generatedPlans(), skipped: skipped);
+  generatedPracticeHistory() => _generatedPracticeHistory();
+
+  Future<({List<GeneratedPracticePlan> bundles, Set<String> skipped})>
+  _generatedPracticeHistory({LibrarySnapshot? snapshot}) async {
+    final documents = await _documents(
+      _generatedDirectory,
+      'generated',
+      snapshot: snapshot,
+    );
+    final bundles =
+        [
+          for (final entry in documents.entries)
+            if (entry.key.startsWith('bundle-'))
+              GeneratedPracticePlan.fromJson(entry.value),
+        ]..sort(
+          (a, b) =>
+              a.tasks.first.plan.start.compareTo(b.tasks.first.plan.start),
+        );
+    return (
+      bundles: bundles,
+      skipped: {
+        for (final name in documents.keys)
+          if (name.startsWith('skip-')) name.substring(5, name.length - 5),
+      },
+    );
   }
 
   Future<void> saveGeneratedPlan(GeneratedPracticePlan bundle) =>
@@ -1195,8 +1534,9 @@ class PracticeLog {
     }
     await _withGeneratedPlanLock(id, () async {
       final name = 'bundle-$id.json';
-      final file = File('${_generatedDirectory.path}/$name');
-      final bundle = GeneratedPracticePlan.fromJson(await _read(file));
+      final data = (await _documents(_generatedDirectory, 'generated'))[name];
+      if (data == null) throw StateError('找不到此练习任务。');
+      final bundle = GeneratedPracticePlan.fromJson(data);
       final task = bundle.tasks
           .where((task) => task.id == original.id)
           .firstOrNull;
@@ -1222,17 +1562,21 @@ class PracticeLog {
               : candidate,
       ], previousTask: task);
       revised.validate();
-      await _write(_generatedDirectory, revised.toJson(), name: name);
+      await _writeDocument(
+        _generatedDirectory,
+        'generated',
+        name,
+        revised.toJson(),
+      );
     });
   }
 
   Future<void> _saveGeneratedPlan(GeneratedPracticePlan bundle) async {
     bundle.validate();
-    final directory = await _generatedDirectory.create(recursive: true);
+    final directory = _generatedDirectory;
     final name = 'bundle-${bundle.id}.json';
-    final file = File('${directory.path}/$name');
-    if (await file.exists()) {
-      final stored = await _read(file);
+    final stored = (await _documents(directory, 'generated'))[name];
+    if (stored != null) {
       if (jsonEncode(stored) == jsonEncode(bundle.toJson())) return;
       throw StateError('该草案已确认，请生成新的草案。');
     }
@@ -1240,16 +1584,18 @@ class PracticeLog {
     if (bundle.tasks.any((task) => _generatedScope(tree, task) == null)) {
       throw StateError('草案中有无法安排的练习条目。');
     }
-    await _write(directory, bundle.toJson(), name: name);
+    await _writeDocument(directory, 'generated', name, bundle.toJson());
   }
 
   Future<void> _pruneGeneratedPlans(
     PracticeProject project,
-    PracticeItem? item,
-  ) async {
-    if (!await _generatedDirectory.exists()) return;
+    PracticeItem? item, {
+    Set<String>? removedItemIds,
+  }) async {
+    if (cloudLibrary == null && !await _generatedDirectory.exists()) return;
     final itemIds = item == null
-        ? (await items(project)).map((child) => child.id).toSet()
+        ? removedItemIds ??
+              (await items(project)).map((child) => child.id).toSet()
         : {item.id};
     bool removed(String projectId, String? itemId) => itemId == null
         ? item == null && projectId == project.id
@@ -1267,7 +1613,7 @@ class PracticeLog {
       }
       final name = 'bundle-${bundle.id}.json';
       if (remaining.isEmpty) {
-        await File('${_generatedDirectory.path}/$name').delete();
+        await _writeDocument(_generatedDirectory, 'generated', name, null);
       } else {
         final updated = GeneratedPracticePlan(
           id: bundle.id,
@@ -1279,13 +1625,22 @@ class PracticeLog {
               .where((task) => !removed(task.projectId, task.itemId))
               .toList(),
         );
-        await _write(_generatedDirectory, updated.toJson(), name: name);
+        await _writeDocument(
+          _generatedDirectory,
+          'generated',
+          name,
+          updated.toJson(),
+        );
       }
       for (final task in bundle.tasks.where(
         (task) => removed(task.projectId, task.itemId),
       )) {
-        final skip = File('${_generatedDirectory.path}/skip-${task.id}.json');
-        if (await skip.exists()) await skip.delete();
+        await _writeDocument(
+          _generatedDirectory,
+          'generated',
+          'skip-${task.id}.json',
+          null,
+        );
       }
     }
   }
@@ -1301,12 +1656,12 @@ class PracticeLog {
       throw StateError('找不到此练习任务。');
     }
     final name = 'skip-${task.id}.json';
-    final file = File('${_generatedDirectory.path}/$name');
-    if (skipped) {
-      await _write(_generatedDirectory, {'skipped': true}, name: name);
-    } else if (await file.exists()) {
-      await file.delete();
-    }
+    await _writeDocument(
+      _generatedDirectory,
+      'generated',
+      name,
+      skipped ? {'skipped': true} : null,
+    );
   }
 
   ({PracticeProject project, PracticeItem? item})? _generatedScope(
@@ -1330,34 +1685,105 @@ class PracticeLog {
     return null;
   }
 
-  Future<List<PracticeStatusEntry>> itemStatuses(DateTime date) async => [
-    for (final MapEntry(key: project, value: items) in (await tree()).entries)
-      if (!project.state.deleted)
-        for (final item in items)
-          if (!item.state.deleted)
-            (
-              project: project,
-              item: item,
-              status: project.state.archived || item.state.archived
-                  ? PracticeItemStatus.archived
-                  : (await agenda(project, item)).statusOn(date),
-            ),
-  ];
+  Future<List<PracticeStatusEntry>> itemStatuses(DateTime date) async {
+    final snapshot = await cloudLibrary?.read();
+    final tree = snapshot == null ? await this.tree() : _cloudTree(snapshot);
+    return [
+      for (final MapEntry(key: project, value: items) in tree.entries)
+        if (!project.state.deleted)
+          for (final item in items)
+            if (!item.state.deleted)
+              (
+                project: project,
+                item: item,
+                status: project.state.archived || item.state.archived
+                    ? PracticeItemStatus.archived
+                    : (snapshot == null
+                              ? await agenda(project, item)
+                              : await _agenda(
+                                  project,
+                                  item,
+                                  snapshot: snapshot,
+                                ))
+                          .statusOn(date),
+              ),
+    ];
+  }
 
   Future<List<PracticeSession>> sessions(PracticeProject project) async {
     final sessions = <PracticeSession>[];
-    await for (final entity in _files(
-      _projectDirectory(project.id),
-      'session-',
-    )) {
-      sessions.add(
-        PracticeSession.fromJson(
-          await _read(entity),
-          id: entity.uri.pathSegments.last,
-        ),
-      );
+    if (cloudLibrary != null) {
+      // Earlier builds stored this account's rounds under the project.
+      await for (final file in _files(
+        _projectDirectory(project.id),
+        'session-',
+      )) {
+        final data = await _read(file);
+        final scope = data['itemId'] as String? ?? project.id;
+        if (!RegExp(r'^[a-zA-Z0-9-]{1,80}$').hasMatch(scope)) continue;
+        final directory = _progressDirectory(scope);
+        final name = _name(file);
+        if (!await File('${directory.path}/$name').exists()) {
+          await directory.create(recursive: true);
+          await _write(directory, data, name: name);
+        }
+      }
+    }
+    final directories = cloudLibrary == null
+        ? [_projectDirectory(project.id)]
+        : [
+            await _syncProgress(project.id),
+            for (final item in await items(project))
+              await _syncProgress(item.id),
+          ];
+    for (final directory in directories) {
+      await for (final entity in _files(directory, 'session-')) {
+        sessions.add(
+          PracticeSession.fromJson(await _read(entity), id: _name(entity)),
+        );
+      }
     }
     return sessions..sort((a, b) => a.endedAt.compareTo(b.endedAt));
+  }
+
+  Directory _progressDirectory(String scope) =>
+      Directory('${root.path}/progress/$scope');
+
+  Future<Directory> _syncProgress(String scope) async {
+    final directory = _progressDirectory(scope);
+    final assets = cloudLibrary!.assets;
+    final entries = await assets.list('progress', scope);
+    final known = entries.map((entry) => entry.id).toSet();
+    await for (final file in _files(directory, 'session-')) {
+      if (!known.contains(_name(file))) {
+        try {
+          await assets.upload(
+            'progress',
+            scope,
+            _name(file),
+            await file.readAsBytes(),
+          );
+        } on Exception {
+          // A pending local session still contributes to the progress report.
+        }
+      }
+    }
+    for (final entry in entries) {
+      if (!RegExp(
+        r'^session-(?:\.pending-)?[a-zA-Z0-9-]{1,80}\.json$',
+      ).hasMatch(entry.id)) {
+        throw const FormatException('云端练习记录标识无效。');
+      }
+      if (await File('${directory.path}/${entry.id}').exists()) continue;
+      final bytes = await assets.download('progress', scope, entry);
+      await directory.create(recursive: true);
+      await _write(
+        directory,
+        jsonDecode(utf8.decode(bytes)) as Map<String, dynamic>,
+        name: entry.id,
+      );
+    }
+    return directory;
   }
 
   Stream<File> _files(Directory directory, String prefix) async* {

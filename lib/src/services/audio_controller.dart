@@ -15,6 +15,10 @@ import '../models/practice_scoring_trace.dart';
 import '../models/practice_timing.dart';
 import '../models/rhythm_score.dart';
 import '../models/subdivision.dart';
+import 'account_client.dart';
+import 'cloud_practice.dart';
+import 'cloud_score.dart';
+import 'cloud_library.dart';
 import 'audio_backend.dart';
 import 'calibration.dart';
 import 'guitar_pro_score_loader.dart';
@@ -55,7 +59,12 @@ class AudioController extends ChangeNotifier {
     AudioBackend? backend,
     this.settingsFile,
     RhythmScoreLoaders? scoreLoaders,
+    bool Function(WorkspaceFeature)? allows,
+    this.cloud,
+    this.cloudScore,
+    this.cloudLibrary,
   }) : _bridge = backend ?? NativeBridge.instance,
+       _allows = allows,
        _scoreLoaders =
            scoreLoaders ??
            RhythmScoreLoaders(const [
@@ -82,6 +91,11 @@ class AudioController extends ChangeNotifier {
   }
 
   final AudioBackend _bridge;
+  final CloudPractice? cloud;
+  final CloudScore? cloudScore;
+  final CloudLibrary? cloudLibrary;
+  final bool Function(WorkspaceFeature)? _allows;
+  bool _permitted(WorkspaceFeature feature) => _allows?.call(feature) ?? true;
   final RhythmScoreLoaders _scoreLoaders;
   final bool _persistPreferences;
   final File? settingsFile;
@@ -282,6 +296,7 @@ class AudioController extends ChangeNotifier {
   RhythmScore? get takeScore => takeSettings == null ? null : _rhythm.score;
   Object? get takeScoreSession => _takeScoreSession;
   Object? _takeScoreSession;
+  bool takeFromHistory = false;
   bool get takeLoopsScore => takeScore != null && _rhythm.loopScore;
   int get takeScoreRepeats => takeScore == null ? 0 : _rhythm.scoreRepeats;
   ({List<double> targetsMs, double endMs})? get takeScoreTimeline =>
@@ -318,10 +333,20 @@ class AudioController extends ChangeNotifier {
   bool get detectionGateEnabled => _detectionGateEnabled;
   double get detectionGateDb => _detectionGateDb;
   late final _history = RecordingHistory(
-    Directory('${_preferences.parent.path}/history'),
+    Directory(
+      cloudLibrary == null
+          ? '${_preferences.parent.path}/history'
+          : '${_preferences.parent.path}/accounts/${Uri.encodeComponent(cloudLibrary!.accountId)}/history',
+    ),
+    assets: cloudLibrary?.assets,
   );
   late final practiceLog = PracticeLog(
-    Directory('${_preferences.parent.path}/practice'),
+    Directory(
+      cloudLibrary == null
+          ? '${_preferences.parent.path}/practice'
+          : '${_preferences.parent.path}/accounts/${Uri.encodeComponent(cloudLibrary!.accountId)}/practice',
+    ),
+    cloudLibrary: cloudLibrary,
   );
   PracticeProject? _practiceProject, _takeProject;
   PracticeProject? get practiceProject => _practiceProject;
@@ -891,7 +916,11 @@ class AudioController extends ChangeNotifier {
   }
 
   Future<RhythmScoreDocument> loadScore(String path) async {
+    if (!_permitted(WorkspaceFeature.score)) {
+      throw const AudioBackendException('当前账号未开通乐谱解析');
+    }
     final file = File(path);
+    if (cloudScore case final cloud?) return cloud.load(file);
     final prepared = await PreparedGuitarProScore.open(file);
     return prepared == null ? _scoreLoaders.load(file) : prepared.document();
   }
@@ -978,6 +1007,11 @@ class AudioController extends ChangeNotifier {
     required bool allowScoreLoop,
   }) async {
     if (_disposed || settingsLocked) return false;
+    if (history != null && !_permitted(WorkspaceFeature.history)) return false;
+    if ((scorePath != null || score != null) &&
+        !_permitted(WorkspaceFeature.score)) {
+      return false;
+    }
     final nextSource = source ?? inputSource.value;
     final configured = _configuredPlan;
     if (assessmentGoal == null &&
@@ -1034,17 +1068,21 @@ class AudioController extends ChangeNotifier {
         throw const AudioBackendException('指定练习声部需要提供谱例文件。');
       }
       if (history != null) {
+        await _history.ensureAudio(history);
+        if (_disposed || !_permitted(WorkspaceFeature.history)) return false;
         final parameters = await _history.loadParameters(history);
         settings = parameters.settings;
         practiceStart = parameters.practiceStartMs;
-        sessionScore = parameters.score;
-        sessionLoop = parameters.loopScore;
-        sessionNotation = parameters.notation;
-        if (sessionNotation == null && sessionScore != null) {
-          sessionNotation = await _recoverHistoryNotation(
-            history,
-            sessionScore,
-          );
+        if (_permitted(WorkspaceFeature.score)) {
+          sessionScore = parameters.score;
+          sessionLoop = parameters.loopScore;
+          sessionNotation = parameters.notation;
+          if (sessionNotation == null && sessionScore != null) {
+            sessionNotation = await _recoverHistoryNotation(
+              history,
+              sessionScore,
+            );
+          }
         }
       }
       if (live) {
@@ -1053,7 +1091,7 @@ class AudioController extends ChangeNotifier {
         if ((_practiceProject, _practiceItem) case (
           final project?,
           final item?,
-        ) when sessionScore == null) {
+        ) when sessionScore == null && _permitted(WorkspaceFeature.score)) {
           final selection = await practiceLog.scoreSelection(project, item);
           if (selection != null) {
             final loaded = await _loadPracticeScore(selection);
@@ -1189,6 +1227,7 @@ class AudioController extends ChangeNotifier {
       _trainingCompletion = null;
       _rhythm = analyzer;
       _takeScoreSession = sessionScore == null ? null : Object();
+      takeFromHistory = history != null;
       _takeNotation = sessionNotation;
       _takeScoreRevision = scoreRevision;
       _takeInitialPlaybackMs = initialPlaybackMs;
@@ -1317,6 +1356,19 @@ class AudioController extends ChangeNotifier {
     final file = selection.file;
     final index = selection.trackIndex;
     final mode = selection.notation;
+    if (cloudScore != null) {
+      final document = await loadScore(file.path);
+      final track = _practiceScoreTrack(document, selection);
+      return (
+        score: track.score,
+        notation: await _readTakeNotation(
+          file.path,
+          document,
+          track,
+          notation: mode,
+        ),
+      );
+    }
     final prepared = await PreparedGuitarProScore.open(file);
     if (prepared != null) {
       final track = await prepared.track(index);
@@ -1424,6 +1476,7 @@ class AudioController extends ChangeNotifier {
         final endedAt = DateTime.now();
         RecordingEntry? archived;
         if (historyEnabled &&
+            _permitted(WorkspaceFeature.history) &&
             !takeImported &&
             !detectionIncomplete &&
             hasTakeAudio) {
@@ -1462,53 +1515,60 @@ class AudioController extends ChangeNotifier {
     if (!durationMs.isFinite || durationMs <= 0) return;
     final settings = takeSettings!;
     try {
-      await practiceLog.record(
-        project,
-        PracticeSession(
-          endedAt: endedAt,
-          recordingId: recordingId,
-          durationMs: durationMs,
-          settings: settings,
-          currentBpm: project.currentBpm,
-          targetBpm: project.targetBpm,
-          timing: detectionIncomplete ? null : originalStatistics,
-          timingByBpm: detectionIncomplete
-              ? const {}
-              : PracticeTimingBreakdown.byTempo(settings, originalEvents),
-          scoringTrace: detectionIncomplete
-              ? null
-              : PracticeScoringTrace(
-                  scoreMode: takeScoreTimeline != null,
-                  scoreRevision: _takeScoreRevision,
-                  inputConfiguration: _takeInputConfiguration,
-                  assessmentGoal: settings.tempoChanges.isEmpty
-                      ? _takeAssessmentGoal
-                      : null,
-                  clickBeats: switch (_bridge) {
-                    final NativeBridge bridge
-                        when _takeMethod == PracticeMethod.silent =>
-                      bridge.takeClickBeats,
-                    _ => const [],
-                  },
-                  events: [
-                    for (final event in originalEvents)
-                      if (!event.isMerged)
-                        PracticeScoringEvent.fromOnset(
-                          event,
-                          scorePosition: locateScoreBeat(
-                            takeScore,
-                            settings,
-                            event.targetTimestampMs,
-                            firstBar: _takePlanSnapshot?.firstBar ?? 1,
-                          ),
+      final session = PracticeSession(
+        endedAt: endedAt,
+        recordingId: recordingId,
+        durationMs: durationMs,
+        settings: settings,
+        currentBpm: project.currentBpm,
+        targetBpm: project.targetBpm,
+        timing: detectionIncomplete ? null : originalStatistics,
+        timingByBpm: detectionIncomplete
+            ? const {}
+            : PracticeTimingBreakdown.byTempo(settings, originalEvents),
+        scoringTrace: detectionIncomplete
+            ? null
+            : PracticeScoringTrace(
+                scoreMode: takeScoreTimeline != null,
+                scoreRevision: _takeScoreRevision,
+                inputConfiguration: _takeInputConfiguration,
+                assessmentGoal: settings.tempoChanges.isEmpty
+                    ? _takeAssessmentGoal
+                    : null,
+                clickBeats: switch (_bridge) {
+                  final NativeBridge bridge
+                      when _takeMethod == PracticeMethod.silent =>
+                    bridge.takeClickBeats,
+                  _ => const [],
+                },
+                events: [
+                  for (final event in originalEvents)
+                    if (!event.isMerged)
+                      PracticeScoringEvent.fromOnset(
+                        event,
+                        scorePosition: locateScoreBeat(
+                          takeScore,
+                          settings,
+                          event.targetTimestampMs,
+                          firstBar: _takePlanSnapshot?.firstBar ?? 1,
                         ),
-                  ],
-                ),
-          planSnapshot: _takePlanSnapshot,
-          itemId: _takeItem?.id,
-          method: _takeMethod,
-        ),
+                      ),
+                ],
+              ),
+        planSnapshot: _takePlanSnapshot,
+        itemId: _takeItem?.id,
+        method: _takeMethod,
       );
+      await practiceLog.record(project, session);
+      if (!_disposed && cloud != null && _permitted(WorkspaceFeature.history)) {
+        unawaited(
+          cloud!.record(project.scopeName(_takeItem), session).catchError((
+            Object _,
+          ) {
+            if (!_disposed) errorMessage.value = '练习已保存到本机，打开云端练习历史可重试同步。';
+          }),
+        );
+      }
     } catch (error) {
       if (!_disposed) errorMessage.value = '练习统计保存失败：$error';
     }
@@ -1537,6 +1597,11 @@ class AudioController extends ChangeNotifier {
       unsaved = false;
       _deleteTemporary(path);
       historyRevision.value++;
+      unawaited(
+        _history.sync(entry).catchError((Object _) {
+          if (!_disposed) errorMessage.value = '录音已保存在本机，刷新历史可重试同步。';
+        }),
+      );
       return entry;
     } catch (error) {
       if (!_disposed) errorMessage.value = '历史记录保存失败，当前片段已保留：$error';
@@ -1544,10 +1609,15 @@ class AudioController extends ChangeNotifier {
     }
   }
 
-  Future<List<RecordingEntry>> listHistory() => _history.list();
+  Future<List<RecordingEntry>> listHistory() async =>
+      _permitted(WorkspaceFeature.history) ? _history.list() : [];
 
   void setHistoryEnabled(bool enabled) {
-    if (settingsLocked || historyEnabled == enabled) return;
+    if (!_permitted(WorkspaceFeature.history) ||
+        settingsLocked ||
+        historyEnabled == enabled) {
+      return;
+    }
     historyEnabled = enabled;
     historyRevision.value++;
     _queuePreferencesWrite();
@@ -1995,6 +2065,7 @@ class AudioController extends ChangeNotifier {
     savedPath = null;
     takeSettings = null;
     _takeScoreSession = null;
+    takeFromHistory = false;
     _takeNotation = null;
     _historyScoringEndMs = null;
     _trainingPlan = null;

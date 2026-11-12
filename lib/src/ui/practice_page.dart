@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 
 import '../models/practice_plan.dart';
 import '../services/audio_controller.dart';
+import '../services/cloud_score.dart';
 import '../services/global_practice_data.dart';
 import '../services/practice_log.dart';
 import '../services/practice_plan_generator.dart';
@@ -34,6 +35,11 @@ class PracticePage extends StatefulWidget {
     this.onOpenSchedule,
     this.onOpenRecordingAt,
     required this.onHistory,
+    this.allowHistory = true,
+    this.allowStatistics = true,
+    this.allowScore = true,
+    this.onCloudStatistics,
+    this.cloudScore,
   });
 
   final AudioController controller;
@@ -45,6 +51,9 @@ class PracticePage extends StatefulWidget {
   final ValueChanged<DateTime>? onOpenSchedule;
   final void Function(RecordingEntry, double)? onOpenRecordingAt;
   final void Function(PracticeProject, PracticeItem?) onHistory;
+  final bool allowHistory, allowStatistics, allowScore;
+  final VoidCallback? onCloudStatistics;
+  final CloudScore? cloudScore;
 
   @override
   State<PracticePage> createState() => PracticePageState();
@@ -57,6 +66,12 @@ typedef _PracticeData = ({
 });
 
 class PracticePageState extends State<PracticePage> {
+  @override
+  void didUpdateWidget(covariant PracticePage oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!widget.allowStatistics) _statistics = null;
+  }
+
   AudioController get _controller => widget.controller;
   PracticeLog get _log => _controller.practiceLog;
   late PracticeProject? _project = _controller.practiceProject;
@@ -140,6 +155,7 @@ class PracticePageState extends State<PracticePage> {
       _showStatistics(project, item);
 
   void _showStatistics(PracticeProject? project, PracticeItem? item) {
+    if (!widget.allowStatistics) return;
     final entries = loadGlobalPracticeEntries(
       _log,
       project: project,
@@ -598,13 +614,14 @@ class PracticePageState extends State<PracticePage> {
 
   @override
   Widget build(BuildContext context) {
-    if (_statistics case final statistics?) {
+    if (widget.allowStatistics && _statistics != null) {
+      final statistics = _statistics!;
       final project = statistics.project;
       final item = statistics.item;
-      return GlobalPracticeStatistics(
+      final local = GlobalPracticeStatistics(
         entries: statistics.entries,
         generatedHistory: statistics.generatedHistory,
-        listRecordings: _controller.listHistory,
+        listRecordings: widget.allowHistory ? _controller.listHistory : null,
         onOpenRecording: widget.onOpenRecording,
         onOpenRecordingAt: widget.onOpenRecordingAt,
         onGeneratePlan: _saving || _planning ? null : _generatePlan,
@@ -613,6 +630,19 @@ class PracticePageState extends State<PracticePage> {
             ? '全局统计'
             : '${item?.name ?? project.name} · 统计分析',
         onScopeDetails: project == null ? null : () => showScope(project, item),
+      );
+      if (widget.onCloudStatistics == null) return local;
+      return Column(
+        children: [
+          Align(
+            alignment: Alignment.centerRight,
+            child: TextButton(
+              onPressed: widget.onCloudStatistics,
+              child: const Text('云端练习统计'),
+            ),
+          ),
+          Expanded(child: local),
+        ],
       );
     }
     if (_overview case final projects?) return _overviewPage(projects);
@@ -790,11 +820,15 @@ class PracticePageState extends State<PracticePage> {
                           spacing: 12,
                           children: [
                             OutlinedButton(
-                              onPressed: () => widget.onHistory(project, item),
+                              onPressed: widget.allowHistory
+                                  ? () => widget.onHistory(project, item)
+                                  : null,
                               child: const Text('练习历史'),
                             ),
                             OutlinedButton(
-                              onPressed: showStatistics,
+                              onPressed: widget.allowStatistics
+                                  ? showStatistics
+                                  : null,
                               child: const Text('统计分析'),
                             ),
                           ],
@@ -804,7 +838,10 @@ class PracticePageState extends State<PracticePage> {
                   )
                 : item == null
                 ? _projectItems(project)
+                : !widget.allowScore
+                ? const Center(child: Text('当前账号未开通乐谱解析'))
                 : PracticeScore(
+                    cloudScore: widget.cloudScore,
                     key: ValueKey((project.id, item.id)),
                     log: _log,
                     recording: widget.controller.isCapturing,

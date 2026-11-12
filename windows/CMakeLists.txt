@@ -66,7 +66,16 @@ else()
 endif()
 
 set(AUDIO_CORE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../native/audio_core")
-set(AUDIO_CORE_TARGET_DIR "${CMAKE_CURRENT_BINARY_DIR}/audio_core/target")
+# MSBuild FileTracker cannot create deeply nested rtaudio-sys logs in long
+# worktree paths. Keep a separate Cargo cache for each CMake build directory.
+if(DEFINED ENV{TEMP} AND NOT "$ENV{TEMP}" STREQUAL "")
+  file(TO_CMAKE_PATH "$ENV{TEMP}" AUDIO_CORE_TEMP)
+  string(SHA256 AUDIO_CORE_BUILD_ID "${CMAKE_CURRENT_BINARY_DIR}")
+  string(SUBSTRING "${AUDIO_CORE_BUILD_ID}" 0 12 AUDIO_CORE_BUILD_ID)
+  set(AUDIO_CORE_TARGET_DIR "${AUDIO_CORE_TEMP}/rc-${AUDIO_CORE_BUILD_ID}")
+else()
+  set(AUDIO_CORE_TARGET_DIR "${CMAKE_CURRENT_BINARY_DIR}/r")
+endif()
 set(AUDIO_CORE_BUNDLE_DIR "${CMAKE_CURRENT_BINARY_DIR}/runner/$<CONFIG>")
 set(AUDIO_CORE_PROFILE "$<IF:$<CONFIG:Debug>,debug,release>")
 set(AUDIO_CORE_DLL

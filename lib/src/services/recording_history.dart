@@ -1,6 +1,7 @@
 import 'dart:convert';
 import 'dart:io';
 
+import 'cloud_assets.dart';
 import '../models/metronome_settings.dart';
 import '../models/rhythm_score.dart';
 import '../models/subdivision.dart';
@@ -32,13 +33,42 @@ class RecordingEntry {
 }
 
 class RecordingHistory {
-  RecordingHistory(this.root);
+  RecordingHistory(this.root, {this.assets});
 
   static const _engravingFileName = 'engraving.json';
 
   final Directory root;
+  final CloudAssets? assets;
+  final _remote = <String, CloudAsset>{};
 
   Future<List<RecordingEntry>> list() async {
+    if (!await root.exists() && assets == null) return [];
+    if (assets != null) {
+      final remote = await assets!.list('recording', 'all');
+      _remote
+        ..clear()
+        ..addEntries(remote.map((entry) => MapEntry(entry.id, entry)));
+      for (final entry in remote) {
+        if (!RegExp(
+              r'^take-(?:\.pending-)?[a-zA-Z0-9-]{1,80}$',
+            ).hasMatch(entry.id) ||
+            entry.summary == null) {
+          continue;
+        }
+        final directory = Directory('${root.path}/${entry.id}');
+        if (!await File('${directory.path}/summary.json').exists()) {
+          try {
+            final data = jsonDecode(entry.summary!) as Map<String, dynamic>;
+            await directory.create(recursive: true);
+            await _write(directory, 'summary', data);
+          } on FormatException {
+            continue;
+          } on TypeError {
+            continue;
+          }
+        }
+      }
+    }
     if (!await root.exists()) return [];
     final entries = <RecordingEntry>[];
     await for (final directory in root.list(followLinks: false)) {
@@ -71,7 +101,18 @@ class RecordingHistory {
           practiceItemId: data['practiceItemId'] as String?,
           practiceLabel: data['practiceLabel'] as String?,
         );
-        if (await entry.audio.exists()) entries.add(entry);
+        if (await entry.audio.exists()) {
+          entries.add(entry);
+          if (assets != null && !_remote.containsKey(entry.id)) {
+            try {
+              await sync(entry);
+            } on Exception {
+              // A queued recording remains playable locally while upload is unavailable.
+            }
+          }
+        } else if (_remote.containsKey(entry.id)) {
+          entries.add(entry);
+        }
       } on Exception {
         // An unreadable entry should not hide the rest of the library.
       } on TypeError {
@@ -79,6 +120,50 @@ class RecordingHistory {
       }
     }
     return entries..sort((a, b) => b.recordedAt.compareTo(a.recordedAt));
+  }
+
+  Future<void> sync(RecordingEntry entry) async {
+    if (assets == null) return;
+    final summary = await File(
+      '${entry.directory.path}/summary.json',
+    ).readAsString();
+    final remote = await assets!.upload(
+      'recording',
+      'all',
+      entry.id,
+      await CloudAssets.pack(entry.directory),
+      summary: summary,
+    );
+    _remote[entry.id] = remote;
+  }
+
+  Future<void> ensureAudio(RecordingEntry entry) async {
+    if (await entry.audio.exists()) return;
+    final remote = _remote[entry.id];
+    if (assets == null || remote == null) {
+      throw const FileSystemException('找不到录音文件。');
+    }
+    final staging = await root.createTemp('.download-');
+    try {
+      await CloudAssets.unpack(
+        await assets!.download('recording', 'all', remote),
+        staging,
+      );
+      final audio = File('${staging.path}/recording.wav');
+      if (!await audio.exists() ||
+          !await File('${staging.path}/snapshot.json').exists()) {
+        throw const FormatException('云端录音包缺少音频或练习参数。');
+      }
+      await for (final file in staging.list()) {
+        if (file is! File || file.path == audio.path) continue;
+        await file.copy(
+          '${entry.directory.path}/${file.uri.pathSegments.last}',
+        );
+      }
+      await audio.rename(entry.audio.path);
+    } finally {
+      await staging.delete(recursive: true);
+    }
   }
 
   Future<RecordingEntry> save({

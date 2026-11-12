@@ -14,6 +14,9 @@ import '../models/metronome_settings.dart';
 import '../services/practice_log.dart';
 import '../services/rhythm_draft_codec.dart';
 import '../services/score_loader.dart';
+import '../services/cloud_score.dart';
+import '../services/account_client.dart';
+import 'account_page.dart';
 import '../services/score_renderer.dart';
 import 'rhythm_editor.dart';
 
@@ -29,6 +32,7 @@ class PracticeScore extends StatefulWidget {
     this.practiceSettings,
     this.recording,
     this.renderer = const AlphaTabScoreRenderer(),
+    this.cloudScore,
   });
 
   final PracticeLog log;
@@ -36,6 +40,7 @@ class PracticeScore extends StatefulWidget {
   final PracticeItem? item;
   final bool editable, showDropHint;
   final ScoreRenderer renderer;
+  final CloudScore? cloudScore;
   final ValueChanged<double>? onScaleChanged;
   final MetronomeSettings? practiceSettings;
   final ValueListenable<bool>? recording;
@@ -181,7 +186,8 @@ class PracticeScoreState extends State<PracticeScore> {
     try {
       await operation();
     } catch (error) {
-      _error = '$failure：${_message(error)}';
+      _error =
+          '$failure：${error is AccountApiException ? accountError(error) : _message(error)}';
     } finally {
       if (mounted) setState(() => _working = false);
     }
@@ -231,6 +237,11 @@ class PracticeScoreState extends State<PracticeScore> {
   Future<void> _importFile(XFile input) async {
     final file = File(input.path);
     final extension = scoreFileExtension(_name(file));
+    if (notationScoreExtensions.contains(extension) &&
+        widget.cloudScore != null) {
+      await widget.cloudScore!.load(file);
+      if (!mounted) return;
+    }
     final renderer = widget.renderer;
     if (guitarProScoreExtensions.contains(extension) &&
         renderer is AlphaTabScoreRenderer) {

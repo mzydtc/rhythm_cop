@@ -1,0 +1,142 @@
+CREATE TABLE IF NOT EXISTS registrations (
+  id VARCHAR(36) PRIMARY KEY,
+  channel VARCHAR(8) NOT NULL,
+  contact VARCHAR(254) NOT NULL,
+  ticket_hash VARCHAR(64) NOT NULL,
+  state VARCHAR(24) NOT NULL,
+  delivery VARCHAR(24) NOT NULL,
+  created_at BIGINT NOT NULL,
+  ready_until BIGINT NOT NULL DEFAULT 0,
+  attempts INTEGER NOT NULL DEFAULT 0,
+  code_hash VARCHAR(64),
+  code_expires BIGINT NOT NULL DEFAULT 0,
+  last_send BIGINT NOT NULL DEFAULT 0,
+  delivery_operation VARCHAR(36),
+  review_reason VARCHAR(500)
+);
+CREATE INDEX IF NOT EXISTS registrations_contact ON registrations(channel, contact, created_at);
+CREATE TABLE IF NOT EXISTS send_operations (
+  operation_id VARCHAR(36) PRIMARY KEY,
+  registration_id VARCHAR(36) NOT NULL REFERENCES registrations(id),
+  state VARCHAR(24) NOT NULL
+);
+CREATE TABLE IF NOT EXISTS accounts (
+  id VARCHAR(36) PRIMARY KEY,
+  channel VARCHAR(8) NOT NULL,
+  contact VARCHAR(254) NOT NULL,
+  password_hash VARCHAR(100) NOT NULL,
+  enabled INTEGER NOT NULL DEFAULT 1,
+  UNIQUE (channel, contact)
+);
+CREATE TABLE IF NOT EXISTS device_sessions (
+  id VARCHAR(36) PRIMARY KEY,
+  account_id VARCHAR(36) NOT NULL REFERENCES accounts(id),
+  access_hash VARCHAR(64) NOT NULL UNIQUE,
+  refresh_hash VARCHAR(64) NOT NULL UNIQUE,
+  access_expires BIGINT NOT NULL,
+  refresh_expires BIGINT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS entitlements (
+  account_id VARCHAR(36) NOT NULL REFERENCES accounts(id),
+  capability VARCHAR(64) NOT NULL,
+  enabled INTEGER NOT NULL,
+  expires_at BIGINT NOT NULL,
+  PRIMARY KEY (account_id, capability)
+);
+CREATE TABLE IF NOT EXISTS admin_audit (
+  id VARCHAR(36) PRIMARY KEY,
+  actor VARCHAR(100) NOT NULL,
+  action VARCHAR(60) NOT NULL,
+  target VARCHAR(64) NOT NULL,
+  occurred_at BIGINT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS default_entitlements (
+  capability VARCHAR(64) PRIMARY KEY,
+  enabled INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS rate_limits (
+  rate_key VARCHAR(160) PRIMARY KEY,
+  window_number BIGINT NOT NULL,
+  hits INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS user_groups (
+  id VARCHAR(36) PRIMARY KEY,
+  name VARCHAR(80) NOT NULL UNIQUE
+);
+CREATE TABLE IF NOT EXISTS group_members (
+  account_id VARCHAR(36) PRIMARY KEY REFERENCES accounts(id),
+  group_id VARCHAR(36) NOT NULL REFERENCES user_groups(id) ON DELETE CASCADE
+);
+CREATE TABLE IF NOT EXISTS group_rules (
+  group_id VARCHAR(36) NOT NULL REFERENCES user_groups(id) ON DELETE CASCADE,
+  capability VARCHAR(64) NOT NULL,
+  enabled INTEGER NOT NULL,
+  daily_limit INTEGER NOT NULL,
+  PRIMARY KEY (group_id, capability)
+);
+CREATE TABLE IF NOT EXISTS user_quotas (
+  account_id VARCHAR(36) NOT NULL REFERENCES accounts(id),
+  capability VARCHAR(64) NOT NULL,
+  daily_limit INTEGER NOT NULL,
+  PRIMARY KEY (account_id, capability)
+);
+CREATE TABLE IF NOT EXISTS quota_usage (
+  account_id VARCHAR(36) NOT NULL REFERENCES accounts(id),
+  capability VARCHAR(64) NOT NULL,
+  usage_day BIGINT NOT NULL,
+  used INTEGER NOT NULL,
+  PRIMARY KEY (account_id, capability, usage_day)
+);
+CREATE TABLE IF NOT EXISTS cloud_practice (
+  account_id VARCHAR(36) NOT NULL REFERENCES accounts(id),
+  id VARCHAR(36) NOT NULL,
+  ended_at BIGINT NOT NULL,
+  duration_ms BIGINT NOT NULL,
+  label VARCHAR(160) NOT NULL,
+  hits INTEGER NOT NULL,
+  on_time INTEGER NOT NULL,
+  PRIMARY KEY (account_id, id)
+);
+CREATE INDEX IF NOT EXISTS cloud_practice_history ON cloud_practice(account_id, ended_at, id);
+CREATE TABLE IF NOT EXISTS practice_library (
+  account_id VARCHAR(36) PRIMARY KEY REFERENCES accounts(id),
+  revision BIGINT NOT NULL,
+  tree_json TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS practice_asset (
+  account_id VARCHAR(36) NOT NULL REFERENCES accounts(id),
+  kind VARCHAR(16) NOT NULL,
+  scope_id VARCHAR(80) NOT NULL,
+  id VARCHAR(100) NOT NULL,
+  digest VARCHAR(64) NOT NULL,
+  size_bytes BIGINT NOT NULL,
+  summary TEXT,
+  content BYTEA NOT NULL,
+  PRIMARY KEY (account_id, kind, scope_id, id)
+);
+CREATE TABLE IF NOT EXISTS practice_storage (
+  account_id VARCHAR(36) PRIMARY KEY REFERENCES accounts(id),
+  size_bytes BIGINT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS administrator_mfa (
+  username VARCHAR(100) PRIMARY KEY,
+  encrypted_secret VARCHAR(200) NOT NULL,
+  last_step BIGINT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS SPRING_SESSION (
+  PRIMARY_ID CHAR(36) PRIMARY KEY,
+  SESSION_ID CHAR(36) NOT NULL UNIQUE,
+  CREATION_TIME BIGINT NOT NULL,
+  LAST_ACCESS_TIME BIGINT NOT NULL,
+  MAX_INACTIVE_INTERVAL INTEGER NOT NULL,
+  EXPIRY_TIME BIGINT NOT NULL,
+  PRINCIPAL_NAME VARCHAR(100)
+);
+CREATE INDEX IF NOT EXISTS SPRING_SESSION_EXPIRY ON SPRING_SESSION(EXPIRY_TIME);
+CREATE INDEX IF NOT EXISTS SPRING_SESSION_PRINCIPAL ON SPRING_SESSION(PRINCIPAL_NAME);
+CREATE TABLE IF NOT EXISTS SPRING_SESSION_ATTRIBUTES (
+  SESSION_PRIMARY_ID CHAR(36) NOT NULL REFERENCES SPRING_SESSION(PRIMARY_ID) ON DELETE CASCADE,
+  ATTRIBUTE_NAME VARCHAR(200) NOT NULL,
+  ATTRIBUTE_BYTES BYTEA NOT NULL,
+  PRIMARY KEY (SESSION_PRIMARY_ID, ATTRIBUTE_NAME)
+);

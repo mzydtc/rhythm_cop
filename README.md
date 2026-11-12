@@ -84,6 +84,24 @@ flutter pub get
 flutter run -d windows
 ```
 
+桌面端启动后需要联网登录。先在仓库根目录运行 `pwsh -File server/start-local.ps1`，
+再启动桌面端。本地管理台位于 `http://127.0.0.1:5173`。在桌面端申请注册后，
+管理员先审核，用户点击「我已准备接收」，管理员再手动发送验证码。用管理台显示的
+模拟验证码激活账号。等待审核期间可复制申请凭据，重启后通过「恢复已有申请」继续。
+
+桌面端默认访问 `http://127.0.0.1:8080`。接入远程后端时在运行或构建命令中
+传入 `--dart-define=RHYTHM_API_BASE_URL=https://你的服务地址`。远程地址必须使用
+HTTPS。登录后按服务端权限开放本地历史、统计分析和乐谱。会话校验失败会返回登录页。
+
+开启 `history.sync` 后，新完成的练习会把时长、名称和节奏成绩摘要同步到后端。
+「历史」页面可打开「云端练习历史」，开启 `statistics.advanced` 后可从「统计分析」
+打开「云端练习统计」。云端汇总仅包含已同步的练习，旧记录和录音继续保存在本机。
+开通 `score.parse` 后，导入 MusicXML 或 Guitar Pro 乐谱会上传文件并获取服务端解析结果，
+练习评分使用返回的声部与节奏数据。谱面预览和原始文件仍由客户端管理。
+登录后，项目和条目、日历计划、跳过和打卡状态随账号保存在后端，看板按这些数据更新。
+点击窗口顶部的刷新按钮可载入其他设备的变更。开启录音历史后，新归档录音会同步，其他设备在播放时下载。谱面及选定声部会随项目或条目同步，详细练习记录用于跨设备恢复日历进度。旧的纯本机练习库保留原路径，尚未自动迁移。
+如果后端已经运行，升级后先停止旧后端再运行启动脚本。
+
 Windows CMake 构建会自动调用 Cargo 编译当前 Rust 源码，并把对应配置的 `audio_core.dll` 放到应用程序旁；无需提前手工复制 DLL。Debug 使用 Rust debug 配置，Profile/Release 使用 Rust release 配置。Rust 中使用的 CMake 由 Flutter/Visual Studio 构建传入，不要求另行添加到 `PATH`。
 
 ```powershell
@@ -93,7 +111,7 @@ flutter build windows --release
 
 默认 x64 产物分别位于 `build/windows/x64/runner/Debug` 和 `build/windows/x64/runner/Release`。分发应用时复制整个配置目录，包括 `audio_core.dll`、Flutter/插件动态库及 `data` 目录。
 
-Rust 中间产物位于对应 Windows 构建目录的 `audio_core/target` 下，与 `native/audio_core/target` 中可能存在的旧产物隔离。提交 `native/audio_core/Cargo.lock`，保证 Windows 构建使用 `cargo build --locked` 固定依赖。
+Rust 中间产物位于 `%TEMP%\rc-<构建目录哈希>`，每个 Windows 构建目录使用独立缓存。这个短路径用于避免 MSBuild 在编译原生音频依赖时触及路径长度限制。未设置 `TEMP` 时使用对应 Windows 构建目录下的 `r`。提交 `native/audio_core/Cargo.lock`，保证 Windows 构建使用 `cargo build --locked` 固定依赖。
 
 ## 验证
 

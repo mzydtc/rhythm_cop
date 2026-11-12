@@ -11,6 +11,11 @@ import '../models/input_source.dart';
 import '../models/metronome_settings.dart';
 import '../models/onset_event.dart';
 import '../models/subdivision.dart';
+import '../services/account_client.dart';
+import '../services/cloud_practice.dart';
+import '../services/cloud_score.dart';
+import '../services/cloud_library.dart';
+import 'cloud_practice_dialog.dart';
 import '../services/audio_controller.dart';
 import '../services/calibration.dart';
 import '../services/recording_history.dart';
@@ -46,9 +51,27 @@ enum _WorkspacePage {
 typedef _RecordingScope = (String?, String?);
 
 class HomePage extends StatefulWidget {
-  const HomePage({super.key, this.controller, this.customWindowFrame = false});
+  const HomePage({
+    super.key,
+    this.controller,
+    this.customWindowFrame = false,
+    this.permissions = const {
+      WorkspaceFeature.history,
+      WorkspaceFeature.statistics,
+      WorkspaceFeature.score,
+    },
+    this.onLogout,
+    this.cloud,
+    this.cloudScore,
+    this.cloudLibrary,
+  });
   final AudioController? controller;
   final bool customWindowFrame;
+  final Set<WorkspaceFeature> permissions;
+  final VoidCallback? onLogout;
+  final CloudPractice? cloud;
+  final CloudScore? cloudScore;
+  final CloudLibrary? cloudLibrary;
   @override
   State<HomePage> createState() => _HomePageState();
 }
@@ -67,12 +90,20 @@ class _HomePageState extends State<HomePage> {
   final _page = ValueNotifier(_WorkspacePage.live);
   final _leftChanges = ValueNotifier(0);
   final _queueChanges = ValueNotifier(0);
+  final _permissionChanges = ValueNotifier(0);
+  bool _allows(WorkspaceFeature feature) =>
+      widget.permissions.contains(feature);
+  bool _canOpen(_WorkspacePage page) => switch (page) {
+    _WorkspacePage.history => _allows(WorkspaceFeature.history),
+    _WorkspacePage.statistics => _allows(WorkspaceFeature.statistics),
+    _ => true,
+  };
   late final _audioStatusBar = AudioStatusBar(
     controller: c,
     onCalibrate: _calibrate,
   );
   late final _livePanel = _buildLivePanel();
-  late final _managementPanel = PracticePage(
+  Widget get _managementPanel => PracticePage(
     key: _practiceKey,
     controller: c,
     onStart: _beginPractice,
@@ -80,18 +111,29 @@ class _HomePageState extends State<HomePage> {
     onSelection: _selectScope,
     onItemsMoved: _updateMovedQueue,
     onOpenSchedule: _showSchedule,
-    onOpenRecording: (entry) {
-      if (c.settingsLocked) return;
-      _page.value = _WorkspacePage.live;
-      _previewPracticeScore = false;
-      unawaited(c.loadHistory(entry));
-    },
-    onOpenRecordingAt: (entry, position) {
-      if (c.settingsLocked) return;
-      _page.value = _WorkspacePage.live;
-      _previewPracticeScore = false;
-      unawaited(c.loadHistoryAt(entry, position));
-    },
+    allowHistory: _allows(WorkspaceFeature.history),
+    allowStatistics: _allows(WorkspaceFeature.statistics),
+    allowScore: _allows(WorkspaceFeature.score),
+    cloudScore: widget.cloudScore,
+    onCloudStatistics: widget.cloud == null
+        ? null
+        : () => _showCloud(statistics: true),
+    onOpenRecording: !_allows(WorkspaceFeature.history)
+        ? null
+        : (entry) {
+            if (c.settingsLocked || !_allows(WorkspaceFeature.history)) return;
+            _page.value = _WorkspacePage.live;
+            _previewPracticeScore = false;
+            unawaited(c.loadHistory(entry));
+          },
+    onOpenRecordingAt: !_allows(WorkspaceFeature.history)
+        ? null
+        : (entry, position) {
+            if (c.settingsLocked || !_allows(WorkspaceFeature.history)) return;
+            _page.value = _WorkspacePage.live;
+            _previewPracticeScore = false;
+            unawaited(c.loadHistoryAt(entry, position));
+          },
     onHistory: _showPracticeHistory,
   );
   PracticeProject? _viewedProject;
@@ -112,10 +154,10 @@ class _HomePageState extends State<HomePage> {
           child: RhythmGlass(
             child: Material(
               type: MaterialType.transparency,
-              child: ValueListenableBuilder(
-                valueListenable: _page,
-                builder: (context, page, _) => IndexedStack(
-                  index: switch (page) {
+              child: AnimatedBuilder(
+                animation: Listenable.merge([_page, _permissionChanges]),
+                builder: (context, _) => IndexedStack(
+                  index: switch (_page.value) {
                     _WorkspacePage.live => 0,
                     _WorkspacePage.board => 2,
                     _WorkspacePage.history => 3,
@@ -125,11 +167,11 @@ class _HomePageState extends State<HomePage> {
                   children: [
                     _livePanel,
                     _managementPanel,
-                    if (page == _WorkspacePage.board)
+                    if (_page.value == _WorkspacePage.board)
                       _buildBoardPanel()
                     else
                       const SizedBox.shrink(),
-                    if (page == _WorkspacePage.history)
+                    if (_page.value == _WorkspacePage.history)
                       _historyPanel()
                     else
                       const SizedBox.shrink(),
@@ -175,7 +217,14 @@ class _HomePageState extends State<HomePage> {
   @override
   void initState() {
     super.initState();
-    c = widget.controller ?? AudioController();
+    c =
+        widget.controller ??
+        AudioController(
+          allows: (feature) => mounted && _allows(feature),
+          cloud: widget.cloud,
+          cloudScore: widget.cloudScore,
+          cloudLibrary: widget.cloudLibrary,
+        );
     if (!c.settingsLocked &&
         !c.hasTake &&
         (widget.controller == null || c.practiceProject == null)) {
@@ -215,6 +264,26 @@ class _HomePageState extends State<HomePage> {
   }
 
   @override
+  void didUpdateWidget(covariant HomePage oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (setEquals(oldWidget.permissions, widget.permissions)) return;
+    _permissionChanges.value++;
+    if (!_canOpen(_page.value)) _page.value = _WorkspacePage.live;
+    if (!_allows(WorkspaceFeature.score)) {
+      _setPracticeDisplay(_PracticeDisplay.waveform);
+    }
+    if (!_allows(WorkspaceFeature.history)) {
+      _historyEntries.value = null;
+      if (c.takeFromHistory) c.pause();
+    }
+    if (!widget.permissions.containsAll(oldWidget.permissions)) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) Navigator.of(context).popUntil((route) => route.isFirst);
+      });
+    }
+  }
+
+  @override
   void didChangeDependencies() {
     super.didChangeDependencies();
     _syncPanes();
@@ -235,6 +304,7 @@ class _HomePageState extends State<HomePage> {
     _page.dispose();
     _leftChanges.dispose();
     _queueChanges.dispose();
+    _permissionChanges.dispose();
     _panes.dispose();
     _practiceDisplay.dispose();
     c.confirmReplacement = null;
@@ -249,6 +319,7 @@ class _HomePageState extends State<HomePage> {
 
   Future<void> _onScoreDrop(MethodCall call) async {
     if (call.method != 'drop' ||
+        !_allows(WorkspaceFeature.score) ||
         _page.value != _WorkspacePage.live ||
         c.settingsLocked) {
       return;
@@ -424,6 +495,7 @@ class _HomePageState extends State<HomePage> {
   }
 
   void _showStatistics(PracticeProject? project, PracticeItem? item) {
+    if (!_allows(WorkspaceFeature.statistics)) return;
     if (!_wide) _scaffoldKey.currentState?.closeDrawer();
     _statisticsProject = project;
     _statisticsItem = item;
@@ -433,6 +505,7 @@ class _HomePageState extends State<HomePage> {
   }
 
   void _openPage(_WorkspacePage page) {
+    if (!_canOpen(page)) return;
     if (_wide && !_leftOpen) {
       setState(() => _leftOpen = true);
       _syncPanes();
@@ -456,7 +529,9 @@ class _HomePageState extends State<HomePage> {
       case _WorkspacePage.statistics:
         _showStatistics(_statisticsProject, _statisticsItem);
       case _WorkspacePage.history:
-        _historyEntries.value ??= c.listHistory();
+        if (widget.cloudLibrary != null || _historyEntries.value == null) {
+          _historyEntries.value = c.listHistory();
+        }
         _page.value = page;
     }
   }
@@ -597,6 +672,7 @@ class _HomePageState extends State<HomePage> {
   );
 
   void _showPracticeHistory(PracticeProject project, PracticeItem? item) {
+    if (!_allows(WorkspaceFeature.history)) return;
     _showPracticeRecords = true;
     _historyProject = project;
     _historyItem = item;
@@ -898,6 +974,22 @@ class _HomePageState extends State<HomePage> {
                 )
               : const SizedBox.shrink(),
         ),
+        if (widget.onLogout != null)
+          TextButton(onPressed: _logout, child: const Text('退出登录')),
+        if (widget.cloudLibrary != null)
+          IconButton(
+            tooltip: '刷新云端练习库',
+            onPressed: () {
+              _refreshLeft();
+              _refreshHistory();
+              if (_page.value == _WorkspacePage.calendar) {
+                _showSchedule(_practiceDate);
+              } else if (_page.value == _WorkspacePage.practice) {
+                _showPracticeOverview(_practiceLocation);
+              }
+            },
+            icon: const Icon(Icons.refresh),
+          ),
         if (widget.customWindowFrame)
           const SizedBox(
             width: 158,
@@ -908,12 +1000,18 @@ class _HomePageState extends State<HomePage> {
     ),
   );
 
+  Future<void> _logout() async {
+    await c.prepareExit();
+    if (mounted && await c.protectTake() && mounted) widget.onLogout?.call();
+  }
+
   Widget _workspaceNavigation() => AnimatedBuilder(
     animation: Listenable.merge([
       _page,
       _queueChanges,
       c.isBusy,
       c.isCapturing,
+      _permissionChanges,
     ]),
     builder: (context, _) => Column(
       children: [
@@ -949,7 +1047,9 @@ class _HomePageState extends State<HomePage> {
                   tooltip: page.tooltip,
                   icon: page.icon,
                   selected: _page.value == page,
-                  onPressed: c.settingsLocked ? null : () => _openPage(page),
+                  onPressed: c.settingsLocked || !_canOpen(page)
+                      ? null
+                      : () => _openPage(page),
                 ),
             ],
           ),
@@ -976,6 +1076,9 @@ class _HomePageState extends State<HomePage> {
   }
 
   void _setPracticeDisplay(_PracticeDisplay display) {
+    if (display == _PracticeDisplay.score && !_allows(WorkspaceFeature.score)) {
+      return;
+    }
     if (display == _PracticeDisplay.score) _openedScorePanel = true;
     _practiceDisplay.value = display;
   }
@@ -1015,66 +1118,96 @@ class _HomePageState extends State<HomePage> {
       c.analysisComplete,
       c.metronome,
       _queueChanges,
+      _permissionChanges,
     ]),
-    builder: (context, _) => ComboCelebration(
-      combo:
-          c.isCapturing.value && c.inputSource.value == InputSource.liveCapture
-          ? c.combo
-          : 0,
-      child: Column(
-        children: [
-          Expanded(
-            child: Padding(
-              padding: const EdgeInsets.fromLTRB(16, 8, 16, 12),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  _toolbar(),
-                  const SizedBox(height: 8),
-                  if (_queue.length > 1) ...[
-                    Row(
+    builder: (context, _) =>
+        c.takeFromHistory && !_allows(WorkspaceFeature.history)
+        ? Center(
+            child: OutlinedButton(
+              onPressed: c.settingsLocked ? null : c.discard,
+              child: const Text('关闭历史录音'),
+            ),
+          )
+        : ComboCelebration(
+            combo:
+                c.isCapturing.value &&
+                    c.inputSource.value == InputSource.liveCapture
+                ? c.combo
+                : 0,
+            child: Column(
+              children: [
+                Expanded(
+                  child: Padding(
+                    padding: const EdgeInsets.fromLTRB(16, 8, 16, 12),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
                       children: [
+                        _toolbar(),
+                        const SizedBox(height: 8),
+                        if (_queue.length > 1) ...[
+                          Row(
+                            children: [
+                              Expanded(
+                                child: Text(
+                                  '队列 ${_queueIndex + 1}/${_queue.length} · ${_queue[_queueIndex].item?.name ?? _queue[_queueIndex].project.name}',
+                                ),
+                              ),
+                              TextButton(
+                                onPressed: c.settingsLocked
+                                    ? null
+                                    : _advanceQueue,
+                                child: Text(
+                                  _queueIndex + 1 == _queue.length
+                                      ? '返回今日练习'
+                                      : '下一项',
+                                ),
+                              ),
+                            ],
+                          ),
+                        ],
+                        if (c.trainingStatus case final status?) ...[
+                          Text(
+                            status,
+                            key: const ValueKey('training-status'),
+                            style: const TextStyle(color: RhythmColors.accent),
+                          ),
+                          const SizedBox(height: 8),
+                        ],
+                        if (c.errorMessage.value case final error?) ...[
+                          ShadAlert.destructive(
+                            key: const Key('audio-error'),
+                            icon: const Icon(LucideIcons.circleAlert),
+                            description: Text(error),
+                          ),
+                          const SizedBox(height: 10),
+                        ],
                         Expanded(
-                          child: Text(
-                            '队列 ${_queueIndex + 1}/${_queue.length} · ${_queue[_queueIndex].item?.name ?? _queue[_queueIndex].project.name}',
-                          ),
-                        ),
-                        TextButton(
-                          onPressed: c.settingsLocked ? null : _advanceQueue,
-                          child: Text(
-                            _queueIndex + 1 == _queue.length ? '返回今日练习' : '下一项',
-                          ),
+                          child: c.isFileAnalyzing
+                              ? _fileProgress()
+                              : _workspace(),
                         ),
                       ],
                     ),
-                  ],
-                  if (c.trainingStatus case final status?) ...[
-                    Text(
-                      status,
-                      key: const ValueKey('training-status'),
-                      style: const TextStyle(color: RhythmColors.accent),
-                    ),
-                    const SizedBox(height: 8),
-                  ],
-                  if (c.errorMessage.value case final error?) ...[
-                    ShadAlert.destructive(
-                      key: const Key('audio-error'),
-                      icon: const Icon(LucideIcons.circleAlert),
-                      description: Text(error),
-                    ),
-                    const SizedBox(height: 10),
-                  ],
-                  Expanded(
-                    child: c.isFileAnalyzing ? _fileProgress() : _workspace(),
                   ),
-                ],
-              ),
+                ),
+              ],
             ),
           ),
-        ],
-      ),
-    ),
   );
+
+  void _showCloud({required bool statistics}) {
+    final cloud = widget.cloud;
+    if (cloud == null ||
+        !_allows(
+          statistics ? WorkspaceFeature.statistics : WorkspaceFeature.history,
+        )) {
+      return;
+    }
+    showDialog<void>(
+      context: context,
+      builder: (_) => CloudPracticeDialog(cloud: cloud, statistics: statistics),
+    );
+  }
 
   Widget _historyPanel() => AnimatedBuilder(
     animation: Listenable.merge([
@@ -1107,6 +1240,14 @@ class _HomePageState extends State<HomePage> {
               ),
             ),
           ),
+          if (widget.cloud != null)
+            Align(
+              alignment: Alignment.centerRight,
+              child: TextButton(
+                onPressed: () => _showCloud(statistics: false),
+                child: const Text('云端练习历史'),
+              ),
+            ),
           if (_showPracticeRecords)
             Expanded(
               child: ScopedPracticeHistory(
@@ -1604,7 +1745,8 @@ class _HomePageState extends State<HomePage> {
                         icon: const Icon(Icons.compare_arrows, size: 17),
                         onPressed: () => c.selectAnalysis(!c.showAnalysis),
                       ),
-                    if (c.takeScoreSession != null)
+                    if (_allows(WorkspaceFeature.score) &&
+                        c.takeScoreSession != null)
                       IconButton(
                         key: const Key('open-score-review'),
                         tooltip: '展开谱面',
@@ -1684,7 +1826,10 @@ class _HomePageState extends State<HomePage> {
                                               c.originalStatistics
                                         : c.originalStatistics)
                                   : stats,
-                              scoreDetails: reviewing && c.takeScore != null,
+                              scoreDetails:
+                                  reviewing &&
+                                  _allows(WorkspaceFeature.score) &&
+                                  c.takeScore != null,
                             ),
                           ),
                         ],
@@ -1771,6 +1916,7 @@ class _HomePageState extends State<HomePage> {
   );
 
   Widget _waveformPanel(bool reviewing) {
+    final allowScore = _allows(WorkspaceFeature.score);
     final running = c.isCapturing.value;
     final playbackAvailable = reviewing && c.hasTakeAudio;
     final project = c.practiceProject;
@@ -1853,7 +1999,7 @@ class _HomePageState extends State<HomePage> {
                               : null,
                         ),
                       ),
-                      if (_openedScorePanel)
+                      if (allowScore && _openedScorePanel)
                         Offstage(
                           offstage: display == _PracticeDisplay.waveform,
                           child: showTakeScore
@@ -1861,6 +2007,7 @@ class _HomePageState extends State<HomePage> {
                               : project == null
                               ? const Center(child: Text('暂无谱面'))
                               : PracticeScore(
+                                  cloudScore: widget.cloudScore,
                                   key: project.isQuickStart
                                       ? _quickScoreKey
                                       : ValueKey((project.id, item?.id)),
@@ -1920,7 +2067,10 @@ class _HomePageState extends State<HomePage> {
         size: 17,
         color: value == current ? RhythmColors.accent : RhythmColors.muted,
       ),
-      onPressed: () => _setPracticeDisplay(value),
+      onPressed:
+          value == _PracticeDisplay.score && !_allows(WorkspaceFeature.score)
+          ? null
+          : () => _setPracticeDisplay(value),
     ),
   );
 
@@ -1960,6 +2110,7 @@ class _HomePageState extends State<HomePage> {
   }
 
   Future<void> _showScoreReview() async {
+    if (!_allows(WorkspaceFeature.score)) return;
     await showRhythmDialog<void>(
       context: context,
       builder: (context) {

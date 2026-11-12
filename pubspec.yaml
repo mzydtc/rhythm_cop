@@ -44,6 +44,8 @@ dependencies:
   multi_split_view: ^3.6.2
   xml: ^7.0.1
   archive: ^3.6.1
+  crypto: ^3.0.0
+  meta: ^1.18.0
 
 dev_dependencies:
   flutter_test:
