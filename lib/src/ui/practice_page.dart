@@ -807,6 +807,7 @@ class PracticePageState extends State<PracticePage> {
                 : PracticeScore(
                     key: ValueKey((project.id, item.id)),
                     log: _log,
+                    recording: widget.controller.isCapturing,
                     project: project,
                     item: item,
                     editable: editable && !project.isQuickStart,

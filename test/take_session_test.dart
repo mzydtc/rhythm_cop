@@ -11,6 +11,8 @@ import 'package:rhythm_cop/src/models/subdivision.dart';
 import 'package:rhythm_cop/src/services/audio_backend.dart';
 import 'package:rhythm_cop/src/services/audio_controller.dart';
 import 'package:rhythm_cop/src/services/practice_log.dart';
+import 'package:rhythm_cop/src/services/recording_history.dart';
+import 'package:rhythm_cop/src/services/rhythm_analyzer.dart';
 import 'package:rhythm_cop/src/services/score_loader.dart';
 import 'package:rhythm_cop/src/services/session_backend.dart';
 import 'package:rhythm_cop/src/ui/home_page.dart';
@@ -262,7 +264,7 @@ void main() {
     final pages = find.byKey(const Key('session-score-pages'));
     expect(waveform, findsOneWidget);
     expect(pages, findsNothing);
-    await tester.tap(find.text('谱面'));
+    await tester.tap(find.byTooltip('谱面'));
     await tester.pumpAndSettle();
     expect(waveform, findsNothing);
     expect(pages, findsOneWidget);
@@ -285,15 +287,17 @@ void main() {
     await tester.pump();
     expect(find.byKey(const Key('score-cursor-1')), findsOneWidget);
 
-    await tester.tap(find.text('同时显示'));
+    await tester.tap(find.byTooltip('波形'));
     await tester.pumpAndSettle();
     expect(waveform, findsOneWidget);
-    expect(pages, findsOneWidget);
+    expect(pages, findsNothing);
     expect(c.state, SessionState.playback);
     expect(c.playbackMs, 3000);
     await tester.tap(find.byTooltip('暂停'));
     await tester.pumpAndSettle();
     expect(c.state, SessionState.paused);
+    await tester.tap(find.byTooltip('谱面'));
+    await tester.pumpAndSettle();
     expect(find.byKey(const Key('score-cursor-1')), findsOneWidget);
   });
 
@@ -307,8 +311,8 @@ void main() {
           home: HomePage(controller: c),
         ),
       );
-      await tester.tap(find.text('谱面'));
-      await tester.pumpAndSettle();
+      await tester.tap(find.byTooltip('谱面'));
+      await tester.pump();
       await tester.runAsync(() async {
         b.streamTimeMs.value = 1000;
         c.selectPracticeProject(quickStartProject, item: quickStartItem);
@@ -1000,6 +1004,43 @@ void main() {
       await c.stop();
     },
   );
+
+  test('recording history keeps the prepared score preview', () async {
+    final audio = File('${directory.path}/audio.wav');
+    await audio.writeAsBytes([82, 73, 70, 70]);
+    final score = File('${directory.path}/exercise.gp');
+    await score.writeAsBytes([1, 2, 3]);
+    const preview = '{"title":"Exercise"}';
+    final engraving = await File(
+      '${directory.path}/prepared.json',
+    ).writeAsString(preview);
+    final notation = (await readPlaybackScoreSource(
+      score,
+      0,
+      engraving: engraving,
+    ))!;
+    await engraving.delete();
+    final history = RecordingHistory(Directory('${directory.path}/history'));
+    final entry = await history.save(
+      audio: audio,
+      recordedAt: DateTime.utc(2026, 1, 1),
+      durationMs: 500,
+      settings: c.metronome.value,
+      practiceStartMs: 0,
+      statistics: const TimingStatistics.empty(),
+      notation: notation,
+    );
+
+    final restored = (await history.loadParameters(entry)).notation!;
+    expect(restored.bytes, notation.bytes);
+    expect(restored.engraving, preview.codeUnits);
+    expect(restored.preparedEngraving, isTrue);
+
+    await File.fromUri(entry.directory.uri.resolve('engraving.json')).delete();
+    final withoutPreview = (await history.loadParameters(entry)).notation!;
+    expect(withoutPreview.engraving, isNull);
+    expect(withoutPreview.preparedEngraving, isTrue);
+  });
 
   test('a preview gap leaves capture and final scoring intact', () async {
     await c.start();

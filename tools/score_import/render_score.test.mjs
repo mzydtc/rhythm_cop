@@ -1,8 +1,11 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, rm, rmdir, writeFile } from 'node:fs/promises';
+import { execFile } from 'node:child_process';
+import { mkdtemp, readdir, readFile, rm, rmdir, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
 import { exporter, importer, model } from '@coderline/alphatab';
 import { renderScoreFile } from './render_score.mjs';
 
@@ -72,6 +75,52 @@ test('practice engraving hides the written tempo and keeps playback anchors', as
     const practice = await renderScoreFile(path, 0, 'combined', true, true);
     assert.notEqual(practice.pages[0].png, preview.pages[0].png);
     assert.deepEqual(practice.anchors.map(anchor => anchor.position), [0, 1, 2, 3]);
+  });
+});
+
+test('prepares scoring and both preview variants for every track in a single invocation', async () => {
+  const score = importer.ScoreLoader.loadAlphaTex(String.raw`
+    \tempo 137
+    \track "Electric Guitar" :4 3.6 5.6 3.5 5.5 |
+    \track "Drums" \instrument percussion :4 36 38 36 38
+  `);
+  await withScore('prepared score.gp', new exporter.Gp7Exporter().export(score), async path => {
+    const directory = await mkdtemp(join(tmpdir(), 'rhythm-cop-prepared-'));
+    try {
+      const script = fileURLToPath(new URL('./render_score.mjs', import.meta.url));
+      const { stdout } = await promisify(execFile)(process.execPath, [script, path, 'prepare', directory]);
+      const tracks = [
+        { index: 0, name: 'Electric Guitar', hasTab: true },
+        { index: 1, name: 'Drums', hasTab: false },
+      ];
+      assert.deepEqual(JSON.parse(stdout), { tracks });
+      const modes = [[0, 'standard'], [0, 'tablature'], [0, 'combined'], [1, 'standard']];
+      assert.deepEqual((await readdir(directory)).sort(), [
+        'rhythm.xml',
+        ...modes.flatMap(([index, mode]) => [`track-${index}-${mode}.json`, `track-${index}-${mode}-written.json`]),
+      ].sort());
+      const rhythmXml = await readFile(join(directory, 'rhythm.xml'), 'utf8');
+      assert.match(rhythmXml, /<part-name>Electric Guitar<\/part-name>/);
+      assert.match(rhythmXml, /<part-name>Drums<\/part-name>/);
+      for (const [index, mode] of modes) {
+        const practice = JSON.parse(await readFile(join(directory, `track-${index}-${mode}.json`), 'utf8'));
+        const written = JSON.parse(await readFile(join(directory, `track-${index}-${mode}-written.json`), 'utf8'));
+        assert.deepEqual(practice.tracks, tracks);
+        assert.equal(practice.actualMode, mode);
+        assert.equal(written.actualMode, mode);
+        assert.deepEqual(practice.anchors.map(anchor => anchor.position), [0, 1, 2, 3]);
+        checkPng(practice.pages[0]);
+        checkPng(written.pages[0]);
+      }
+      const written = JSON.parse(await readFile(join(directory, 'track-0-combined-written.json'), 'utf8'));
+      const original = await renderScoreFile(path);
+      assert.equal(written.pages[0].png, original.pages[0].png);
+      const practice = JSON.parse(await readFile(join(directory, 'track-0-combined.json'), 'utf8'));
+      assert.notEqual(practice.pages[0].png, written.pages[0].png);
+    } finally {
+      for (const file of await readdir(directory)) await rm(join(directory, file));
+      await rmdir(directory);
+    }
   });
 });
 

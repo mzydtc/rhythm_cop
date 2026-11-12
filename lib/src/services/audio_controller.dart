@@ -20,6 +20,7 @@ import 'calibration.dart';
 import 'guitar_pro_score_loader.dart';
 import 'musicxml_score_loader.dart';
 import 'native_bridge.dart' show NativeBridge, Vst3Configuration;
+import 'prepared_guitar_pro_score.dart';
 import 'practice_log.dart';
 import 'recording_history.dart';
 import 'rhythm_analyzer.dart';
@@ -361,14 +362,18 @@ class AudioController extends ChangeNotifier {
     }
   }
 
-  void selectPracticeProject(PracticeProject? project, {PracticeItem? item}) {
+  void selectPracticeProject(
+    PracticeProject? project, {
+    PracticeItem? item,
+    bool persist = true,
+  }) {
     if (settingsLocked) return;
     if (project?.state.active == false || item?.state.active == false) return;
     _practiceSelectionOverridden = true;
     _configuredPlan = null;
     _practiceProject = project;
     _practiceItem = project == null ? null : item;
-    _queuePreferencesWrite();
+    if (persist) _queuePreferencesWrite();
     _changed();
   }
 
@@ -885,8 +890,11 @@ class AudioController extends ChangeNotifier {
     }
   }
 
-  Future<RhythmScoreDocument> loadScore(String path) =>
-      _scoreLoaders.load(File(path));
+  Future<RhythmScoreDocument> loadScore(String path) async {
+    final file = File(path);
+    final prepared = await PreparedGuitarProScore.open(file);
+    return prepared == null ? _scoreLoaders.load(file) : prepared.document();
+  }
 
   Future<void> importAudio(
     String path, {
@@ -912,6 +920,7 @@ class AudioController extends ChangeNotifier {
     String? scorePath,
     String? scoreTrackId,
     int? assessmentGoal,
+    bool allowScoreLoop = true,
   }) async {
     await _start(
       source: source,
@@ -920,6 +929,7 @@ class AudioController extends ChangeNotifier {
       scorePath: scorePath,
       scoreTrackId: scoreTrackId,
       assessmentGoal: assessmentGoal,
+      allowScoreLoop: allowScoreLoop,
     );
   }
 
@@ -933,6 +943,7 @@ class AudioController extends ChangeNotifier {
     String? scoreTrackId,
     int? assessmentGoal,
     double? initialPlaybackMs,
+    bool allowScoreLoop = true,
   }) {
     if (_startOperation != null) return Future.value(false);
     return _startOperation =
@@ -946,6 +957,7 @@ class AudioController extends ChangeNotifier {
           scoreTrackId: scoreTrackId,
           assessmentGoal: assessmentGoal,
           initialPlaybackMs: initialPlaybackMs,
+          allowScoreLoop: allowScoreLoop,
         ).whenComplete(() {
           _startOperation = null;
         });
@@ -963,6 +975,7 @@ class AudioController extends ChangeNotifier {
     String? scoreTrackId,
     int? assessmentGoal,
     double? initialPlaybackMs,
+    required bool allowScoreLoop,
   }) async {
     if (_disposed || settingsLocked) return false;
     final nextSource = source ?? inputSource.value;
@@ -1043,15 +1056,9 @@ class AudioController extends ChangeNotifier {
         ) when sessionScore == null) {
           final selection = await practiceLog.scoreSelection(project, item);
           if (selection != null) {
-            final document = await loadScore(selection.file.path);
-            final track = _practiceScoreTrack(document, selection);
-            sessionScore = track.score;
-            sessionNotation = await _readTakeNotation(
-              selection.file.path,
-              document,
-              track,
-              notation: selection.notation,
-            );
+            final loaded = await _loadPracticeScore(selection);
+            sessionScore = loaded.score;
+            sessionNotation = loaded.notation;
           }
           if (_disposed) return false;
         }
@@ -1081,6 +1088,7 @@ class AudioController extends ChangeNotifier {
         settings = plan?.settings ?? settings;
         sessionLoop =
             sessionScore != null &&
+            allowScoreLoop &&
             _scoreLoopEnabled &&
             scheduled?.taskId == null;
       }
@@ -1292,11 +1300,48 @@ class AudioController extends ChangeNotifier {
     RhythmScoreDocument document,
     RhythmScoreTrack track, {
     ScoreNotation notation = ScoreNotation.combined,
-  }) => readPlaybackScoreSource(
-    File(path),
-    track.notationTrackIndex ?? document.tracks.indexOf(track),
-    notation: notation,
-  );
+  }) async {
+    final file = File(path);
+    final index = track.notationTrackIndex ?? document.tracks.indexOf(track);
+    final prepared = await PreparedGuitarProScore.open(file);
+    return readPlaybackScoreSource(
+      file,
+      index,
+      notation: notation,
+      engraving: prepared?.engraving(index, notation, writtenTempo: false),
+    );
+  }
+
+  Future<({RhythmScore score, PlaybackScoreSource? notation})>
+  _loadPracticeScore(PracticeScoreSelection selection) async {
+    final file = selection.file;
+    final index = selection.trackIndex;
+    final mode = selection.notation;
+    final prepared = await PreparedGuitarProScore.open(file);
+    if (prepared != null) {
+      final track = await prepared.track(index);
+      return (
+        score: track.score,
+        notation: await readPlaybackScoreSource(
+          file,
+          index,
+          notation: mode,
+          engraving: prepared.engraving(index, mode, writtenTempo: false),
+        ),
+      );
+    }
+    final document = await _scoreLoaders.load(file);
+    final track = _practiceScoreTrack(document, selection);
+    return (
+      score: track.score,
+      notation: await _readTakeNotation(
+        file.path,
+        document,
+        track,
+        notation: mode,
+      ),
+    );
+  }
 
   Future<PlaybackScoreSource?> _recoverHistoryNotation(
     RecordingEntry history,
@@ -1316,17 +1361,11 @@ class AudioController extends ChangeNotifier {
       if (item == null) return null;
       final selection = await practiceLog.scoreSelection(project, item);
       if (selection == null) return null;
-      final document = await loadScore(selection.file.path);
-      final track = _practiceScoreTrack(document, selection);
-      if (jsonEncode(track.score.toJson()) != jsonEncode(score.toJson())) {
+      final loaded = await _loadPracticeScore(selection);
+      if (jsonEncode(loaded.score.toJson()) != jsonEncode(score.toJson())) {
         return null;
       }
-      return await _readTakeNotation(
-        selection.file.path,
-        document,
-        track,
-        notation: selection.notation,
-      );
+      return loaded.notation;
     } catch (_) {
       // The history snapshot remains usable when the current library is absent.
       return null;

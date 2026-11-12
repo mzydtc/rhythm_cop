@@ -1,3 +1,4 @@
+import 'dart:io';
 import 'dart:ui' show AppExitResponse;
 
 import 'package:flutter/material.dart';
@@ -11,6 +12,7 @@ import 'package:rhythm_cop/src/models/rhythm_score.dart';
 import 'package:rhythm_cop/src/models/subdivision.dart';
 import 'package:rhythm_cop/src/services/audio_backend.dart';
 import 'package:rhythm_cop/src/services/audio_controller.dart';
+import 'package:rhythm_cop/src/services/practice_log.dart';
 import 'package:rhythm_cop/src/ui/home_page.dart';
 import 'package:rhythm_cop/src/ui/rhythm_theme.dart';
 import 'package:rhythm_cop/src/ui/rhythm_number_field.dart';
@@ -22,6 +24,9 @@ class _TestImportController extends AudioController {
   _TestImportController(FakeAudioBackend backend) : super(backend: backend);
 
   @override
+  final practiceLog = _TestPracticeLog();
+
+  @override
   Future<void> pickAudioFile(
     Future<MetronomeSettings?> Function(MetronomeSettings) configure,
   ) async {
@@ -30,6 +35,31 @@ class _TestImportController extends AudioController {
       await importAudio('recording.wav', settings: settings);
     }
   }
+}
+
+class _TestPracticeLog extends PracticeLog {
+  _TestPracticeLog() : super(Directory.systemTemp);
+
+  @override
+  Future<PracticeScoreSelection?> scoreSelection(
+    PracticeProject project,
+    PracticeItem? item,
+  ) async => null;
+
+  @override
+  Future<List<File>> scorePages(
+    PracticeProject project,
+    PracticeItem? item,
+  ) async => [];
+
+  @override
+  Future<List<File>> notationScores(
+    PracticeProject project,
+    PracticeItem? item,
+  ) async => [];
+
+  @override
+  Future<void> record(PracticeProject project, PracticeSession session) async {}
 }
 
 void main() {
@@ -115,6 +145,10 @@ void main() {
     tester,
   ) async {
     await openHome(tester, devices: ['WASAPI: ${'Long device name ' * 12}']);
+    expect(controller.practiceProject?.isQuickStart, isTrue);
+    expect(controller.isCapturing.value, isFalse);
+    expect(find.byKey(const Key('wave-canvas')), findsOneWidget);
+    expect(find.text('上传谱面'), findsNothing);
     expect(find.byKey(const ValueKey('workspace-logo')), findsOneWidget);
     expect(find.text('Rhythm Cop'), findsNothing);
     expect(find.text('实时练习'), findsNothing);
@@ -491,9 +525,16 @@ void main() {
     tester,
   ) async {
     await openHome(tester);
-    await tester.tap(find.text('开始练习'));
+    final record = find.byKey(const Key('timeline-record'));
+    expect(find.byTooltip('开始练习'), findsOneWidget);
+    expect(
+      tester.getSize(find.byTooltip('播放')),
+      tester.getSize(find.byTooltip('回到开头')),
+    );
+    await tester.tap(record);
     await tester.pump();
     expect(find.text('停止录制'), findsOneWidget);
+    expect(find.byTooltip('停止录制'), findsOneWidget);
     expect(find.text('重置'), findsNothing);
     expect(find.text('保存'), findsNothing);
     final indicator = find.byKey(const ValueKey('beat-indicator'));
@@ -550,14 +591,18 @@ void main() {
     );
     await tester.tap(reset);
     await tester.pumpAndSettle();
-    expect(find.text('保留当前未保存片段？'), findsOneWidget);
+    expect(find.text('丢弃当前未保存片段？'), findsOneWidget);
+    expect(
+      find.descendant(of: find.byType(ShadDialog), matching: save),
+      findsNothing,
+    );
     await tester.tap(find.text('取消'));
     await tester.pumpAndSettle();
     expect(controller.hasTake, isTrue);
 
     await tester.tap(reset);
     await tester.pumpAndSettle();
-    await tester.tap(find.text('丢弃'));
+    await tester.tap(find.text('确认'));
     await tester.pumpAndSettle();
     expect(controller.hasTake, isFalse);
     expect(controller.waveform.binCount, 0);
@@ -566,16 +611,50 @@ void main() {
   });
 
   testWidgets(
+    'switches practice views during recording updates and after stopping',
+    (tester) async {
+      await openHome(tester);
+      await tester.tap(find.byKey(const Key('timeline-record')));
+      await tester.pump();
+      expect(find.byTooltip('同时显示'), findsNothing);
+      await tester.tap(find.byTooltip('谱面'));
+      for (var i = 0; i < 8; i++) {
+        backend.audioChunk.value = AudioChunk(
+          const [0],
+          1,
+          1000,
+          2400 + i * 40.0,
+        );
+        await tester.pump(const Duration(milliseconds: 40));
+        await tester.tap(find.byTooltip(i.isEven ? '波形' : '谱面'));
+      }
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+      expect(find.byKey(const Key('wave-canvas')), findsNothing);
+      await tester.runAsync(controller.stop);
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+      await tester.tap(find.byTooltip('波形'));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('wave-canvas')), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
     'loop practice opens a larger score with the recorded repetitions',
     (tester) async {
       await openHome(tester);
       final loop = find.byKey(const Key('score-loop-toggle'));
+      expect(loop, findsNothing);
+      expect(find.byTooltip('播放'), findsOneWidget);
+      expect(find.byTooltip('回到开头'), findsOneWidget);
+      await tester.tap(find.byTooltip('谱面'));
+      await tester.pumpAndSettle();
       expect(tester.widget<ShadToggle>(loop).value, isFalse);
       await tester.tap(loop);
       await tester.pump();
       expect(tester.widget<ShadToggle>(loop).value, isTrue);
-      await tester.tap(find.text('谱面'));
-      await tester.pumpAndSettle();
 
       await controller.start(
         score: RhythmScore(
@@ -585,6 +664,8 @@ void main() {
       );
       await tester.pump();
       expect(tester.widget<ShadToggle>(loop).enabled, isFalse);
+      expect(find.byTooltip('播放'), findsOneWidget);
+      expect(find.byTooltip('回到开头'), findsOneWidget);
       final score = find.byType(SessionScore);
       expect(tester.widget<SessionScore>(score).recording, isTrue);
       expect(

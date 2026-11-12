@@ -19,6 +19,7 @@ final class AlphaTabProcess {
     required String action,
     List<String> arguments = const [],
     int outputLimit = _maxScoreBytes,
+    Duration timeout = _timeout,
   }) async {
     if (await score.length() > _maxScoreBytes) {
       throw const FormatException('谱例文件过大。');
@@ -47,7 +48,7 @@ final class AlphaTabProcess {
         process.exitCode,
         _read(process.stdout, outputLimit),
         _read(process.stderr, 64 * 1024),
-      ], eagerError: true).timeout(_timeout);
+      ], eagerError: true).timeout(timeout);
       if (results[0] != 0) {
         final error = (results[2] as String).split('\n').first.trim();
         throw FormatException('无法$action${error.isEmpty ? '。' : '：$error'}');

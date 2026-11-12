@@ -48,13 +48,26 @@ class SessionScore extends StatefulWidget {
 class _SessionScoreState extends State<SessionScore> {
   static final _renderedScores = Expando<Future<_ScoreSheet>>();
   late final _rhythmSheet = _ScoreSheet.rhythm(widget.score, widget.settings);
+  late final _prepared = _preparedNotation();
   late final _notation = _notationForTake();
   List<OnsetEvent>? _onsets;
   final _marks = <double, OnsetEvent>{};
 
-  Future<_ScoreSheet>? _notationForTake() {
+  _ScoreSheet? _preparedNotation() {
     final source = widget.source;
     if (source == null) return null;
+    final rendered = const AlphaTabScoreRenderer().preparedPlayback(
+      source,
+      widget.score,
+    );
+    return rendered == null
+        ? null
+        : _ScoreSheet.engraved(rendered, widget.score.attacks.length);
+  }
+
+  Future<_ScoreSheet>? _notationForTake() {
+    final source = widget.source;
+    if (source == null || _prepared != null) return null;
     return _renderedScores[source.bytes] ??= _renderNotation(
       source,
       widget.score,
@@ -96,14 +109,12 @@ class _SessionScoreState extends State<SessionScore> {
     final target = _targetAt(time);
     return FutureBuilder<_ScoreSheet>(
       future: _notation,
+      initialData: _prepared,
       builder: (context, snapshot) {
-        if (snapshot.connectionState == ConnectionState.waiting &&
-            !snapshot.hasData) {
-          return const Center(child: Text('正在加载谱例…'));
-        }
+        final loading = snapshot.connectionState == ConnectionState.waiting;
         final sheet = snapshot.data ?? _rhythmSheet;
         if (sheet.pages.isEmpty) {
-          return const Center(child: Text('此谱例没有需要评分的音符'));
+          return Center(child: Text(loading ? '正在加载谱例…' : '此谱例没有需要评分的音符'));
         }
         final repeats = math.max(
           1,
@@ -135,6 +146,8 @@ class _SessionScoreState extends State<SessionScore> {
                           : '无法读取原谱',
                       child: const Text('原谱加载失败 · 节奏谱'),
                     )
+                  else if (loading)
+                    const Text('正在加载原谱…')
                   else if (snapshot.data == null)
                     const Text('节奏谱'),
                   if (sheet.unmapped > 0)
@@ -237,6 +250,7 @@ class _ScoreViewport extends StatefulWidget {
 class _ScoreViewportState extends State<_ScoreViewport> {
   final _scroll = ScrollController(keepScrollOffset: false);
   final _horizontal = ScrollController(keepScrollOffset: false);
+  double? _recordedWidth;
   ({int item, double system, double width, double viewport, bool recording})?
   _followed;
 
@@ -261,11 +275,13 @@ class _ScoreViewportState extends State<_ScoreViewport> {
           : cursorRepeat * pageCount + cursor.page;
       final current = math.max(widget.currentTarget, 0);
       final currentRepeat = count == 0 ? 0 : current ~/ count;
-      final width = widget.scale != null
+      final fittedWidth = widget.scale != null
           ? sheet.pages.first.width * widget.scale!
           : widget.expanded
           ? constraints.maxWidth
           : sheet.recordingWidth(constraints.biggest);
+      if (widget.recording && fittedWidth > 0) _recordedWidth ??= fittedWidth;
+      final width = _recordedWidth ?? fittedWidth;
       final heights = [
         for (final page in sheet.pages) page.height * width / page.width,
       ];

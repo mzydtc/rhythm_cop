@@ -521,15 +521,34 @@ class PracticeLog {
     PracticeProject project,
     PracticeItem? item,
     File source,
-  ) async {
+  ) => _importNotationScore(project, item, source);
+
+  /// Publishes the source and its prepared data together after preparation.
+  Future<File> addPreparedNotationScore(
+    PracticeProject project,
+    PracticeItem? item,
+    File source,
+    Future<void> Function(File staged, Directory prepared) prepare,
+  ) => _importNotationScore(project, item, source, prepare: prepare);
+
+  Future<File> _importNotationScore(
+    PracticeProject project,
+    PracticeItem? item,
+    File source, {
+    Future<void> Function(File staged, Directory prepared)? prepare,
+  }) async {
     final name = _name(source);
     if (!_isNotationFile(name)) throw FormatException('不支持的谱例文件：$name');
-    return _addNotationFile(
-      project,
-      item,
-      name,
-      (staged) => source.copy(staged.path),
-    );
+    return _addNotationFile(project, item, name, (staged) async {
+      final copy = await source.copy(staged.path);
+      if (prepare != null) {
+        final prepared = await Directory(
+          '${copy.parent.path}/prepared',
+        ).create();
+        await prepare(copy, prepared);
+      }
+      return copy;
+    });
   }
 
   /// Saves a new MusicXML score or replaces an owned score at its existing path.
@@ -594,8 +613,7 @@ class PracticeLog {
       );
       return File('${saved.path}/$name');
     } finally {
-      if (await stagedFile.exists()) await stagedFile.delete();
-      if (await staging.exists()) await staging.delete();
+      if (await staging.exists()) await staging.delete(recursive: true);
     }
   }
 

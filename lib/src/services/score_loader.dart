@@ -26,17 +26,22 @@ enum ScoreNotation {
       values.asNameMap()[name] ?? combined;
 }
 
+const maxScoreEngravingBytes = 64 * 1024 * 1024;
+
 typedef PlaybackScoreSource = ({
   String extension,
   int trackIndex,
   Uint8List bytes,
   ScoreNotation notation,
+  bool preparedEngraving,
+  Uint8List? engraving,
 });
 
 Future<PlaybackScoreSource?> readPlaybackScoreSource(
   File file,
   int trackIndex, {
   ScoreNotation notation = ScoreNotation.combined,
+  File? engraving,
 }) async {
   final extension = scoreFileExtension(file.path);
   if (!notationScoreExtensions.contains(extension)) return null;
@@ -50,7 +55,27 @@ Future<PlaybackScoreSource?> readPlaybackScoreSource(
       trackIndex: trackIndex,
       bytes: bytes,
       notation: notation,
+      preparedEngraving: engraving != null,
+      engraving: engraving == null
+          ? null
+          : await _readScoreEngraving(engraving),
     );
+  } on FileSystemException {
+    return null;
+  }
+}
+
+Future<Uint8List?> _readScoreEngraving(File file) async {
+  try {
+    final reader = await file.open();
+    try {
+      final length = await reader.length();
+      if (length <= 0 || length > maxScoreEngravingBytes) return null;
+      final bytes = await reader.read(length + 1);
+      return bytes.length == length ? bytes : null;
+    } finally {
+      await reader.close();
+    }
   } on FileSystemException {
     return null;
   }

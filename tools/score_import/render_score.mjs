@@ -1,7 +1,8 @@
-import { readFile, stat } from 'node:fs/promises';
+import { readFile, stat, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import * as alphaTab from '@coderline/alphatab';
-import { playbackProjection } from './guitar_pro.mjs';
+import { playbackProjection, scoreToMusicXml } from './guitar_pro.mjs';
 
 const pageWidth = 1600;
 const pageHeight = 2264;
@@ -9,6 +10,7 @@ const pageMargin = 32;
 const maxPages = 64;
 const maxScoreBytes = 32 * 1024 * 1024;
 const maxEncodedBytes = 40 * 1024 * 1024;
+const maxPreparedBytes = 512 * 1024 * 1024;
 const modes = new Set(['standard', 'tablature', 'combined']);
 
 let skiaSetup;
@@ -85,7 +87,7 @@ function playbackAnchors(renderer, barPages, projection, trackIndex) {
   return anchors;
 }
 
-function renderPages(score, trackIndex, settings, backend, playback) {
+function renderPages(score, trackIndex, settings, backend, playback, projection) {
   const renderer = new alphaTab.rendering.ScoreRenderer(settings);
   renderer.width = pageWidth;
   const layouts = [];
@@ -157,8 +159,9 @@ function renderPages(score, trackIndex, settings, backend, playback) {
     if (playback) {
       try {
         // Keep MIDI projection independent of the preview engraving.
-        const projection = playbackProjection(score, settings);
-        anchors = playbackAnchors(renderer, barPages, projection, trackIndex);
+        anchors = playbackAnchors(
+          renderer, barPages, projection ?? playbackProjection(score, settings), trackIndex,
+        );
       } catch {
         // Engraving is still usable when the importer cannot project playback.
         anchors = [];
@@ -170,19 +173,22 @@ function renderPages(score, trackIndex, settings, backend, playback) {
   }
 }
 
-export async function renderScoreFile(file, trackIndex = 0, mode = 'combined', playback = false, usePracticeTempo = false) {
-  if (!modes.has(mode)) throw new Error('未知的谱面显示方式。');
+async function loadScore(file) {
   if ((await stat(file)).size > maxScoreBytes) throw new Error('谱例文件过大。');
   const settings = new alphaTab.Settings();
   settings.core.logLevel = alphaTab.LogLevel.None;
   const score = alphaTab.importer.ScoreLoader.loadScoreFromBytes(await readFile(file), settings);
-  const track = score.tracks[trackIndex];
-  if (!track) throw new Error('找不到要显示的轨道。');
   const tracks = score.tracks.map((track, index) => ({
     index,
     name: track.name || `Track ${index + 1}`,
     hasTab: track.staves.some(hasTab),
   }));
+  return { score, tracks, settings };
+}
+
+async function renderTrack({ score, tracks, settings }, trackIndex, mode, playback, usePracticeTempo, projection) {
+  const track = score.tracks[trackIndex];
+  if (!track) throw new Error('找不到要显示的轨道。');
   const actualMode = tracks[trackIndex].hasTab ? mode : 'standard';
   for (const staff of track.staves) {
     const stringed = hasTab(staff);
@@ -196,22 +202,59 @@ export async function renderScoreFile(file, trackIndex = 0, mode = 'combined', p
   }
 
   settings.core.engine = 'skia';
-  if (usePracticeTempo) settings.notation.elements.set(alphaTab.NotationElement.EffectTempo, false);
+  if (usePracticeTempo) {
+    settings.notation.elements.set(alphaTab.NotationElement.EffectTempo, false);
+  } else {
+    settings.notation.elements.delete(alphaTab.NotationElement.EffectTempo);
+  }
   settings.core.enableLazyLoading = true;
   settings.display.scale = 1.6;
   const backend = await skia();
-  const { pages, anchors } = renderPages(score, trackIndex, settings, backend, playback);
+  const { pages, anchors } = renderPages(score, trackIndex, settings, backend, playback, projection);
   return { title: score.title ?? '', tracks, pages, actualMode, anchors };
+}
+
+export async function renderScoreFile(file, trackIndex = 0, mode = 'combined', playback = false, usePracticeTempo = false) {
+  if (!modes.has(mode)) throw new Error('未知的谱面显示方式。');
+  return renderTrack(await loadScore(file), trackIndex, mode, playback, usePracticeTempo);
+}
+
+async function prepareScoreFile(file, directory) {
+  if (!directory || !(await stat(directory)).isDirectory()) throw new Error('请提供谱例准备目录。');
+  const loaded = await loadScore(file);
+  const { score, tracks, settings } = loaded;
+  const projection = playbackProjection(score, settings);
+  const musicXml = scoreToMusicXml(score, settings, projection);
+  let bytes = Buffer.byteLength(musicXml);
+  if (bytes > maxScoreBytes) throw new Error('谱例评分数据过大。');
+  await writeFile(join(directory, 'rhythm.xml'), musicXml, { flag: 'wx' });
+  for (const { index, hasTab } of tracks) {
+    for (const mode of hasTab ? modes : ['standard']) {
+      for (const usePracticeTempo of [true, false]) {
+        const engraving = await renderTrack(loaded, index, mode, usePracticeTempo, usePracticeTempo, projection);
+        const output = JSON.stringify(engraving);
+        bytes += Buffer.byteLength(output);
+        if (bytes > maxPreparedBytes) throw new Error('谱例预览过大，请选择较短的谱例。');
+        const suffix = usePracticeTempo ? '' : '-written';
+        await writeFile(join(directory, `track-${index}-${mode}${suffix}.json`), output, { flag: 'wx' });
+      }
+    }
+  }
+  return { tracks };
 }
 
 if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {
   try {
     const [, , file, trackIndex, mode, playback] = process.argv;
     if (!file) throw new Error('请提供谱例文件。');
-    const index = trackIndex === undefined ? 0 : Number(trackIndex);
-    if (!Number.isSafeInteger(index) || index < 0) throw new Error('轨道编号无效。');
-    const practice = playback === 'practice';
-    process.stdout.write(JSON.stringify(await renderScoreFile(file, index, mode, practice || playback === 'playback', practice || playback === 'practice-preview')));
+    if (trackIndex === 'prepare') {
+      process.stdout.write(JSON.stringify(await prepareScoreFile(file, mode)));
+    } else {
+      const index = trackIndex === undefined ? 0 : Number(trackIndex);
+      if (!Number.isSafeInteger(index) || index < 0) throw new Error('轨道编号无效。');
+      const practice = playback === 'practice';
+      process.stdout.write(JSON.stringify(await renderScoreFile(file, index, mode, practice || playback === 'playback', practice || playback === 'practice-preview')));
+    }
   } catch (error) {
     process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`);
     process.exitCode = 1;

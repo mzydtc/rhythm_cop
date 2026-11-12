@@ -302,8 +302,8 @@ export function playbackProjection(score, settings) {
 }
 
 /** Exports the rhythmic projection of an alphaTab score as MusicXML 4.0. */
-export function scoreToMusicXml(score, settings = new Settings()) {
-  const { measures, tracks } = playbackProjection(score, settings);
+export function scoreToMusicXml(score, settings = new Settings(), projection = playbackProjection(score, settings)) {
+  const { measures, tracks } = projection;
   const parts = [];
   const partNames = [];
   for (const [index, { track, attacks }] of tracks.entries()) {

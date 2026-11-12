@@ -34,6 +34,8 @@ class RecordingEntry {
 class RecordingHistory {
   RecordingHistory(this.root);
 
+  static const _engravingFileName = 'engraving.json';
+
   final Directory root;
 
   Future<List<RecordingEntry>> list() async {
@@ -102,6 +104,13 @@ class RecordingHistory {
           staging.uri.resolve('score.${notation.extension}'),
         ).writeAsBytes(notation.bytes, flush: true);
       }
+      if (notation?.engraving case final engraving?
+          when engraving.isNotEmpty &&
+              engraving.length <= maxScoreEngravingBytes) {
+        await File.fromUri(
+          staging.uri.resolve(_engravingFileName),
+        ).writeAsBytes(engraving, flush: true);
+      }
       await _write(staging, 'summary', {
         'recordedAt': recordedAt.toUtc().toIso8601String(),
         'durationMs': durationMs,
@@ -144,6 +153,7 @@ class RecordingHistory {
         'practiceStartMs': practiceStartMs,
         if (score != null) 'score': score.toJson(),
         if (loopScore) 'loopScore': true,
+        if (notation?.preparedEngraving == true) 'preparedEngraving': true,
         if (notation != null)
           'notation': [
             notation.extension,
@@ -217,6 +227,9 @@ class RecordingHistory {
         File.fromUri(entry.directory.uri.resolve('score.$extension')),
         trackIndex,
         notation: ScoreNotation.fromStoredName(options.firstOrNull),
+        engraving: data['preparedEngraving'] == true
+            ? File.fromUri(entry.directory.uri.resolve(_engravingFileName))
+            : null,
       );
     }
     return (

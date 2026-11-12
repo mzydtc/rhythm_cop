@@ -185,6 +185,60 @@ void main() {
   );
 
   test(
+    'publishes prepared notation only after the source and data are ready',
+    () async {
+      final root = await Directory.systemTemp.createTemp('rhythm-score-prep-');
+      addTearDown(() => root.delete(recursive: true));
+      final log = PracticeLog(Directory('${root.path}/library'));
+      final source = await File('${root.path}/练习.gp').writeAsBytes([1, 2]);
+      final saved = await log.addPreparedNotationScore(
+        quickStartProject,
+        quickStartItem,
+        source,
+        (staged, prepared) async {
+          expect(await staged.readAsBytes(), [1, 2]);
+          expect(
+            await log.notationScores(quickStartProject, quickStartItem),
+            isEmpty,
+          );
+          await File('${prepared.path}/score.json').writeAsString('{}');
+        },
+      );
+      await log.selectNotationScore(
+        quickStartProject,
+        quickStartItem,
+        file: saved,
+      );
+
+      await expectLater(
+        log.addPreparedNotationScore(
+          quickStartProject,
+          quickStartItem,
+          source,
+          (_, prepared) async {
+            await File('${prepared.path}/partial.json').writeAsString('{}');
+            throw const FormatException('preparation failed');
+          },
+        ),
+        throwsFormatException,
+      );
+
+      final reopened = PracticeLog(log.root);
+      final selection = await reopened.scoreSelection(
+        quickStartProject,
+        quickStartItem,
+      );
+      expect(selection?.file.absolute.uri, saved.absolute.uri);
+      expect(await saved.readAsBytes(), [1, 2]);
+      expect(
+        await File('${saved.parent.path}/prepared/score.json').readAsString(),
+        '{}',
+      );
+      expect(await saved.parent.parent.list().toList(), hasLength(1));
+    },
+  );
+
+  test(
     'moving items preserves plans, score files and scoped history',
     () async {
       final root = await Directory.systemTemp.createTemp('rhythm-move-item-');

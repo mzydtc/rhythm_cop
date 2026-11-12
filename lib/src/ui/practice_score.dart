@@ -4,6 +4,7 @@ import 'dart:math' as math;
 import 'dart:ui' as ui;
 
 import 'package:file_selector/file_selector.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -26,6 +27,7 @@ class PracticeScore extends StatefulWidget {
     this.showDropHint = false,
     this.onScaleChanged,
     this.practiceSettings,
+    this.recording,
     this.renderer = const AlphaTabScoreRenderer(),
   });
 
@@ -36,6 +38,7 @@ class PracticeScore extends StatefulWidget {
   final ScoreRenderer renderer;
   final ValueChanged<double>? onScaleChanged;
   final MetronomeSettings? practiceSettings;
+  final ValueListenable<bool>? recording;
 
   @override
   State<PracticeScore> createState() => PracticeScoreState();
@@ -67,6 +70,7 @@ class PracticeScoreState extends State<PracticeScore> {
   String? _error;
 
   bool get _hasContent => _source != null || _pages.isNotEmpty;
+  bool get _zoomLocked => widget.recording?.value ?? false;
 
   Future<void> _load() async {
     final log = widget.log;
@@ -227,7 +231,26 @@ class PracticeScoreState extends State<PracticeScore> {
   Future<void> _importFile(XFile input) async {
     final file = File(input.path);
     final extension = scoreFileExtension(_name(file));
-    if (notationScoreExtensions.contains(extension)) {
+    final renderer = widget.renderer;
+    if (guitarProScoreExtensions.contains(extension) &&
+        renderer is AlphaTabScoreRenderer) {
+      late final RenderedScore score;
+      final stored = await widget.log.addPreparedNotationScore(
+        widget.project,
+        widget.item,
+        file,
+        (source, directory) async {
+          score = await renderer.prepareGuitarPro(
+            source,
+            directory,
+            notation: _notation,
+          );
+        },
+      );
+      if (!mounted) return;
+      await _persist(stored, trackName: _trackName(score, 0));
+      _show(stored, score, 0);
+    } else if (notationScoreExtensions.contains(extension)) {
       final draft = await _editableDraft(file);
       final score = await widget.renderer.render(
         file,
@@ -381,7 +404,17 @@ class PracticeScoreState extends State<PracticeScore> {
   };
 
   @override
-  Widget build(BuildContext context) => Card(
+  Widget build(BuildContext context) {
+    final recording = widget.recording;
+    return recording == null
+        ? _buildCard()
+        : ValueListenableBuilder<bool>(
+            valueListenable: recording,
+            builder: (_, _, _) => _buildCard(),
+          );
+  }
+
+  Widget _buildCard() => Card(
     clipBehavior: Clip.antiAlias,
     child: FutureBuilder<void>(
       future: _loading,
@@ -542,17 +575,25 @@ class PracticeScoreState extends State<PracticeScore> {
     final viewTools = Wrap(
       alignment: WrapAlignment.end,
       children: [
-        _tool(Icons.zoom_out, '缩小谱面', () => _changeZoom(factor: 1 / 1.25)),
-        _tool(Icons.zoom_in, '放大谱面', () => _changeZoom(factor: 1.25)),
+        _tool(
+          Icons.zoom_out,
+          '缩小谱面',
+          _zoomLocked ? null : () => _changeZoom(factor: 1 / 1.25),
+        ),
+        _tool(
+          Icons.zoom_in,
+          '放大谱面',
+          _zoomLocked ? null : () => _changeZoom(factor: 1.25),
+        ),
         _tool(
           Icons.fit_screen_outlined,
           '适应整页',
-          () => _changeZoom(fit: _FitShortcut.page),
+          _zoomLocked ? null : () => _changeZoom(fit: _FitShortcut.page),
         ),
         _tool(
           Icons.width_full_outlined,
           '适应宽度',
-          () => _changeZoom(fit: _FitShortcut.width),
+          _zoomLocked ? null : () => _changeZoom(fit: _FitShortcut.width),
         ),
       ],
     );
@@ -594,6 +635,7 @@ class PracticeScoreState extends State<PracticeScore> {
   );
 
   void _changeZoom({double? factor, _FitShortcut? fit}) {
+    if (_zoomLocked) return;
     final layout = _layout;
     if (layout == null) return;
     final index = layout.anchorAt(_scrollOffset.dy).index;

@@ -155,7 +155,11 @@ class _Renderer implements ScoreRenderer {
   }
 }
 
-Widget _scorePage(_ScoreLog log, _Renderer renderer) => MaterialApp(
+Widget _scorePage(
+  _ScoreLog log,
+  _Renderer renderer, {
+  ValueNotifier<bool>? recording,
+}) => MaterialApp(
   home: Scaffold(
     body: PracticeScore(
       log: log,
@@ -163,6 +167,7 @@ Widget _scorePage(_ScoreLog log, _Renderer renderer) => MaterialApp(
       item: const PracticeItem('item', 'Item'),
       editable: true,
       renderer: renderer,
+      recording: recording,
     ),
   ),
 );
@@ -216,7 +221,9 @@ void main() {
 
       final log = _ScoreLog();
       final renderer = _Renderer();
-      await tester.pumpWidget(_scorePage(log, renderer));
+      final recording = ValueNotifier(false);
+      addTearDown(recording.dispose);
+      await tester.pumpWidget(_scorePage(log, renderer, recording: recording));
       await tester.pumpAndSettle();
       await tester.tap(find.byTooltip('添加谱例'));
       await tester.pumpAndSettle();
@@ -293,6 +300,24 @@ void main() {
       expectSecondPageInView();
 
       await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
+      recording.value = true;
+      await tester.pump();
+      expect(
+        find.byWidgetPredicate(
+          (widget) =>
+              widget is IconButton &&
+              widget.tooltip == '放大谱面' &&
+              widget.onPressed == null,
+        ),
+        findsOneWidget,
+      );
+      await scrollPreview(-120);
+      expect(
+        tester.getSize(secondPage).width,
+        closeTo(viewport.width * 1.25, .01),
+      );
+      recording.value = false;
+      await tester.pump();
       await scrollPreview(-120);
       expectSecondPageInView();
       expect(

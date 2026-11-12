@@ -76,6 +76,29 @@ void main() {
       );
       expect(partial.pages.single.bytes, score.pages.single.bytes);
       expect(partial.anchors, [anchor, null]);
+
+      final practice = await const AlphaTabScoreRenderer(
+        usePracticeTempo: true,
+      ).render(file);
+      final recorded = await const AlphaTabScoreRenderer().renderForPlayback(
+        source,
+        rhythm,
+        usePracticeTempo: true,
+      );
+      expect(recorded.pages, same(practice.pages));
+      expect(recorded.anchors.single, isNotNull);
+      expect(
+        const AlphaTabScoreRenderer().preparedPlayback(source, rhythm)?.pages,
+        same(practice.pages),
+      );
+      await file.writeAsString(
+        (await file.readAsString()).replaceFirst('Lead sheet', 'Revised sheet'),
+      );
+      final revised = (await readPlaybackScoreSource(file, 0))!;
+      expect(
+        const AlphaTabScoreRenderer().preparedPlayback(revised, rhythm),
+        isNull,
+      );
     },
     skip: rendererSkip,
   );

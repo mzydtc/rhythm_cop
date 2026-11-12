@@ -2,8 +2,11 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
+import 'package:flutter/foundation.dart' show compute, listEquals;
+
 import '../models/rhythm_score.dart';
 import 'alpha_tab_process.dart';
+import 'prepared_guitar_pro_score.dart';
 import 'score_loader.dart';
 
 export 'score_loader.dart' show ScoreNotation;
@@ -36,6 +39,7 @@ final class ScoreRenderPage {
 
 typedef ScoreRenderSystem = ({double top, double bottom});
 typedef ScoreRenderAnchor = ({int page, double x, double top, double bottom});
+typedef _LocatedAnchor = ({double position, ScoreRenderAnchor anchor});
 
 final class RenderedScore {
   const RenderedScore({
@@ -44,7 +48,16 @@ final class RenderedScore {
     required this.pages,
     required this.notation,
     this.anchors = const [],
-  });
+  }) : _locatedAnchors = const [];
+
+  const RenderedScore._engraving({
+    required this.title,
+    required this.tracks,
+    required this.pages,
+    required this.notation,
+    required List<_LocatedAnchor> locatedAnchors,
+  }) : anchors = const [],
+       _locatedAnchors = locatedAnchors;
 
   final String title;
   final List<ScoreRenderTrack> tracks;
@@ -53,6 +66,44 @@ final class RenderedScore {
 
   /// One entry per scoring target when rendered for playback.
   final List<ScoreRenderAnchor?> anchors;
+  final List<_LocatedAnchor> _locatedAnchors;
+
+  RenderedScore _forPlayback(RhythmScore score) {
+    const tolerance = 1e-7;
+    final matched = List<ScoreRenderAnchor?>.filled(score.attacks.length, null);
+    var attack = 0;
+    for (final (:position, :anchor) in _locatedAnchors) {
+      while (attack < score.attacks.length &&
+          score.attacks[attack].asDouble < position - tolerance) {
+        attack++;
+      }
+      if (attack == score.attacks.length) break;
+      if ((position - score.attacks[attack].asDouble).abs() <= tolerance) {
+        matched[attack++] = anchor;
+      }
+    }
+    return RenderedScore(
+      title: title,
+      tracks: tracks,
+      pages: pages,
+      notation: notation,
+      anchors: List.unmodifiable(matched),
+    );
+  }
+}
+
+class _PracticeEngraving {
+  _PracticeEngraving(this.source);
+
+  final PlaybackScoreSource source;
+  late final Future<RenderedScore> pending;
+  RenderedScore? ready;
+
+  bool matches(PlaybackScoreSource other) =>
+      source.trackIndex == other.trackIndex &&
+      source.notation == other.notation &&
+      source.extension == other.extension &&
+      listEquals(source.bytes, other.bytes);
 }
 
 abstract interface class ScoreRenderer {
@@ -74,17 +125,115 @@ final class AlphaTabScoreRenderer implements ScoreRenderer {
   final String? nodeExecutable;
   final File? helper;
   final bool usePracticeTempo;
+  static _PracticeEngraving? _recentPractice;
+  bool get _canShare => nodeExecutable == null && helper == null;
+
+  Future<RenderedScore> prepareGuitarPro(
+    File source,
+    Directory directory, {
+    required ScoreNotation notation,
+  }) async {
+    final prepared = await PreparedGuitarProScore.prepare(
+      source,
+      directory,
+      nodeExecutable: nodeExecutable,
+      helper: helper,
+    );
+    return _readPrepared(prepared, 0, notation);
+  }
 
   @override
   Future<RenderedScore> render(
     File file, {
     int trackIndex = 0,
     ScoreNotation notation = ScoreNotation.combined,
-  }) => _render(file, trackIndex, notation, usePracticeTempo: usePracticeTempo);
+  }) async {
+    final prepared = await PreparedGuitarProScore.open(file);
+    if (prepared != null) return _readPrepared(prepared, trackIndex, notation);
+    if (!usePracticeTempo) return _render(file, trackIndex, notation);
+    final source = await readPlaybackScoreSource(
+      file,
+      trackIndex,
+      notation: notation,
+    );
+    if (source == null) throw const FormatException('无法读取练习谱例。');
+    return _practiceEngraving(source);
+  }
+
+  RenderedScore? preparedPlayback(
+    PlaybackScoreSource source,
+    RhythmScore score,
+  ) {
+    if (source.preparedEngraving) return null;
+    final recent = _recentPractice;
+    if (!_canShare || recent == null || !recent.matches(source)) return null;
+    return recent.ready?._forPlayback(score);
+  }
+
+  Future<RenderedScore> _practiceEngraving(PlaybackScoreSource source) {
+    if (!_canShare) return _renderSnapshot(source, usePracticeTempo: true);
+    final recent = _recentPractice;
+    if (recent != null && recent.matches(source)) return recent.pending;
+    final entry = _PracticeEngraving(source);
+    _recentPractice = entry;
+    return entry.pending = _renderSnapshot(source, usePracticeTempo: true).then(
+      (score) => entry.ready = score,
+      onError: (Object error, StackTrace stack) {
+        if (identical(_recentPractice, entry)) _recentPractice = null;
+        Error.throwWithStackTrace(error, stack);
+      },
+    );
+  }
 
   Future<RenderedScore> renderForPlayback(
     PlaybackScoreSource source,
     RhythmScore score, {
+    bool usePracticeTempo = false,
+  }) async {
+    if (source.preparedEngraving) {
+      final bytes = source.engraving;
+      if (bytes == null) throw _missingEngraving;
+      final engraving = await compute(_decodeEngravingBytes, (
+        bytes,
+        source.trackIndex,
+      ));
+      return engraving._forPlayback(score);
+    }
+    final engraving = await (usePracticeTempo
+        ? _practiceEngraving(source)
+        : _renderSnapshot(source));
+    return engraving._forPlayback(score);
+  }
+
+  Future<RenderedScore> _readPrepared(
+    PreparedGuitarProScore prepared,
+    int trackIndex,
+    ScoreNotation notation,
+  ) => compute(_decodeSavedEngraving, (
+    prepared
+        .engraving(trackIndex, notation, writtenTempo: !usePracticeTempo)
+        .path,
+    trackIndex,
+  ));
+
+  static Future<RenderedScore> _decodeSavedEngraving(
+    (String, int) input,
+  ) async {
+    final (path, index) = input;
+    final file = File(path);
+    if (!await file.exists() || await file.length() > maxScoreEngravingBytes) {
+      throw _missingEngraving;
+    }
+    return _decodeEngraving((await file.readAsString(), index));
+  }
+
+  static const _missingEngraving = FormatException('找不到可用的谱面预览，请重新导入。');
+
+  static RenderedScore _decodeEngravingBytes((Uint8List, int) input) =>
+      _decodeEngraving((utf8.decode(input.$1), input.$2));
+
+  Future<RenderedScore> _renderSnapshot(
+    PlaybackScoreSource source, {
     bool usePracticeTempo = false,
   }) async {
     final directory = await Directory.systemTemp.createTemp('rhythm-score-');
@@ -97,7 +246,7 @@ final class AlphaTabScoreRenderer implements ScoreRenderer {
         file,
         source.trackIndex,
         source.notation,
-        score: score,
+        playback: true,
         usePracticeTempo: usePracticeTempo,
       );
     } finally {
@@ -110,7 +259,7 @@ final class AlphaTabScoreRenderer implements ScoreRenderer {
     File file,
     int trackIndex,
     ScoreNotation notation, {
-    RhythmScore? score,
+    bool playback = false,
     bool usePracticeTempo = false,
   }) async {
     final process = AlphaTabProcess(
@@ -124,11 +273,15 @@ final class AlphaTabScoreRenderer implements ScoreRenderer {
       arguments: [
         '$trackIndex',
         notation.name,
-        if (score != null) usePracticeTempo ? 'practice' : 'playback',
-        if (score == null && usePracticeTempo) 'practice-preview',
+        if (playback) usePracticeTempo ? 'practice' : 'playback',
       ],
-      outputLimit: 64 * 1024 * 1024,
+      outputLimit: maxScoreEngravingBytes,
     );
+    return compute(_decodeEngraving, (output, trackIndex));
+  }
+
+  static RenderedScore _decodeEngraving((String, int) result) {
+    final (output, trackIndex) = result;
     final decoded = jsonDecode(output);
     if (decoded case {
       'title': final String title,
@@ -144,29 +297,24 @@ final class AlphaTabScoreRenderer implements ScoreRenderer {
         final renderedPages = List<ScoreRenderPage>.unmodifiable(
           pages.map(_readPage),
         );
-        return RenderedScore(
+        return RenderedScore._engraving(
           title: scoreDisplayText(title),
           tracks: List.unmodifiable(renderedTracks),
           pages: renderedPages,
           notation: mode,
-          anchors: score == null
-              ? const []
-              : _readAnchors(decoded['anchors'], renderedPages, score),
+          locatedAnchors: _readAnchors(decoded['anchors'], renderedPages),
         );
       }
     }
     throw const FormatException('谱例渲染结果不完整。');
   }
 
-  static List<ScoreRenderAnchor?> _readAnchors(
+  static List<_LocatedAnchor> _readAnchors(
     Object? value,
     List<ScoreRenderPage> pages,
-    RhythmScore score,
   ) {
-    final anchors = List<ScoreRenderAnchor?>.filled(score.attacks.length, null);
+    final anchors = <_LocatedAnchor>[];
     if (value is List) {
-      const tolerance = 1e-7;
-      var attack = 0;
       for (final anchor in value) {
         if (anchor
             case {
@@ -184,20 +332,15 @@ final class AlphaTabScoreRenderer implements ScoreRenderer {
                 top >= 0 &&
                 top < bottom &&
                 bottom <= pages[page].height) {
-          while (attack < score.attacks.length &&
-              score.attacks[attack].asDouble < position - tolerance) {
-            attack++;
-          }
-          if (attack == score.attacks.length) break;
-          if ((position - score.attacks[attack].asDouble).abs() > tolerance) {
-            continue;
-          }
-          anchors[attack++] = (
-            page: page,
-            x: x.toDouble(),
-            top: top.toDouble(),
-            bottom: bottom.toDouble(),
-          );
+          anchors.add((
+            position: position.toDouble(),
+            anchor: (
+              page: page,
+              x: x.toDouble(),
+              top: top.toDouble(),
+              bottom: bottom.toDouble(),
+            ),
+          ));
         }
       }
     }
