@@ -4,6 +4,8 @@ mod analysis;
 mod file_audio;
 mod pcm_queue;
 mod transport;
+#[cfg(windows)]
+mod vst_effect;
 
 use once_cell::sync::Lazy;
 use rtaudio::{
@@ -40,6 +42,7 @@ struct Capture {
     buffer_frames: usize,
     status: Arc<AtomicU8>,
     error: Arc<Mutex<Option<String>>>,
+    effect_error: Option<String>,
     simulated_hits: Option<Arc<AtomicU32>>,
 }
 
@@ -49,6 +52,7 @@ const WAVEFORM_QUEUE_FULL: u8 = 2;
 const ANALYSIS_QUEUE_FULL: u8 = 4;
 const DEVICE_FAILED: u8 = 8;
 const BEAT_OUTPUT_GAP: u8 = 16;
+const EFFECT_FAILED: u8 = 32;
 
 struct SimulatedInput {
     hits: Arc<AtomicU32>,
@@ -97,12 +101,14 @@ fn input_discontinuity(stream_status: StreamStatus, first_frame: u64) -> bool {
 }
 
 fn reset_take_status(status: &AtomicU8) {
-    status.fetch_and(DEVICE_FAILED, Ordering::Relaxed);
+    status.fetch_and(DEVICE_FAILED | EFFECT_FAILED, Ordering::Relaxed);
 }
 
 impl Capture {
     fn read(&mut self, output: &mut [f32]) -> (u32, f64) {
-        let Some(pcm_queue::Packet::Samples { first_frame, len, .. }) = self.consumer.read(output)
+        let Some(pcm_queue::Packet::Samples {
+            first_frame, len, ..
+        }) = self.consumer.read(output)
         else {
             return (0, 0.0);
         };
@@ -132,6 +138,50 @@ static OUTPUT_CHANNEL: AtomicU32 = AtomicU32::new(0);
 static OUTPUT_DEVICE: AtomicU32 = AtomicU32::new(u32::MAX);
 static OUTPUT_COUNT: AtomicU32 = AtomicU32::new(2);
 
+#[cfg_attr(not(windows), allow(dead_code))]
+struct EffectConfig {
+    path: String,
+    state: Vec<u8>,
+}
+
+#[cfg(windows)]
+impl EffectConfig {
+    fn open(
+        &self,
+        rate: u32,
+        frames: usize,
+        offline: bool,
+    ) -> Result<vst_effect::VstEffect, String> {
+        let state = vst_effect::PluginState::decode(&self.state)?;
+        vst_effect::VstEffect::open(
+            std::path::Path::new(&self.path),
+            rate,
+            frames,
+            offline,
+            &state,
+        )
+    }
+}
+
+#[cfg(windows)]
+struct EditorSession {
+    request: u64,
+    editor: vst_effect::Editor,
+    destination: String,
+    reply: mpsc::Sender<Result<(), String>>,
+}
+
+#[cfg(windows)]
+impl EditorSession {
+    fn finish(self) {
+        let result = self.editor.finish().and_then(|state| {
+            std::fs::write(self.destination, state)
+                .map_err(|error| format!("无法写入插件参数：{error}"))
+        });
+        let _ = self.reply.send(result);
+    }
+}
+
 enum Command {
     OutputCaps(u32, u32, mpsc::Sender<Result<Vec<u32>, String>>),
     Describe(u32, mpsc::Sender<Result<Vec<u32>, String>>),
@@ -142,8 +192,29 @@ enum Command {
         sample_rate: u32,
         channels: u32,
         frames: u32,
+        effect: Option<EffectConfig>,
         reply: mpsc::Sender<Result<Capture, String>>,
     },
+    #[cfg(windows)]
+    ProbeEffect(EffectConfig, u32, usize, mpsc::Sender<Result<(), String>>),
+    #[cfg(windows)]
+    RenderEffect(
+        EffectConfig,
+        String,
+        String,
+        mpsc::Sender<Result<(), String>>,
+    ),
+    #[cfg(windows)]
+    EditEffect(
+        u64,
+        EffectConfig,
+        u32,
+        usize,
+        String,
+        mpsc::Sender<Result<(), String>>,
+    ),
+    #[cfg(windows)]
+    CloseEffectEditor(u64),
     Stop(mpsc::Sender<()>),
 }
 
@@ -242,7 +313,8 @@ impl AudioWorker {
         }
         // Keep the device visible with a specific error on stream open, but let
         // compatible hardware take priority when the app picks its first input.
-        self.devices.sort_by_key(|device| device.incompatible_asio_output);
+        self.devices
+            .sort_by_key(|device| device.incompatible_asio_output);
         let mut devices: Vec<_> = self
             .devices
             .iter()
@@ -333,6 +405,7 @@ impl AudioWorker {
         sample_rate: u32,
         channels: u32,
         frames: u32,
+        _effect: Option<EffectConfig>,
     ) -> Result<Capture, String> {
         self.stop();
         validate_parameters(sample_rate, channels, frames)?;
@@ -441,6 +514,21 @@ impl AudioWorker {
             self.backends[backend].host = Some(stream.close());
             return Err("声卡返回了无效的采样率或缓冲大小。".into());
         }
+        #[cfg(windows)]
+        let mut effect_error = None;
+        #[cfg(windows)]
+        let mut effect = _effect.and_then(|config| {
+            match config.open(actual_sample_rate, buffer_frames, false) {
+                Ok(effect) => Some(effect),
+                Err(error) => {
+                    effect_error = Some(format!("VST3 监听已旁通：{error}"));
+                    status.fetch_or(EFFECT_FAILED, Ordering::Relaxed);
+                    None
+                }
+            }
+        });
+        #[cfg(not(windows))]
+        let effect_error = None;
         let (mut producer, consumer) =
             pcm_queue::pcm_queue(actual_sample_rate as usize * 4, channels as usize);
         let callback_status = Arc::clone(&status);
@@ -483,7 +571,23 @@ impl AudioWorker {
                     if !take_input.is_empty() && !analyzer.push(take_input, first_frame, gap) {
                         callback_status.fetch_or(ANALYSIS_QUEUE_FULL, Ordering::Relaxed);
                     }
-                    mixer.process(input, output);
+                    #[cfg(windows)]
+                    let wet = if !input.is_empty() && mixer.monitors_input() {
+                        effect.as_mut().and_then(|effect| {
+                            match effect.process(input, channels as usize) {
+                                Ok(samples) => Some(samples),
+                                Err(()) => {
+                                    callback_status.fetch_or(EFFECT_FAILED, Ordering::Relaxed);
+                                    None
+                                }
+                            }
+                        })
+                    } else {
+                        None
+                    };
+                    #[cfg(not(windows))]
+                    let wet = None;
+                    mixer.process(input, output, wet);
                     if !take_input.is_empty()
                         && !producer.push(take_input, first_frame, gap)
                         && analyzer.is_active()
@@ -516,7 +620,9 @@ impl AudioWorker {
             if error.is_some() || Instant::now() >= deadline {
                 let detail = error.unwrap_or_else(|| "未收到音频回调".into());
                 self.backends[backend].host = Some(stream.close());
-                return Err(format!("声卡未就绪（{detail}）。请检查输入和输出设备后重试。"));
+                return Err(format!(
+                    "声卡未就绪（{detail}）。请检查输入和输出设备后重试。"
+                ));
             }
             std::thread::sleep(Duration::from_millis(5));
         }
@@ -529,6 +635,7 @@ impl AudioWorker {
             buffer_frames,
             status,
             error: stream_error,
+            effect_error,
             simulated_hits,
         })
     }
@@ -619,7 +726,34 @@ impl Client {
                 };
                 let mut worker = AudioWorker::new();
                 let _ = ready.send(Ok(()));
-                while let Ok(command) = receiver.recv() {
+                #[cfg(windows)]
+                let mut editor: Option<EditorSession> = None;
+                #[cfg(windows)]
+                let mut canceled_editor = None;
+                loop {
+                    #[cfg(windows)]
+                    if let Some(session) = &mut editor {
+                        match session.editor.pump() {
+                            Ok(true) => {}
+                            Ok(false) => editor.take().unwrap().finish(),
+                            Err(error) => {
+                                let _ = editor.take().unwrap().reply.send(Err(error));
+                            }
+                        }
+                    }
+                    #[cfg(windows)]
+                    let command = if editor.is_some() {
+                        match receiver.recv_timeout(Duration::from_millis(12)) {
+                            Ok(command) => Ok(command),
+                            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                        }
+                    } else {
+                        receiver.recv()
+                    };
+                    #[cfg(not(windows))]
+                    let command = receiver.recv();
+                    let Ok(command) = command else { break };
                     match command {
                         Command::OutputCaps(input, output, reply) => {
                             let _ = reply.send(worker.output_caps(input, output));
@@ -638,9 +772,64 @@ impl Client {
                             sample_rate,
                             channels,
                             frames,
+                            effect,
                             reply,
                         } => {
-                            let _ = reply.send(worker.start(id, sample_rate, channels, frames));
+                            let _ =
+                                reply.send(worker.start(id, sample_rate, channels, frames, effect));
+                        }
+                        #[cfg(windows)]
+                        Command::ProbeEffect(config, rate, frames, reply) => {
+                            let _ = reply.send(config.open(rate, frames, false).map(drop));
+                        }
+                        #[cfg(windows)]
+                        Command::RenderEffect(config, source, destination, reply) => {
+                            let _ =
+                                reply.send(file_audio::render_vst3(&config, &source, &destination));
+                        }
+                        #[cfg(windows)]
+                        Command::EditEffect(request, config, rate, frames, destination, reply) => {
+                            if canceled_editor.take() == Some(request) {
+                                let _ = reply.send(Err("插件窗口已关闭。".into()));
+                                continue;
+                            }
+                            if editor.is_some() {
+                                let _ = reply.send(Err("已有 VST3 插件窗口打开。".into()));
+                                continue;
+                            }
+                            let result =
+                                vst_effect::PluginState::decode(&config.state).and_then(|state| {
+                                    vst_effect::Editor::open(
+                                        std::path::Path::new(&config.path),
+                                        rate,
+                                        frames,
+                                        state,
+                                    )
+                                });
+                            match result {
+                                Ok(window) => {
+                                    editor = Some(EditorSession {
+                                        request,
+                                        editor: window,
+                                        destination,
+                                        reply,
+                                    })
+                                }
+                                Err(error) => {
+                                    let _ = reply.send(Err(error));
+                                }
+                            }
+                        }
+                        #[cfg(windows)]
+                        Command::CloseEffectEditor(request) => {
+                            if editor
+                                .as_ref()
+                                .is_some_and(|session| session.request == request)
+                            {
+                                editor.take().unwrap().finish();
+                            } else {
+                                canceled_editor = Some(request);
+                            }
                         }
                         Command::Stop(reply) => {
                             worker.stop();
@@ -702,6 +891,7 @@ impl Client {
         sample_rate: u32,
         channels: u32,
         frames: u32,
+        effect: Option<EffectConfig>,
         timeout: Duration,
     ) -> Result<(), String> {
         let (reply, result) = mpsc::channel();
@@ -710,6 +900,7 @@ impl Client {
             sample_rate,
             channels,
             frames,
+            effect,
             reply,
         })?;
         self.capture = None;
@@ -725,7 +916,9 @@ impl Client {
                 self.pending_stop = Some(stopped);
                 Err("声卡启动超时，请检查输入和输出设备后重试。".into())
             }
-            Err(mpsc::RecvTimeoutError::Disconnected) => Err("录音启动中断，音频线程已退出。".into()),
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                Err("录音启动中断，音频线程已退出。".into())
+            }
         }
     }
 
@@ -808,6 +1001,214 @@ pub extern "C" fn ac_start_capture(
     channels: u32,
     frames_per_buffer: u32,
 ) -> bool {
+    start_capture(device_id, sample_rate, channels, frames_per_buffer, None)
+}
+
+#[cfg(windows)]
+unsafe fn ffi_path<'a>(path: *const u8, len: usize) -> Result<&'a str, String> {
+    if path.is_null() || len == 0 {
+        return Err("路径为空。".into());
+    }
+    std::str::from_utf8(std::slice::from_raw_parts(path, len)).map_err(|e| e.to_string())
+}
+
+#[cfg(windows)]
+#[repr(C)]
+pub struct AcVst3Config {
+    path: *const u8,
+    path_len: usize,
+    state: *const u8,
+    state_len: usize,
+}
+
+#[cfg(windows)]
+impl AcVst3Config {
+    fn without_state(path: *const u8, path_len: usize) -> Self {
+        Self {
+            path,
+            path_len,
+            state: std::ptr::null(),
+            state_len: 0,
+        }
+    }
+}
+
+#[cfg(windows)]
+unsafe fn ffi_effect(config: *const AcVst3Config) -> Result<EffectConfig, String> {
+    let config = config.as_ref().ok_or("未指定 VST3 插件。")?;
+    let path = ffi_path(config.path, config.path_len)?.to_owned();
+    let state = match config.state_len {
+        0 => Vec::new(),
+        len if !config.state.is_null() && len <= vst_effect::MAX_STATE_BYTES => {
+            std::slice::from_raw_parts(config.state, len).to_vec()
+        }
+        _ => return Err("VST3 参数数据无效。".into()),
+    };
+    Ok(EffectConfig { path, state })
+}
+
+#[cfg(windows)]
+fn effect_result(result: Result<(), String>) -> bool {
+    match result {
+        Ok(()) => {
+            clear_error();
+            true
+        }
+        Err(error) => {
+            set_error(error);
+            false
+        }
+    }
+}
+
+#[cfg(windows)]
+fn run_effect_command(
+    command: impl FnOnce(mpsc::Sender<Result<(), String>>) -> Command,
+) -> Result<(), String> {
+    let (reply, result) = mpsc::channel();
+    lock(&CLIENT)
+        .as_mut()
+        .ok_or("音频内核尚未初始化。")?
+        .send(command(reply))?;
+    result
+        .recv()
+        .map_err(|_| "VST3 音频线程已退出。".to_owned())?
+}
+
+#[cfg(windows)]
+#[no_mangle]
+pub unsafe extern "C" fn ac_start_capture_vst3(
+    device_id: u32,
+    sample_rate: u32,
+    channels: u32,
+    frames: u32,
+    plugin: *const u8,
+    plugin_len: usize,
+) -> bool {
+    ac_start_capture_vst3_with_state(
+        device_id,
+        sample_rate,
+        channels,
+        frames,
+        &AcVst3Config::without_state(plugin, plugin_len),
+    )
+}
+
+#[cfg(windows)]
+#[no_mangle]
+pub unsafe extern "C" fn ac_start_capture_vst3_with_state(
+    device_id: u32,
+    sample_rate: u32,
+    channels: u32,
+    frames: u32,
+    plugin: *const AcVst3Config,
+) -> bool {
+    match ffi_effect(plugin) {
+        Ok(effect) => start_capture(device_id, sample_rate, channels, frames, Some(effect)),
+        Err(error) => effect_result(Err(error)),
+    }
+}
+
+#[cfg(windows)]
+#[no_mangle]
+pub unsafe extern "C" fn ac_probe_vst3(
+    plugin: *const u8,
+    plugin_len: usize,
+    rate: u32,
+    frames: u32,
+) -> bool {
+    ac_probe_vst3_with_state(
+        &AcVst3Config::without_state(plugin, plugin_len),
+        rate,
+        frames,
+    )
+}
+
+#[cfg(windows)]
+#[no_mangle]
+pub unsafe extern "C" fn ac_probe_vst3_with_state(
+    plugin: *const AcVst3Config,
+    rate: u32,
+    frames: u32,
+) -> bool {
+    effect_result((|| {
+        validate_parameters(rate, 1, frames)?;
+        let effect = ffi_effect(plugin)?;
+        run_effect_command(|reply| Command::ProbeEffect(effect, rate, frames as usize, reply))
+    })())
+}
+
+#[cfg(windows)]
+#[no_mangle]
+pub unsafe extern "C" fn ac_render_vst3(
+    plugin: *const u8,
+    plugin_len: usize,
+    source: *const u8,
+    source_len: usize,
+    destination: *const u8,
+    destination_len: usize,
+) -> bool {
+    ac_render_vst3_with_state(
+        &AcVst3Config::without_state(plugin, plugin_len),
+        source,
+        source_len,
+        destination,
+        destination_len,
+    )
+}
+
+#[cfg(windows)]
+#[no_mangle]
+pub unsafe extern "C" fn ac_render_vst3_with_state(
+    plugin: *const AcVst3Config,
+    source: *const u8,
+    source_len: usize,
+    destination: *const u8,
+    destination_len: usize,
+) -> bool {
+    effect_result((|| {
+        let effect = ffi_effect(plugin)?;
+        let source = ffi_path(source, source_len)?.to_owned();
+        let destination = ffi_path(destination, destination_len)?.to_owned();
+        run_effect_command(|reply| Command::RenderEffect(effect, source, destination, reply))
+    })())
+}
+
+#[cfg(windows)]
+#[no_mangle]
+pub unsafe extern "C" fn ac_edit_vst3(
+    request: u64,
+    plugin: *const AcVst3Config,
+    rate: u32,
+    frames: u32,
+    destination: *const u8,
+    destination_len: usize,
+) -> bool {
+    effect_result((|| {
+        validate_parameters(rate, 1, frames)?;
+        let effect = ffi_effect(plugin)?;
+        let destination = ffi_path(destination, destination_len)?.to_owned();
+        run_effect_command(|reply| {
+            Command::EditEffect(request, effect, rate, frames as usize, destination, reply)
+        })
+    })())
+}
+
+#[cfg(windows)]
+#[no_mangle]
+pub extern "C" fn ac_close_vst3_editor(request: u64) {
+    if let Some(client) = lock(&CLIENT).as_ref() {
+        let _ = client.commands.send(Command::CloseEffectEditor(request));
+    }
+}
+
+fn start_capture(
+    device_id: u32,
+    sample_rate: u32,
+    channels: u32,
+    frames_per_buffer: u32,
+    effect: Option<EffectConfig>,
+) -> bool {
     if let Err(error) = validate_parameters(sample_rate, channels, frames_per_buffer) {
         ac_stop_capture();
         set_error(error);
@@ -823,6 +1224,7 @@ pub extern "C" fn ac_start_capture(
         sample_rate,
         channels,
         frames_per_buffer,
+        effect,
         Duration::from_secs(4),
     ) {
         set_error(error);
@@ -888,6 +1290,13 @@ pub extern "C" fn ac_capture_status() -> u32 {
         if let Some(error) = lock(&capture.error).clone() {
             set_error(error);
         }
+    } else if status & EFFECT_FAILED != 0 {
+        set_error(
+            capture
+                .effect_error
+                .as_deref()
+                .unwrap_or("VST3 处理失败，监听已恢复干声。"),
+        );
     }
     u32::from(status)
 }
@@ -951,14 +1360,16 @@ mod tests {
             outputs: Vec::new(),
         };
         assert!(client
-            .start(1, 48000, 1, 512, Duration::ZERO)
+            .start(1, 48000, 1, 512, None, Duration::ZERO)
             .unwrap_err()
             .contains("启动超时"));
         assert!(matches!(worker.try_recv(), Ok(Command::Start { .. })));
         let Command::Stop(reply) = worker.try_recv().unwrap() else {
             panic!("expected cleanup after startup timeout");
         };
-        assert!(client.start(1, 48000, 1, 512, Duration::ZERO).is_err());
+        assert!(client
+            .start(1, 48000, 1, 512, None, Duration::ZERO)
+            .is_err());
         assert!(matches!(worker.try_recv(), Err(mpsc::TryRecvError::Empty)));
         reply.send(()).unwrap();
         let (refresh, _) = mpsc::channel();
@@ -1034,6 +1445,7 @@ mod tests {
             sample_rate: 8000,
             buffer_frames: 512,
             status: Arc::new(AtomicU8::new(0)),
+            effect_error: None,
             error: Arc::new(Mutex::new(None)),
             simulated_hits: None,
         };

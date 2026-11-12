@@ -30,6 +30,7 @@ enum LiveAudioIssueKind {
   recordingFailed,
   detectionIncomplete,
   deviceFailed,
+  effectBypassed,
 }
 
 class LiveAudioIssue {

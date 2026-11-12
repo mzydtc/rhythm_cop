@@ -11,6 +11,7 @@ import '../models/metronome_settings.dart';
 import '../models/metronome_training.dart';
 import '../models/subdivision.dart';
 import '../services/audio_controller.dart';
+import '../services/vst3_library.dart';
 import 'rhythm_theme.dart';
 import 'rhythm_number_field.dart';
 import 'rhythm_select.dart';
@@ -91,6 +92,7 @@ class AudioStatusBar extends StatelessWidget {
     var applying = false;
     var gateEnabled = c.detectionGateEnabled;
     var gateDb = c.detectionGateDb;
+    Future<List<String>>? systemPlugins;
     final calibrate = await showRhythmDialog<bool>(
       context: context,
       builder: (context) {
@@ -109,17 +111,34 @@ class AudioStatusBar extends StatelessWidget {
                 }
               }
 
-              const names = ['声卡', '时序', '监听', '检测门限'];
-              const keys = [
+              final names = [
+                '声卡',
+                '时序',
+                '监听',
+                '检测门限',
+                if (c.supportsVst3) 'VST3',
+              ];
+              final keys = [
                 'audio-device',
                 'timing-settings',
                 'audio-monitor',
                 'detection-gate-settings',
+                if (c.supportsVst3) 'vst3-settings',
               ];
               final fields = switch (tab) {
                 0 => _deviceControls(apply),
                 1 => timing,
                 2 => _monitorControls(apply),
+                4 => _vst3Controls(
+                  context,
+                  apply,
+                  systemPlugins!,
+                  () => update(
+                    () => systemPlugins = scanVst3Directories(
+                      systemVst3Directories(),
+                    ),
+                  ),
+                ),
                 _ => <Widget>[
                   ShadSwitch(
                     label: const Text('启用检测门限'),
@@ -189,7 +208,15 @@ class AudioStatusBar extends StatelessWidget {
                                     mainAxisAlignment: MainAxisAlignment.start,
                                     onPressed: applying
                                         ? null
-                                        : () => update(() => tab = i),
+                                        : () => update(() {
+                                            tab = i;
+                                            if (i == 4) {
+                                              systemPlugins ??=
+                                                  scanVst3Directories(
+                                                    systemVst3Directories(),
+                                                  );
+                                            }
+                                          }),
                                     child: Text(name),
                                   ),
                                 ),
@@ -203,7 +230,7 @@ class AudioStatusBar extends StatelessWidget {
                           absorbing:
                               applying ||
                               c.settingsLocked ||
-                              (tab == 0 && c.deviceLocked),
+                              ((tab == 0 || tab == 4) && c.deviceLocked),
                           child: SingleChildScrollView(
                             key: ValueKey(tab),
                             child: DefaultTextStyle.merge(
@@ -235,6 +262,120 @@ class AudioStatusBar extends StatelessWidget {
       },
     );
     if (calibrate == true && context.mounted) onCalibrate();
+  }
+
+  List<Widget> _vst3Controls(
+    BuildContext context,
+    _ApplySetting apply,
+    Future<List<String>> systemPlugins,
+    VoidCallback refreshPlugins,
+  ) {
+    final c = controller;
+    final path = c.vst3Path;
+    return [
+      Row(
+        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+        children: [
+          Text('系统目录中的插件', style: _labelStyle),
+          ShadButton.ghost(
+            size: ShadButtonSize.sm,
+            onPressed: refreshPlugins,
+            child: const Text('刷新'),
+          ),
+        ],
+      ),
+      FutureBuilder(
+        future: systemPlugins,
+        builder: (context, snapshot) {
+          if (snapshot.connectionState != ConnectionState.done) {
+            return const Text('正在扫描 VST3 插件…');
+          }
+          final plugins = snapshot.data ?? const <String>[];
+          if (plugins.isEmpty) return const Text('系统目录中未找到 VST3 插件');
+          final names = <String, int>{};
+          for (final plugin in plugins) {
+            names.update(
+              vst3Name(plugin).toLowerCase(),
+              (n) => n + 1,
+              ifAbsent: () => 1,
+            );
+          }
+          String label(String plugin) {
+            final name = vst3Name(plugin);
+            return names[name.toLowerCase()] == 1 ? name : plugin;
+          }
+
+          return ShadSelect<String>(
+            key: ValueKey((path, c.vst3Error)),
+            initialValue: plugins
+                .where((plugin) => plugin.toLowerCase() == path?.toLowerCase())
+                .firstOrNull,
+            placeholder: const Text('选择已安装的插件'),
+            selectedOptionBuilder: (_, plugin) =>
+                Text(label(plugin), overflow: TextOverflow.ellipsis),
+            options: [
+              for (final plugin in plugins)
+                ShadOption(
+                  value: plugin,
+                  child: Text(label(plugin), overflow: TextOverflow.ellipsis),
+                ),
+            ],
+            onChanged: (plugin) {
+              if (plugin != null) {
+                apply(() => c.configureVst3(path: plugin, enabled: true));
+              }
+            },
+          );
+        },
+      ),
+      const SizedBox(height: 12),
+      ShadSwitch(
+        label: const Text('启用 VST3 效果'),
+        enabled: path != null,
+        value: c.vst3Enabled,
+        onChanged: path == null
+            ? null
+            : (enabled) =>
+                  apply(() => c.configureVst3(path: path, enabled: enabled)),
+      ),
+      const SizedBox(height: 12),
+      if (path != null) SelectableText(path) else const Text('尚未选择插件'),
+      const SizedBox(height: 8),
+      Wrap(
+        spacing: 8,
+        runSpacing: 8,
+        children: [
+          if (path != null)
+            ShadButton(
+              onPressed: () => apply(c.openVst3Editor),
+              child: const Text('打开插件界面'),
+            ),
+          ShadButton.secondary(
+            onPressed: () => apply(() => c.pickVst3(bundle: false)),
+            child: const Text('选择文件'),
+          ),
+          ShadButton.secondary(
+            onPressed: () => apply(() => c.pickVst3(bundle: true)),
+            child: const Text('选择文件夹'),
+          ),
+          if (path != null)
+            ShadButton.ghost(
+              onPressed: () =>
+                  apply(() => c.configureVst3(path: null, enabled: false)),
+              child: const Text('移除'),
+            ),
+        ],
+      ),
+      const SizedBox(height: 12),
+      const Text('关闭插件窗口后自动保存参数。启用后，监听、回放和保存的 WAV 使用这套参数。'),
+      if (c.vst3Error case final String error) ...[
+        const SizedBox(height: 8),
+        Text(
+          error,
+          style: TextStyle(color: Theme.of(context).colorScheme.error),
+        ),
+      ],
+    ];
   }
 
   List<Widget> _monitorControls(_ApplySetting apply) {

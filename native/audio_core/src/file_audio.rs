@@ -1,5 +1,6 @@
 use super::{clear_error, lock, set_error, AcAudioBuffer};
 use once_cell::sync::Lazy;
+use std::io::{Seek, SeekFrom, Write};
 use std::{fs::File, sync::Mutex};
 use symphonia::core::{
     audio::SampleBuffer,
@@ -224,6 +225,91 @@ pub(crate) fn decode_all(path: &str) -> Result<(Vec<f32>, u32, u32), String> {
     Ok((samples, rate, channels))
 }
 
+#[cfg(windows)]
+pub(crate) fn render_vst3(
+    config: &crate::EffectConfig,
+    source: &str,
+    destination: &str,
+) -> Result<(), String> {
+    use std::io::BufWriter;
+
+    const BLOCK_FRAMES: usize = 512;
+    let mut reader = FileAudio::open(source)?;
+    let mut effect = config.open(reader.rate, BLOCK_FRAMES, true)?;
+    let input_channels = reader.channels as usize;
+    let output_channels = effect.output_channels();
+    let latency = effect.latency();
+    if latency > reader.rate as usize * 60 {
+        return Err("插件报告的延迟超过 60 秒，无法渲染。".into());
+    }
+    let mut file = BufWriter::new(File::create(destination).map_err(|e| e.to_string())?);
+    file.write_all(&[0; 44]).map_err(|e| e.to_string())?;
+    let mut bytes = 0;
+    let mut skip = latency;
+    let mut render = |input: &[f32]| -> Result<(), String> {
+        let [left, right] = effect
+            .process(input, input_channels)
+            .map_err(|()| "VST3 渲染失败。")?;
+        let start = skip.min(left.len());
+        skip -= start;
+        bytes += ((left.len() - start) * output_channels * 4) as u64;
+        if bytes > u32::MAX as u64 - 36 {
+            return Err("WAV 超过 4 GB".into());
+        }
+        for (left, right) in left[start..].iter().zip(&right[start..]) {
+            file.write_all(&left.to_le_bytes())
+                .map_err(|e| e.to_string())?;
+            if output_channels == 2 {
+                file.write_all(&right.to_le_bytes())
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+        Ok(())
+    };
+    loop {
+        for block in reader.pending.chunks(BLOCK_FRAMES * input_channels) {
+            render(block)?;
+        }
+        if !reader.next_block()? {
+            break;
+        }
+    }
+    // Flush the reported latency so the rendered file keeps the dry timeline.
+    let silence = vec![0.0; BLOCK_FRAMES * input_channels];
+    let mut remaining = latency;
+    while remaining != 0 {
+        let frames = remaining.min(BLOCK_FRAMES);
+        render(&silence[..frames * input_channels])?;
+        remaining -= frames;
+    }
+    write_wav_header(&mut file, bytes, reader.rate, output_channels as u32)?;
+    file.flush().map_err(|e| e.to_string())?;
+    file.get_ref().sync_all().map_err(|e| e.to_string())
+}
+
+fn write_wav_header(
+    file: &mut (impl Seek + Write),
+    bytes: u64,
+    rate: u32,
+    channels: u32,
+) -> Result<(), String> {
+    let mut header = Vec::with_capacity(44);
+    header.extend_from_slice(b"RIFF");
+    header.extend_from_slice(&((bytes + 36) as u32).to_le_bytes());
+    header.extend_from_slice(b"WAVEfmt ");
+    header.extend_from_slice(&16u32.to_le_bytes());
+    header.extend_from_slice(&3u16.to_le_bytes());
+    header.extend_from_slice(&(channels as u16).to_le_bytes());
+    header.extend_from_slice(&rate.to_le_bytes());
+    header.extend_from_slice(&(rate * channels * 4).to_le_bytes());
+    header.extend_from_slice(&((channels * 4) as u16).to_le_bytes());
+    header.extend_from_slice(&32u16.to_le_bytes());
+    header.extend_from_slice(b"data");
+    header.extend_from_slice(&(bytes as u32).to_le_bytes());
+    file.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
+    file.write_all(&header).map_err(|e| e.to_string())
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn ac_export_wav(
     source: *const u8,
@@ -232,7 +318,6 @@ pub unsafe extern "C" fn ac_export_wav(
     destination_len: usize,
 ) -> bool {
     let result: Result<(), String> = (|| {
-        use std::io::Write;
         if source.is_null() || destination.is_null() {
             return Err("路径为空".into());
         }
@@ -258,22 +343,7 @@ pub unsafe extern "C" fn ac_export_wav(
                 break;
             }
         }
-        use std::io::{Seek, SeekFrom};
-        file.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
-        let mut header = Vec::new();
-        header.extend_from_slice(b"RIFF");
-        header.extend_from_slice(&((bytes + 36) as u32).to_le_bytes());
-        header.extend_from_slice(b"WAVEfmt ");
-        header.extend_from_slice(&16u32.to_le_bytes());
-        header.extend_from_slice(&3u16.to_le_bytes());
-        header.extend_from_slice(&(reader.channels as u16).to_le_bytes());
-        header.extend_from_slice(&reader.rate.to_le_bytes());
-        header.extend_from_slice(&(reader.rate * reader.channels * 4).to_le_bytes());
-        header.extend_from_slice(&((reader.channels * 4) as u16).to_le_bytes());
-        header.extend_from_slice(&32u16.to_le_bytes());
-        header.extend_from_slice(b"data");
-        header.extend_from_slice(&(bytes as u32).to_le_bytes());
-        file.write_all(&header).map_err(|e| e.to_string())?;
+        write_wav_header(&mut file, bytes, reader.rate, reader.channels)?;
         file.sync_all().map_err(|e| e.to_string())?;
         Ok(())
     })();

@@ -19,12 +19,13 @@ import 'audio_backend.dart';
 import 'calibration.dart';
 import 'guitar_pro_score_loader.dart';
 import 'musicxml_score_loader.dart';
-import 'native_bridge.dart' show NativeBridge;
+import 'native_bridge.dart' show NativeBridge, Vst3Configuration;
 import 'practice_log.dart';
 import 'recording_history.dart';
 import 'rhythm_analyzer.dart';
 import 'score_loader.dart';
 import 'session_backend.dart';
+import 'vst3_library.dart';
 import 'waveform_history.dart';
 
 enum SessionState {
@@ -100,6 +101,15 @@ class AudioController extends ChangeNotifier {
   final isBusy = ValueNotifier(false);
   final analysisComplete = ValueNotifier(false);
   final errorMessage = ValueNotifier<String?>(null);
+  bool get supportsVst3 => Platform.isWindows && _bridge is NativeBridge;
+  String? _vst3Path;
+  String? get vst3Path => _vst3Path;
+  bool _vst3Enabled = false;
+  bool get vst3Enabled => _vst3Enabled;
+  String? _vst3Error;
+  String? get vst3Error => _vst3Error;
+  final _vst3States = <String, Uint8List>{};
+  Future<void>? _vst3EditOperation;
   final metronomeOn = ValueNotifier(true);
   final metronome = ValueNotifier(
     const MetronomeSettings(
@@ -671,6 +681,124 @@ class AudioController extends ChangeNotifier {
       errorMessage.value = _messageFor(e);
     }
     _changed();
+  }
+
+  Future<void> pickVst3({required bool bundle}) async {
+    if (!supportsVst3 || _disposed || deviceLocked) return;
+    try {
+      String? initialDirectory;
+      for (final root in systemVst3Directories()) {
+        if (await root.exists()) {
+          initialDirectory = root.path;
+          break;
+        }
+      }
+      if (_disposed || deviceLocked) return;
+      final selected = bundle
+          ? await getDirectoryPath(initialDirectory: initialDirectory)
+          : (await openFile(
+              initialDirectory: initialDirectory,
+              acceptedTypeGroups: [
+                const XTypeGroup(label: 'VST3 插件', extensions: ['vst3']),
+              ],
+            ))?.path;
+      if (selected != null) {
+        await configureVst3(path: File(selected).absolute.path, enabled: true);
+      }
+    } catch (error) {
+      _vst3Error = _messageFor(error);
+      _changed();
+    }
+  }
+
+  Future<void> configureVst3({
+    required String? path,
+    required bool enabled,
+  }) async {
+    final bridge = _bridge;
+    if (!supportsVst3 || bridge is! NativeBridge || _disposed || deviceLocked) {
+      return;
+    }
+    final active = enabled && path != null ? _vst3Configuration(path) : null;
+    if (path == _vst3Path && enabled == _vst3Enabled) return;
+    isBusy.value = true;
+    _vst3Error = null;
+    try {
+      if (active != null) {
+        await bridge.probeVst3(active, sampleRate, bufferSize);
+      }
+      if (_disposed) return;
+      final reload = active?.path != bridge.vst3?.path;
+      if (reload) {
+        _stopStandaloneMetronome();
+        await bridge.closeEngine();
+        _playbackLoaded = false;
+      }
+      if (_disposed) return;
+      _vst3Path = path;
+      _vst3Enabled = active != null;
+      bridge.vst3 = active;
+      _queuePreferencesWrite();
+      if (reload && monitorOn) await _openEngine();
+    } catch (error) {
+      _vst3Error = _messageFor(error);
+    } finally {
+      if (!_disposed) {
+        isBusy.value = false;
+        _changed();
+      }
+    }
+  }
+
+  Vst3Configuration _vst3Configuration(String path) =>
+      (path: path, state: _vst3States[path.toLowerCase()]);
+
+  Future<void> openVst3Editor() async {
+    final bridge = _bridge;
+    final path = _vst3Path;
+    if (!supportsVst3 ||
+        bridge is! NativeBridge ||
+        path == null ||
+        _disposed ||
+        deviceLocked) {
+      return;
+    }
+    final operation = _editVst3(bridge, path);
+    _vst3EditOperation = operation;
+    try {
+      await operation;
+    } finally {
+      _vst3EditOperation = null;
+    }
+  }
+
+  Future<void> _editVst3(NativeBridge bridge, String path) async {
+    _vst3Error = null;
+    isBusy.value = true;
+    try {
+      final snapshot = await bridge.editVst3(
+        _vst3Configuration(path),
+        sampleRate,
+        bufferSize,
+      );
+      if (_disposed) return;
+      _vst3States[path.toLowerCase()] = snapshot;
+      _queuePreferencesWrite();
+      if (_vst3Enabled) {
+        _stopStandaloneMetronome();
+        _playbackLoaded = false;
+        bridge.vst3 = _vst3Configuration(path);
+        await bridge.closeEngine();
+        if (!_disposed && monitorOn) await _openEngine();
+      }
+    } catch (error) {
+      _vst3Error = _messageFor(error);
+    } finally {
+      if (!_disposed) {
+        isBusy.value = false;
+        _changed();
+      }
+    }
   }
 
   void setMonitorVolume(double value) {
@@ -1584,6 +1712,8 @@ class AudioController extends ChangeNotifier {
         scheduleMicrotask(() {
           if (!_disposed) unawaited(_recoverEngine());
         });
+      case LiveAudioIssueKind.effectBypassed:
+        _vst3Error = issue.message;
     }
     errorMessage.value = issue.message;
     _changed();
@@ -1778,9 +1908,8 @@ class AudioController extends ChangeNotifier {
           File(path).absolute.path.toLowerCase()) {
         throw const AudioBackendException('请选择其他文件名，不能覆盖当前片段的源文件。');
       }
-      // Native recordings are float WAV. Imported files are exported through
-      // the decoder separately by the native export command.
-      if (takeImported && !takePath!.toLowerCase().endsWith('.wav')) {
+      if (_vst3Enabled ||
+          (takeImported && !takePath!.toLowerCase().endsWith('.wav'))) {
         final bridge = _bridge;
         if (bridge is! NativeBridge) {
           throw const AudioBackendException('导出引擎不可用');
@@ -1955,6 +2084,23 @@ class AudioController extends ChangeNotifier {
       }
       final audio = data['audioConfiguration'];
       if (audio is Map<String, dynamic>) _savedAudioConfiguration = audio;
+      if (_bridge case final NativeBridge bridge when supportsVst3) {
+        if (data['vst3States'] case final Map<String, dynamic> states) {
+          for (final MapEntry(:key, :value) in states.entries) {
+            if (value is! String) continue;
+            try {
+              _vst3States[key] = base64Decode(value);
+            } on FormatException {
+              _vst3Error = '无法读取保存的 VST3 参数。';
+            }
+          }
+        }
+        if (data['vst3Path'] case final String path when path.isNotEmpty) {
+          _vst3Path = path;
+          _vst3Enabled = data['vst3Enabled'] == true;
+          bridge.vst3 = _vst3Enabled ? _vst3Configuration(path) : null;
+        }
+      }
 
       double? readNumber(String key, double min, double max) {
         final value = data[key];
@@ -2054,6 +2200,11 @@ class AudioController extends ChangeNotifier {
         'detectionGateEnabled': _detectionGateEnabled,
         'detectionGateDb': _detectionGateDb,
         'audioConfiguration': _savedAudioConfiguration,
+        'vst3Path': _vst3Path,
+        'vst3Enabled': _vst3Enabled,
+        'vst3States': _vst3States.map(
+          (path, state) => MapEntry(path, base64Encode(state)),
+        ),
         'bpm': settings.bpm,
         'subdivision': settings.subdivision.name,
         'toleranceMs': settings.toleranceMs,
@@ -2097,11 +2248,13 @@ class AudioController extends ChangeNotifier {
       e is AudioBackendException ? e.message : '音频操作失败：$e';
 
   Future<void> prepareExit() async {
+    await _finishVst3Editor();
     await _startOperation;
     if (isCapturing.value || isBusy.value) await stop();
   }
 
   Future<void> shutdown() async {
+    await _finishVst3Editor();
     await _startOperation;
     await _stopOperation;
     if (isCapturing.value) await stop();
@@ -2120,10 +2273,18 @@ class AudioController extends ChangeNotifier {
     }
   }
 
+  Future<void> _finishVst3Editor() async {
+    if (_vst3EditOperation case final Future<void> operation) {
+      if (_bridge case final NativeBridge bridge) bridge.closeVst3Editor();
+      await operation;
+    }
+  }
+
   @override
   void dispose() {
     if (_disposed) return;
     _disposed = true;
+    if (_bridge case final NativeBridge bridge) bridge.closeVst3Editor();
     _bridge.audioChunk.removeListener(_onAudioChunk);
     _analysisProgress?.removeListener(_onAnalyzedThrough);
     transport?.streamTimeMs.removeListener(_onClock);

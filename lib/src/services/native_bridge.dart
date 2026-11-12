@@ -15,6 +15,8 @@ import 'session_backend.dart';
 
 export 'audio_backend.dart' show AudioChunk;
 
+typedef Vst3Configuration = ({String path, Uint8List? state});
+
 class NativeBridge
     implements
         AudioBackend,
@@ -30,10 +32,46 @@ class NativeBridge
   static const _analysisGap = 4;
   static const _deviceFailure = 8;
   static const _beatOutputGap = 16;
+  static const _effectFailure = 32;
   final String? _libraryPath;
   String? _resolvedLibraryPath;
   String _initializationError = '音频引擎尚未初始化。';
   double? detectionGateDb;
+  Vst3Configuration? vst3;
+  static int _nextVst3EditorRequest = 0;
+  int? _vst3EditorRequest;
+
+  Future<void> probeVst3(Vst3Configuration config, int rate, int frames) async {
+    _ensureAvailable();
+    final library = _resolvedLibraryPath!;
+    await Isolate.run(() => _probeVst3(library, config, rate, frames));
+  }
+
+  Future<Uint8List> editVst3(
+    Vst3Configuration config,
+    int rate,
+    int frames,
+  ) async {
+    _ensureAvailable();
+    final library = _resolvedLibraryPath!;
+    final request = ++_nextVst3EditorRequest;
+    _vst3EditorRequest = request;
+    try {
+      return await Isolate.run(
+        () => _editVst3(library, request, config, rate, frames),
+      );
+    } finally {
+      _vst3EditorRequest = null;
+    }
+  }
+
+  void closeVst3Editor() {
+    if (_vst3EditorRequest case final int request) {
+      _lib!.lookupFunction<Void Function(Uint64), void Function(int)>(
+        'ac_close_vst3_editor',
+      )(request);
+    }
+  }
 
   void _applyDetectionGate() {
     final setGate = _lib!
@@ -340,8 +378,9 @@ class NativeBridge
       outputChannel,
       outputChannelCount,
     );
+    final effect = vst3;
     final config = await Isolate.run(
-      () => _startNativeEngine(library, id, rate, buffer, channels),
+      () => _startNativeEngine(library, id, rate, buffer, channels, effect),
     );
     sampleRate = config >> 32;
     _activeBufferFrames = config & 0xffffffff;
@@ -428,17 +467,6 @@ class NativeBridge
       _tempoTimelineInstalled = hasTimeline;
     } finally {
       if (changes.isNotEmpty) calloc.free(data);
-    }
-  }
-
-  int _withPath(String path, int Function(Pointer<Uint8>, int) call) {
-    final bytes = utf8.encode(path);
-    final ptr = calloc<Uint8>(bytes.length);
-    try {
-      ptr.asTypedList(bytes.length).setAll(0, bytes);
-      return call(ptr, bytes.length);
-    } finally {
-      calloc.free(ptr);
     }
   }
 
@@ -539,7 +567,7 @@ class NativeBridge
   void _beginLiveTake() {
     analyzedThroughMs.value = null;
     _liveTakeOpen = true;
-    _reportedCaptureStatus &= _deviceFailure;
+    _reportedCaptureStatus &= _deviceFailure | _effectFailure;
     _reportedPreviewFailure = false;
     _reportedRecordingFailure = false;
   }
@@ -572,9 +600,11 @@ class NativeBridge
       _position(8 + beat).toInt(),
   ];
   Future<void> exportWav(String source, String destination) async {
+    _ensureAvailable();
     final library = _resolvedLibraryPath!;
+    final effect = vst3;
     final error = await Isolate.run(
-      () => _fileOperation(library, source, destination),
+      () => _fileOperation(library, source, destination, effect),
     );
     if (error != null) throw AudioBackendException(error);
   }
@@ -582,7 +612,10 @@ class NativeBridge
   @override
   Future<void> loadPlayback(String path) async {
     final library = _resolvedLibraryPath!;
-    final error = await Isolate.run(() => _fileOperation(library, path, null));
+    final effect = vst3;
+    final error = await Isolate.run(
+      () => _fileOperation(library, path, null, effect),
+    );
     if (error != null) throw AudioBackendException(error);
   }
 
@@ -751,7 +784,9 @@ class NativeBridge
   void _pollLiveStatus() {
     final status = _captureStatus();
     final fresh = status & ~_reportedCaptureStatus;
-    final deviceError = fresh & _deviceFailure == 0 ? '' : _readNativeError();
+    final error = fresh & (_deviceFailure | _effectFailure) == 0
+        ? ''
+        : _readNativeError();
     _reportedCaptureStatus |= status;
     if (_liveTakeOpen) {
       if (fresh & _driverInputGap != 0) {
@@ -789,7 +824,14 @@ class NativeBridge
       _liveIssues.add(
         LiveAudioIssue(
           LiveAudioIssueKind.deviceFailed,
-          deviceError.isEmpty ? '声卡停止提供音频数据，请检查设备后重试。' : deviceError,
+          error.isEmpty ? '声卡停止提供音频数据，请检查设备后重试。' : error,
+        ),
+      );
+    } else if (fresh & _effectFailure != 0) {
+      _liveIssues.add(
+        LiveAudioIssue(
+          LiveAudioIssueKind.effectBypassed,
+          error.isEmpty ? 'VST3 处理失败，监听已恢复干声。' : error,
         ),
       );
     }
@@ -1040,6 +1082,7 @@ int _startNativeEngine(
   int rate,
   int buffer,
   (int, int, int, int) channels,
+  Vst3Configuration? effect,
 ) {
   final lib = DynamicLibrary.open(library);
   final streamConfig = lib.lookupFunction<Uint64 Function(), int Function()>(
@@ -1050,40 +1093,92 @@ int _startNativeEngine(
         Void Function(Uint32, Uint32, Uint32, Uint32),
         void Function(int, int, int, int)
       >('ac_configure');
-  final start = lib.lookupFunction<_AcStartCaptureC, _AcStartCapture>(
-    'ac_start_capture',
-  );
   configure(channels.$1, channels.$2, channels.$3, channels.$4);
-  if (start(device, rate, 1, buffer) != 0) return streamConfig();
+  final started = effect == null
+      ? lib.lookupFunction<_AcStartCaptureC, _AcStartCapture>(
+          'ac_start_capture',
+        )(device, rate, 1, buffer)
+      : _withVst3Config(effect, (config) {
+          final start = lib
+              .lookupFunction<
+                Uint8 Function(
+                  Uint32,
+                  Uint32,
+                  Uint32,
+                  Uint32,
+                  Pointer<_AcVst3Config>,
+                ),
+                int Function(int, int, int, int, Pointer<_AcVst3Config>)
+              >('ac_start_capture_vst3_with_state');
+          return start(device, rate, 1, buffer, config);
+        });
+  if (started != 0) return streamConfig();
   throw AudioBackendException('无法启动声卡：${_readLibraryError(lib)}');
 }
 
 // Each operation runs off the Flutter isolate. It touches no RtAudio object;
 // native playback hands decoded samples to the callback through its command queue.
-String? _fileOperation(String library, String source, String? destination) {
+String? _fileOperation(
+  String library,
+  String source,
+  String? destination,
+  Vst3Configuration? effect,
+) {
   final lib = DynamicLibrary.open(library);
-  int withPath(String path, int Function(Pointer<Uint8>, int) call) {
-    final bytes = utf8.encode(path);
-    final p = calloc<Uint8>(bytes.length);
+  int load(String path) => _withPath(
+    path,
+    lib.lookupFunction<Uint8 Function(Pointer<Uint8>, IntPtr), _AcOpenFile>(
+      'ac_play_load',
+    ),
+  );
+  if (effect != null) {
+    final base = destination == null
+        ? Directory.systemTemp
+        : File(destination).absolute.parent;
+    final staging = base.createTempSync('.rhythm-render-');
     try {
-      p.asTypedList(bytes.length).setAll(0, bytes);
-      return call(p, bytes.length);
+      final rendered = File.fromUri(staging.uri.resolve('rendered.wav'));
+      final render = lib
+          .lookupFunction<
+            Uint8 Function(
+              Pointer<_AcVst3Config>,
+              Pointer<Uint8>,
+              IntPtr,
+              Pointer<Uint8>,
+              IntPtr,
+            ),
+            int Function(
+              Pointer<_AcVst3Config>,
+              Pointer<Uint8>,
+              int,
+              Pointer<Uint8>,
+              int,
+            )
+          >('ac_render_vst3_with_state');
+      final result = _withVst3Config(
+        effect,
+        (config) => _withPath(
+          source,
+          (s, m) =>
+              _withPath(rendered.path, (d, k) => render(config, s, m, d, k)),
+        ),
+      );
+      if (result == 0) return _readLibraryError(lib);
+      if (destination == null) {
+        return load(rendered.path) != 0 ? null : _readLibraryError(lib);
+      }
+      rendered.renameSync(File(destination).absolute.path);
+      return null;
     } finally {
-      calloc.free(p);
+      staging.deleteSync(recursive: true);
     }
   }
 
   final result = destination == null
-      ? withPath(
+      ? load(source)
+      : _withPath(
           source,
-          lib.lookupFunction<
-            Uint8 Function(Pointer<Uint8>, IntPtr),
-            int Function(Pointer<Uint8>, int)
-          >('ac_play_load'),
-        )
-      : withPath(
-          source,
-          (s, n) => withPath(
+          (s, n) => _withPath(
             destination,
             (d, m) =>
                 lib.lookupFunction<
@@ -1099,4 +1194,103 @@ String? _fileOperation(String library, String source, String? destination) {
         );
   if (result != 0) return null;
   return _readLibraryError(lib);
+}
+
+void _probeVst3(
+  String library,
+  Vst3Configuration effect,
+  int rate,
+  int frames,
+) {
+  final lib = DynamicLibrary.open(library);
+  final probe = lib
+      .lookupFunction<
+        Uint8 Function(Pointer<_AcVst3Config>, Uint32, Uint32),
+        int Function(Pointer<_AcVst3Config>, int, int)
+      >('ac_probe_vst3_with_state');
+  if (_withVst3Config(effect, (config) => probe(config, rate, frames)) == 0) {
+    throw AudioBackendException(_readLibraryError(lib));
+  }
+}
+
+Uint8List _editVst3(
+  String library,
+  int request,
+  Vst3Configuration effect,
+  int rate,
+  int frames,
+) {
+  final lib = DynamicLibrary.open(library);
+  final edit = lib
+      .lookupFunction<
+        Uint8 Function(
+          Uint64,
+          Pointer<_AcVst3Config>,
+          Uint32,
+          Uint32,
+          Pointer<Uint8>,
+          IntPtr,
+        ),
+        int Function(int, Pointer<_AcVst3Config>, int, int, Pointer<Uint8>, int)
+      >('ac_edit_vst3');
+  final temporary = Directory.systemTemp.createTempSync('rhythm-vst3-');
+  try {
+    final file = File.fromUri(temporary.uri.resolve('state.bin'));
+    final success = _withVst3Config(
+      effect,
+      (config) => _withPath(
+        file.path,
+        (path, len) => edit(request, config, rate, frames, path, len),
+      ),
+    );
+    if (success == 0) throw AudioBackendException(_readLibraryError(lib));
+    return file.readAsBytesSync();
+  } finally {
+    temporary.deleteSync(recursive: true);
+  }
+}
+
+final class _AcVst3Config extends Struct {
+  external Pointer<Uint8> path;
+  @IntPtr()
+  external int pathLength;
+  external Pointer<Uint8> state;
+  @IntPtr()
+  external int stateLength;
+}
+
+T _withVst3Config<T>(
+  Vst3Configuration effect,
+  T Function(Pointer<_AcVst3Config>) call,
+) {
+  final config = calloc<_AcVst3Config>();
+  try {
+    return _withPath(
+      effect.path,
+      (path, pathLength) => _withBytes(effect.state, (state, stateLength) {
+        config.ref
+          ..path = path
+          ..pathLength = pathLength
+          ..state = state
+          ..stateLength = stateLength;
+        return call(config);
+      }),
+    );
+  } finally {
+    calloc.free(config);
+  }
+}
+
+T _withPath<T>(String path, T Function(Pointer<Uint8>, int) call) =>
+    _withBytes(utf8.encode(path), call);
+
+T _withBytes<T>(List<int>? bytes, T Function(Pointer<Uint8>, int) call) {
+  if (bytes == null || bytes.isEmpty) return call(nullptr, 0);
+  final ptr = calloc<Uint8>(bytes.length);
+  try {
+    ptr.asTypedList(bytes.length).setAll(0, bytes);
+    return call(ptr, bytes.length);
+  } finally {
+    calloc.free(ptr);
+  }
 }

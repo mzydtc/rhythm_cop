@@ -369,7 +369,12 @@ impl Mixer {
         Ok(self.frame)
     }
 
-    pub fn process(&mut self, input: &[f32], output: &mut [f32]) {
+    #[cfg(windows)]
+    pub fn monitors_input(&self) -> bool {
+        self.controls.monitor.load(Ordering::Relaxed) || self.preview_input
+    }
+
+    pub fn process(&mut self, input: &[f32], output: &mut [f32], wet: Option<[&[f32]; 2]>) {
         let record_input = self.take_input(input);
         if let Some(sink) = self.record.as_mut() {
             if !sink.failed.load(Ordering::Acquire)
@@ -467,8 +472,17 @@ impl Mixer {
                 0.0
             };
             for channel in 0..self.output_channels {
-                let dry = if monitor || self.preview_input {
-                    input[i * self.input_channels + channel.min(self.input_channels - 1)] * mg
+                let monitored = if monitor || self.preview_input {
+                    let sample = match wet {
+                        Some([left, right]) if self.output_channels == 1 => {
+                            left[i] * 0.5 + right[i] * 0.5
+                        }
+                        Some(channels) => channels[channel.min(1)][i],
+                        None => {
+                            input[i * self.input_channels + channel.min(self.input_channels - 1)]
+                        }
+                    };
+                    sample * mg
                 } else {
                     0.0
                 };
@@ -482,7 +496,7 @@ impl Mixer {
                     (2.., 1) => right_click_gain,
                     _ => 1.0,
                 };
-                let sample = (dry + play + pulse * pan_gain).clamp(-1.0, 1.0);
+                let sample = (monitored + play + pulse * pan_gain).clamp(-1.0, 1.0);
                 if i * self.output_channels + channel < output.len() {
                     output[i * self.output_channels + channel] = sample;
                 }
@@ -969,15 +983,15 @@ mod tests {
         mixer.controls.click_sound.store(2, Ordering::Relaxed);
         mixer.controls.click_divisions.store(2, Ordering::Relaxed);
         let mut output = [0f32; 32];
-        mixer.process(&[0.0; 16], &mut output);
+        mixer.process(&[0.0; 16], &mut output, None);
         assert!(output.chunks_exact(2).all(|sample| sample[0] == 0.0));
         assert_eq!(output[3], mixer.click_waves[2].1[1] * 0.25);
         mixer.frame = 14400;
-        mixer.process(&[0.0; 16], &mut output);
+        mixer.process(&[0.0; 16], &mut output, None);
         assert_eq!(output[3], mixer.click_waves[2].0[1] * (0.25 * 0.45));
         mixer.controls.click_divisions.store(1, Ordering::Relaxed);
         mixer.frame = 14400;
-        mixer.process(&[0.0; 16], &mut output);
+        mixer.process(&[0.0; 16], &mut output, None);
         assert_eq!(output, [0.0; 32]);
     }
 
@@ -1028,7 +1042,7 @@ mod tests {
             let mut longest = 0;
             let mut streak = 0;
             for beat in 0..512 {
-                mixer.process(&[0.0; 32], &mut output);
+                mixer.process(&[0.0; 32], &mut output, None);
                 let silent = output.iter().all(|&sample| sample == 0.0);
                 let reported = mixer.controls.silent_beat_number.load(Ordering::Relaxed);
                 assert_eq!(reported, if silent { beat + 1 } else { 0 });
@@ -1037,7 +1051,7 @@ mod tests {
                 if beat == 0 {
                     assert!(!silent);
                 }
-                mixer.process(&[0.0; 32], &mut output);
+                mixer.process(&[0.0; 32], &mut output, None);
                 assert_eq!(silent, output.iter().all(|&sample| sample == 0.0));
                 streak = if silent { streak + 1 } else { 0 };
                 longest = longest.max(streak);
@@ -1071,7 +1085,7 @@ mod tests {
         mixer.frame = 172790;
         assert_eq!(mixer.take_input(&[0.0; 32]).len(), 10);
         let mut output = [0.0; 32];
-        mixer.process(&[0.0; 32], &mut output);
+        mixer.process(&[0.0; 32], &mut output, None);
         assert_eq!(output, [0.0; 32]);
         assert!(mixer.take_input(&[0.0; 32]).is_empty());
     }
@@ -1122,8 +1136,24 @@ mod tests {
             .monitor_gain
             .store(0.5f32.to_bits(), Ordering::Relaxed);
         let mut output = [0f32; 8];
-        mixer.process(&[0.2, -0.4, 0.8, 0.0], &mut output);
+        mixer.process(&[0.2, -0.4, 0.8, 0.0], &mut output, None);
         assert_eq!(output, [0.1, 0.1, -0.2, -0.2, 0.4, 0.4, 0.0, 0.0]);
+
+        let path =
+            std::env::temp_dir().join(format!("rhythm-wet-monitor-{}.wav", std::process::id()));
+        let path_str = path.to_str().unwrap();
+        mixer.record = Some(RecordSink::new(path_str, 48000, 1).unwrap());
+        mixer.process(
+            &[0.8, -0.8],
+            &mut output[..4],
+            Some([&[0.2, -0.2], &[0.4, -0.4]]),
+        );
+        assert_eq!(&output[..4], &[0.1, 0.2, -0.1, -0.2]);
+        mixer.record.take().unwrap().finish().unwrap();
+        let recorded = crate::file_audio::decode_all(path_str);
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(recorded.unwrap(), (vec![0.8, -0.8], 48000, 1));
+
         mixer.controls.monitor.store(false, Ordering::Relaxed);
         mixer.playback = vec![0.3, 0.6, 0.9];
         mixer.playback_channels = 1;
@@ -1132,15 +1162,15 @@ mod tests {
             .playback_gain
             .store(1.0f32.to_bits(), Ordering::Relaxed);
         mixer.controls.playing.store(true, Ordering::Relaxed);
-        mixer.process(&[0.8; 2], &mut output[..4]);
+        mixer.process(&[0.8; 2], &mut output[..4], None);
         assert_eq!(&output[..4], &[0.3, 0.3, 0.6, 0.6]);
         assert_eq!(mixer.controls.position.load(Ordering::Relaxed), 2);
         mixer.controls.playing.store(false, Ordering::Relaxed);
-        mixer.process(&[0.8; 2], &mut output[..4]);
+        mixer.process(&[0.8; 2], &mut output[..4], None);
         assert_eq!(&output[..4], &[0.0; 4]);
         assert_eq!(mixer.controls.position.load(Ordering::Relaxed), 2);
         mixer.controls.playing.store(true, Ordering::Relaxed);
-        mixer.process(&[0.8; 2], &mut output[..4]);
+        mixer.process(&[0.8; 2], &mut output[..4], None);
         assert!(!mixer.controls.playing.load(Ordering::Relaxed));
         assert_eq!(mixer.controls.position.load(Ordering::Relaxed), 3);
     }
