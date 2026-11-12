@@ -1,0 +1,33 @@
+{
+  "videos": [
+    {
+      "file": "promo-45s-preview.mp4",
+      "width": 1080,
+      "height": 1920,
+      "duration_seconds": 45,
+      "fps": 30,
+      "bytes": 1119650,
+      "full_decode": "passed"
+    },
+    {
+      "file": "feature-demo-150s-preview.mp4",
+      "width": 1920,
+      "height": 1080,
+      "duration_seconds": 150,
+      "fps": 30,
+      "bytes": 4457229,
+      "full_decode": "passed"
+    }
+  ],
+  "html_links": {
+    "index.html": {
+      "checked": 33,
+      "missing": []
+    },
+    "production-guide.html": {
+      "checked": 13,
+      "missing": []
+    }
+  },
+  "ui_capture_count": 8
+}

@@ -1,0 +1,3 @@
+这些音频由 tools/promo/generate_assets.py 程序合成，未使用第三方歌曲、采样或真人声音。
+demo_before / demo_after 是预设节奏样例；不得作为练习效果、真人准确率对比或用户证言。
+promo_soundtrack 是节奏音效底轨，无口播。

@@ -1,0 +1,82 @@
+[
+  {
+    "start": 0,
+    "end": 12,
+    "title": "Rhythm Cop 功能演示",
+    "detail": "Windows 吉他节奏训练工具\n配置 → 检测 → 回放 → 计划",
+    "kind": "intro",
+    "ui": "home"
+  },
+  {
+    "start": 12,
+    "end": 28,
+    "title": "01 先统一判定条件",
+    "detail": "100 BPM · 4/4 · 四分音符\n判定精度 ±20 ms · 合成样例补偿 0 ms",
+    "kind": "settings",
+    "ui": "home"
+  },
+  {
+    "start": 28,
+    "end": 45,
+    "title": "02 导入一段不太稳的节奏",
+    "detail": "波形 → 导入音频 → 开始分析\n使用 demo_before.wav，无谱例自由练习",
+    "kind": "before",
+    "ui": "analysis"
+  },
+  {
+    "start": 45,
+    "end": 62,
+    "title": "03 找到偏早与偏晚",
+    "detail": "负偏差是偏早，正偏差是偏晚\n放大波形，观察音头与目标拍点",
+    "kind": "inspect",
+    "ui": "analysis"
+  },
+  {
+    "start": 62,
+    "end": 78,
+    "title": "04 再看一段准时样例",
+    "detail": "导入 demo_after.wav，保持相同参数\n两段均为预设合成音频，不是练习提升记录",
+    "kind": "after",
+    "ui": "practice"
+  },
+  {
+    "start": 78,
+    "end": 94,
+    "title": "05 停下来听，定位再看",
+    "detail": "播放 / 暂停 / 点击波形定位\n试听确认后，再保存音频",
+    "kind": "replay",
+    "ui": "analysis"
+  },
+  {
+    "start": 94,
+    "end": 111,
+    "title": "06 从谱例开始练习",
+    "detail": "条目详情 → 添加谱例 / 新建节奏\n结构化谱例检测击弦时机、漏弹与多弹",
+    "kind": "score",
+    "ui": "score"
+  },
+  {
+    "start": 111,
+    "end": 128,
+    "title": "07 把练习安排进计划",
+    "detail": "项目或条目 → 练习计划 → 进入练习\n练习后查看统计，决定下一次练什么",
+    "kind": "schedule",
+    "ui": "plan"
+  },
+  {
+    "start": 128,
+    "end": 142,
+    "title": "08 换上你的吉他",
+    "detail": "声卡 → 输入与输出 → 跟拍校准\n开始练习，一小节预备后进入评分",
+    "kind": "live",
+    "ui": "home"
+  },
+  {
+    "start": 142,
+    "end": 150,
+    "title": "现在，听见并看见你的节奏",
+    "detail": "准备真实吉他实录，即可替换本预览的静态镜头\nRhythm Cop · Windows",
+    "kind": "end",
+    "ui": null
+  }
+]

@@ -1,0 +1,272 @@
+{
+  "notice": "合成演示，非真人录音，非训练提升证据",
+  "sample_rate": 48000,
+  "duration_seconds": 16,
+  "settings": {
+    "bpm": 100,
+    "beats_per_bar": 4,
+    "beat_unit": 4,
+    "subdivision": "quarter",
+    "tolerance_ms": 20,
+    "calibration_ms": 0,
+    "score": null
+  },
+  "files": [
+    {
+      "name": "demo_before.wav",
+      "attacks": [
+        {
+          "target_ms": 600,
+          "onset_ms": 600,
+          "delta_ms": 0
+        },
+        {
+          "target_ms": 1200,
+          "onset_ms": 1135,
+          "delta_ms": -65
+        },
+        {
+          "target_ms": 1800,
+          "onset_ms": 1800,
+          "delta_ms": 0
+        },
+        {
+          "target_ms": 2400,
+          "onset_ms": 2475,
+          "delta_ms": 75
+        },
+        {
+          "target_ms": 3000,
+          "onset_ms": 3000,
+          "delta_ms": 0
+        },
+        {
+          "target_ms": 3600,
+          "onset_ms": 3552,
+          "delta_ms": -48
+        },
+        {
+          "target_ms": 4200,
+          "onset_ms": 4200,
+          "delta_ms": 0
+        },
+        {
+          "target_ms": 4800,
+          "onset_ms": 4852,
+          "delta_ms": 52
+        },
+        {
+          "target_ms": 5400,
+          "onset_ms": 5400,
+          "delta_ms": 0
+        },
+        {
+          "target_ms": 6000,
+          "onset_ms": 5920,
+          "delta_ms": -80
+        },
+        {
+          "target_ms": 6600,
+          "onset_ms": 6600,
+          "delta_ms": 0
+        },
+        {
+          "target_ms": 7200,
+          "onset_ms": 7290,
+          "delta_ms": 90
+        },
+        {
+          "target_ms": 7800,
+          "onset_ms": 7800,
+          "delta_ms": 0
+        },
+        {
+          "target_ms": 8400,
+          "onset_ms": 8345,
+          "delta_ms": -55
+        },
+        {
+          "target_ms": 9000,
+          "onset_ms": 9000,
+          "delta_ms": 0
+        },
+        {
+          "target_ms": 9600,
+          "onset_ms": 9670,
+          "delta_ms": 70
+        },
+        {
+          "target_ms": 10200,
+          "onset_ms": 10200,
+          "delta_ms": 0
+        },
+        {
+          "target_ms": 10800,
+          "onset_ms": 10740,
+          "delta_ms": -60
+        },
+        {
+          "target_ms": 11400,
+          "onset_ms": 11400,
+          "delta_ms": 0
+        },
+        {
+          "target_ms": 12000,
+          "onset_ms": 12065,
+          "delta_ms": 65
+        },
+        {
+          "target_ms": 12600,
+          "onset_ms": 12600,
+          "delta_ms": 0
+        },
+        {
+          "target_ms": 13200,
+          "onset_ms": 13125,
+          "delta_ms": -75
+        },
+        {
+          "target_ms": 13800,
+          "onset_ms": 13800,
+          "delta_ms": 0
+        },
+        {
+          "target_ms": 14400,
+          "onset_ms": 14480,
+          "delta_ms": 80
+        }
+      ],
+      "expected_on_time": 12,
+      "expected_early": 6,
+      "expected_late": 6
+    },
+    {
+      "name": "demo_after.wav",
+      "attacks": [
+        {
+          "target_ms": 600,
+          "onset_ms": 600,
+          "delta_ms": 0
+        },
+        {
+          "target_ms": 1200,
+          "onset_ms": 1200,
+          "delta_ms": 0
+        },
+        {
+          "target_ms": 1800,
+          "onset_ms": 1800,
+          "delta_ms": 0
+        },
+        {
+          "target_ms": 2400,
+          "onset_ms": 2400,
+          "delta_ms": 0
+        },
+        {
+          "target_ms": 3000,
+          "onset_ms": 3000,
+          "delta_ms": 0
+        },
+        {
+          "target_ms": 3600,
+          "onset_ms": 3600,
+          "delta_ms": 0
+        },
+        {
+          "target_ms": 4200,
+          "onset_ms": 4200,
+          "delta_ms": 0
+        },
+        {
+          "target_ms": 4800,
+          "onset_ms": 4800,
+          "delta_ms": 0
+        },
+        {
+          "target_ms": 5400,
+          "onset_ms": 5400,
+          "delta_ms": 0
+        },
+        {
+          "target_ms": 6000,
+          "onset_ms": 6000,
+          "delta_ms": 0
+        },
+        {
+          "target_ms": 6600,
+          "onset_ms": 6600,
+          "delta_ms": 0
+        },
+        {
+          "target_ms": 7200,
+          "onset_ms": 7200,
+          "delta_ms": 0
+        },
+        {
+          "target_ms": 7800,
+          "onset_ms": 7800,
+          "delta_ms": 0
+        },
+        {
+          "target_ms": 8400,
+          "onset_ms": 8400,
+          "delta_ms": 0
+        },
+        {
+          "target_ms": 9000,
+          "onset_ms": 9000,
+          "delta_ms": 0
+        },
+        {
+          "target_ms": 9600,
+          "onset_ms": 9600,
+          "delta_ms": 0
+        },
+        {
+          "target_ms": 10200,
+          "onset_ms": 10200,
+          "delta_ms": 0
+        },
+        {
+          "target_ms": 10800,
+          "onset_ms": 10800,
+          "delta_ms": 0
+        },
+        {
+          "target_ms": 11400,
+          "onset_ms": 11400,
+          "delta_ms": 0
+        },
+        {
+          "target_ms": 12000,
+          "onset_ms": 12000,
+          "delta_ms": 0
+        },
+        {
+          "target_ms": 12600,
+          "onset_ms": 12600,
+          "delta_ms": 0
+        },
+        {
+          "target_ms": 13200,
+          "onset_ms": 13200,
+          "delta_ms": 0
+        },
+        {
+          "target_ms": 13800,
+          "onset_ms": 13800,
+          "delta_ms": 0
+        },
+        {
+          "target_ms": 14400,
+          "onset_ms": 14400,
+          "delta_ms": 0
+        }
+      ],
+      "expected_on_time": 24,
+      "expected_early": 0,
+      "expected_late": 0
+    }
+  ]
+}

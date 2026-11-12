@@ -1,0 +1,66 @@
+[
+  {
+    "start": 0,
+    "end": 4,
+    "title": "我以为自己很稳。",
+    "detail": "直到，节奏警察来查拍。",
+    "kind": "hook",
+    "ui": null
+  },
+  {
+    "start": 4,
+    "end": 9,
+    "title": "抢拍，被发现了。",
+    "detail": "耳朵：差不多。\n拍点：差了几十毫秒。",
+    "kind": "caught",
+    "ui": null
+  },
+  {
+    "start": 9,
+    "end": 15,
+    "title": "早了？晚了？看得见。",
+    "detail": "偏早 / 准时 / 偏晚\n每一次击弦，都有时间证据。",
+    "kind": "timing",
+    "ui": null
+  },
+  {
+    "start": 15,
+    "end": 22,
+    "title": "给「感觉」一个证据。",
+    "detail": "看波形，找偏差。\n识别击弦时机，不判音高。",
+    "kind": "evidence",
+    "ui": "analysis"
+  },
+  {
+    "start": 22,
+    "end": 29,
+    "title": "先别加速，先弹稳。",
+    "detail": "设置适合自己的 BPM\n跟拍练习，看准时反馈与连击。",
+    "kind": "practice",
+    "ui": "practice"
+  },
+  {
+    "start": 29,
+    "end": 36,
+    "title": "刚才哪里飘了？",
+    "detail": "停下来回放，定位波形。\n把那一下，听清楚。",
+    "kind": "review",
+    "ui": "analysis"
+  },
+  {
+    "start": 36,
+    "end": 41,
+    "title": "下次练什么，也安排好。",
+    "detail": "谱例、节奏型、练习计划\n让练习有一个起点。",
+    "kind": "plan",
+    "ui": "plan"
+  },
+  {
+    "start": 41,
+    "end": 45,
+    "title": "Rhythm Cop",
+    "detail": "把「我觉得挺准」\n变成「我知道哪里不准」。",
+    "kind": "end",
+    "ui": null
+  }
+]
