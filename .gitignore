@@ -33,6 +33,10 @@ migrate_working_dir/
 /build/
 /coverage/
 
+# Generated full-length promo narration
+/docs/promo/assets/audio/promo-45s-narration.wav
+/docs/promo/assets/audio/feature-demo-150s-narration.wav
+
 # Symbolication related
 app.*.symbols
 

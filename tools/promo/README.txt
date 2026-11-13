@@ -73,7 +73,13 @@ BeatPeck 视频演示包制作与重现
 
    中间片段位于 build/promo/；最终 MP4 位于 docs/promo/。
    横屏片在 28 秒播放 demo_before.wav，在 62 秒播放 demo_after.wav。
-   系统合成配音按镜头长度适配，并生成 assets/audio 下的两份 *-narration.wav。
+   需要完整旁白时，在仓库根目录运行：
+
+   python tools/promo/build_videos.py --narration-only
+
+   此命令使用 FFmpeg，将已保存的分镜配音按镜头时长拼接，在
+   docs/promo/assets/audio/ 下生成 promo-45s-narration.wav 和
+   feature-demo-150s-narration.wav。
    主视频不混入这些旁白 WAV；它们只作为独立可选素材保留。
    横屏在对应场景播放两组样例短音，其他场景保持安静；竖屏使用节奏音效。
    build_videos.py 中这两个音频入点应与时间轴同步更新。

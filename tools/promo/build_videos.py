@@ -1,4 +1,5 @@
 """Assemble editable scene PNGs and original audio into H.264 preview videos."""
+import argparse
 import json
 from pathlib import Path
 import subprocess
@@ -36,13 +37,17 @@ def narration(edition, timeline):
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--narration-only', action='store_true',
+                        help='Build both full-length narration WAVs from the scene clips.')
+    args = parser.parse_args()
     WORK.mkdir(parents=True, exist_ok=True)
     for edition, width, height in [('promo-45s', 1080, 1920), ('feature-demo-150s', 1920, 1080)]:
         timeline = json.loads((OUT / f'{edition}-timeline.json').read_text(encoding='utf-8'))
-        # Export narration as an optional, separate track. The requested main
-        # cut uses screen images, captions, and rhythmic sound effects only.
-        if (OUT / 'assets/audio/narration' / f'{edition}-00.wav').exists():
-            narration(edition, timeline)
+        if args.narration_only:
+            output = narration(edition, timeline)
+            print(f'Built {output}', flush=True)
+            continue
         segments = []
         for i, scene in enumerate(timeline):
             segment = WORK / f'{edition}-{i:02}.mp4'
