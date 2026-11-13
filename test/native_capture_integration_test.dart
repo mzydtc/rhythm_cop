@@ -1,19 +1,24 @@
+import 'support/fake_cloud.dart';
 import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
-import 'package:rhythm_cop/src/models/metronome_training.dart';
-import 'package:rhythm_cop/src/services/audio_backend.dart';
-import 'package:rhythm_cop/src/services/audio_controller.dart';
-import 'package:rhythm_cop/src/services/native_bridge.dart';
+import 'package:beatpeck/src/models/metronome_training.dart';
+import 'package:beatpeck/src/services/audio_backend.dart';
+import 'package:beatpeck/src/services/audio_controller.dart';
+import 'package:beatpeck/src/services/native_bridge.dart';
 
 void main() {
-  final libraryPath = Platform.environment['RHYTHM_COP_AUDIO_DLL'];
+  final libraryPath = Platform.environment['BEATPECK_AUDIO_DLL'];
   test(
     'standalone metronome outputs beats on consecutive starts',
     () async {
       final bridge = NativeBridge(libraryPath: libraryPath);
-      final controller = AudioController(backend: bridge);
+      final controller = AudioController(
+        cloudLibrary: fakeCloud(),
+        cloudScore: fakeScore(),
+        backend: bridge,
+      );
       addTearDown(() async {
         await controller.shutdown();
         controller.dispose();
@@ -23,7 +28,7 @@ void main() {
         bridge.isSimulatedDevice,
       );
       await controller.configureDevice(device: device);
-      final output = Platform.environment['RHYTHM_COP_SIMULATED_OUTPUT'];
+      final output = Platform.environment['BEATPECK_SIMULATED_OUTPUT'];
       if (output != null) await controller.configureDevice(output: output);
       controller.updateMetronome(bpm: 180);
       for (var attempt = 1; attempt <= 2; attempt++) {
@@ -48,13 +53,17 @@ void main() {
         await Future<void>.delayed(const Duration(milliseconds: 100));
       }
     },
-    skip: libraryPath == null ? 'Set RHYTHM_COP_AUDIO_DLL.' : false,
+    skip: libraryPath == null ? 'Set BEATPECK_AUDIO_DLL.' : false,
   );
   test(
     'timed tempo training records through the final bar on simulated input',
     () async {
       final bridge = NativeBridge(libraryPath: libraryPath);
-      final controller = AudioController(backend: bridge);
+      final controller = AudioController(
+        cloudLibrary: fakeCloud(),
+        cloudScore: fakeScore(),
+        backend: bridge,
+      );
       addTearDown(() async {
         await controller.shutdown();
         controller.dispose();
@@ -64,7 +73,7 @@ void main() {
         bridge.isSimulatedDevice,
       );
       await controller.configureDevice(device: device);
-      final output = Platform.environment['RHYTHM_COP_SIMULATED_OUTPUT'];
+      final output = Platform.environment['BEATPECK_SIMULATED_OUTPUT'];
       if (output != null) await controller.configureDevice(output: output);
       controller.setClick(sound: false);
       controller.updateMetronome(bpm: 200, beatsPerBar: 2);
@@ -101,7 +110,7 @@ void main() {
       expect(frames, expectedFrames);
     },
     skip: libraryPath == null
-        ? 'Set RHYTHM_COP_AUDIO_DLL and connect audio output.'
+        ? 'Set BEATPECK_AUDIO_DLL and connect audio output.'
         : false,
   );
 
@@ -109,7 +118,11 @@ void main() {
     'Realtek ASIO fails safely before opening a duplex stream',
     () async {
       final bridge = NativeBridge(libraryPath: libraryPath);
-      final controller = AudioController(backend: bridge);
+      final controller = AudioController(
+        cloudLibrary: fakeCloud(),
+        cloudScore: fakeScore(),
+        backend: bridge,
+      );
       addTearDown(controller.dispose);
       await controller.refreshDevices();
       final devices = controller.devices.value;
@@ -127,21 +140,25 @@ void main() {
       expect(controller.isCapturing.value, isFalse);
       expect(controller.errorMessage.value, contains('WASAPI'));
     },
-    skip: libraryPath == null ? 'Set RHYTHM_COP_AUDIO_DLL.' : false,
+    skip: libraryPath == null ? 'Set BEATPECK_AUDIO_DLL.' : false,
   );
 
   test(
     'simulated input sends PCM through the real capture and detector',
     () async {
       final bridge = NativeBridge(libraryPath: libraryPath);
-      final controller = AudioController(backend: bridge);
+      final controller = AudioController(
+        cloudLibrary: fakeCloud(),
+        cloudScore: fakeScore(),
+        backend: bridge,
+      );
       addTearDown(controller.dispose);
       await controller.refreshDevices();
       final device = controller.devices.value.singleWhere(
         bridge.isSimulatedDevice,
       );
       await controller.configureDevice(device: device);
-      final output = Platform.environment['RHYTHM_COP_SIMULATED_OUTPUT'];
+      final output = Platform.environment['BEATPECK_SIMULATED_OUTPUT'];
       if (output != null) {
         expect(controller.outputDevices, contains(output));
         await controller.configureDevice(output: output);
@@ -206,7 +223,7 @@ void main() {
       );
     },
     skip: libraryPath == null
-        ? 'Set RHYTHM_COP_AUDIO_DLL and connect audio output.'
+        ? 'Set BEATPECK_AUDIO_DLL and connect audio output.'
         : false,
   );
 
@@ -214,7 +231,11 @@ void main() {
     'packaged audio engine delivers real samples through Dart FFI and restarts',
     () async {
       final bridge = NativeBridge(libraryPath: libraryPath);
-      final controller = AudioController(backend: bridge);
+      final controller = AudioController(
+        cloudLibrary: fakeCloud(),
+        cloudScore: fakeScore(),
+        backend: bridge,
+      );
       addTearDown(controller.dispose);
       expect(
         controller.devices.value,
@@ -256,7 +277,7 @@ void main() {
       );
     },
     skip: libraryPath == null
-        ? 'Set RHYTHM_COP_AUDIO_DLL to opt in to a short hardware capture.'
+        ? 'Set BEATPECK_AUDIO_DLL to opt in to a short hardware capture.'
         : false,
   );
 }

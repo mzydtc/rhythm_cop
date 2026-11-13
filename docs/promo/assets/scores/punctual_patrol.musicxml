@@ -2,8 +2,8 @@
 <score-partwise version="4.0">
   <work><work-title>准点巡逻 · 四小节节奏练习</work-title></work>
   <identification>
-    <creator type="composer">Rhythm Cop 原创演示练习</creator>
-    <rights>Original single-note rhythm exercise for the Rhythm Cop demo kit.</rights>
+    <creator type="composer">BeatPeck 原创演示练习</creator>
+    <rights>Original single-note rhythm exercise for the BeatPeck demo kit.</rights>
   </identification>
   <defaults><scaling><millimeters>7</millimeters><tenths>40</tenths></scaling></defaults>
   <part-list>

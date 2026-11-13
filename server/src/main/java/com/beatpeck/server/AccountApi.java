@@ -1,4 +1,4 @@
-package com.rhythmcop.server;
+package com.beatpeck.server;
 
 import java.util.Map;
 import jakarta.servlet.http.HttpServletRequest;

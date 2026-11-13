@@ -1,37 +1,36 @@
 import 'dart:convert';
 import 'dart:io';
 
-import 'package:flutter/foundation.dart' show compute;
+import 'package:file/file.dart' as filesystem;
+import 'package:file/local.dart';
 
-import '../models/rhythm_score.dart';
+import 'cloud_assets.dart';
+
 import 'alpha_tab_process.dart';
-import 'musicxml_score_loader.dart';
 import 'score_loader.dart';
 
-/// The scoring and engraving files produced when a Guitar Pro score is imported.
+/// Cached engraving files produced when a Guitar Pro score is imported.
 final class PreparedGuitarProScore {
-  const PreparedGuitarProScore._(this._directory, this._tracks, this._title);
+  const PreparedGuitarProScore._(this._directory, this._tracks);
 
   static const _version = 1;
-  final Directory _directory;
+  final filesystem.Directory _directory;
   final List<({String id, String name, bool hasTab})> _tracks;
-  final String? _title;
 
   static Future<PreparedGuitarProScore?> open(File source) async {
     if (!guitarProScoreExtensions.contains(scoreFileExtension(source.path))) {
       return null;
     }
-    final manifest = _manifest(source.parent);
-    final manifestType = await FileSystemEntity.type(
-      manifest.path,
-      followLinks: false,
-    );
-    if (manifestType == FileSystemEntityType.notFound) return null;
-    if (manifestType != FileSystemEntityType.file) throw _invalid;
-    final directory = Directory.fromUri(source.parent.uri.resolve('prepared/'));
+
+    final system = source is filesystem.File
+        ? source.fileSystem
+        : const LocalFileSystem();
+    final parent = system.directory(source.parent.path);
+    final manifest = _manifest(parent);
+    if (!await manifest.exists()) return null;
+    final directory = parent.childDirectory('prepared');
     try {
-      if (await FileSystemEntity.type(directory.path, followLinks: false) !=
-          FileSystemEntityType.directory) {
+      if (!await directory.exists()) {
         throw _invalid;
       }
       final data = jsonDecode(await manifest.readAsString());
@@ -43,7 +42,6 @@ final class PreparedGuitarProScore {
         return PreparedGuitarProScore._(
           directory,
           tracks.map(_readTrack).toList(growable: false),
-          data['title'] as String?,
         );
       }
     } on Exception {
@@ -56,92 +54,61 @@ final class PreparedGuitarProScore {
 
   static Future<PreparedGuitarProScore> prepare(
     File source,
-    Directory directory, {
+    filesystem.Directory directory, {
     String? nodeExecutable,
     File? helper,
   }) async {
-    final metadata =
+    if (await source.length() > CloudAssets.maxBytes) throw _invalid;
+    final output =
         await AlphaTabProcess(
           nodeExecutable: nodeExecutable,
           helper: helper,
-        ).run(
+        ).runBytes(
           'render_score.mjs',
-          source,
+          await source.readAsBytes(),
           action: '准备 Guitar Pro 谱例',
-          arguments: ['prepare', directory.absolute.path],
+          arguments: ['prepare'],
+          outputLimit: CloudAssets.maxBytes + 1024 * 1024,
           timeout: const Duration(minutes: 3),
         );
-    await compute(_saveScoring, (
-      source.uri.pathSegments.last,
-      directory.path,
-      metadata,
-    ));
-    return (await open(source))!;
-  }
-
-  static Future<void> _saveScoring((String, String, String) input) async {
-    final (source, path, metadata) = input;
-    final directory = Directory(path);
-    final musicXml = await File.fromUri(
-      directory.uri.resolve('rhythm.xml'),
-    ).readAsString();
-    final document = const MusicXmlScoreCompiler().parse(musicXml);
-    final decoded = jsonDecode(metadata);
+    final decoded = jsonDecode(output);
     if (decoded case {
       'tracks': final List tracks,
-    } when tracks.length == document.tracks.length) {
+      'files': final Map files,
+    } when tracks.isNotEmpty) {
       final manifest = <Map<String, Object?>>[];
-      for (final (index, track) in document.tracks.indexed) {
-        if (tracks[index] case {
+      for (final (index, track) in tracks.indexed) {
+        if (track case {
           'index': final int renderedIndex,
+          'name': final String name,
           'hasTab': final bool hasTab,
-        } when renderedIndex == index && track.notationTrackIndex == index) {
-          manifest.add({'id': track.id, 'name': track.name, 'hasTab': hasTab});
-          await File.fromUri(
-            directory.uri.resolve('rhythm-$index.json'),
-          ).writeAsString(jsonEncode(track.score.toJson()));
+        } when renderedIndex == index) {
+          manifest.add({'id': '$index', 'name': name, 'hasTab': hasTab});
         } else {
           throw _invalid;
         }
       }
+      final pattern = RegExp(
+        r'^track-\d+-(standard|tablature|combined)(-written)?\.json$',
+      );
+      for (final entry in files.entries) {
+        final key = entry.key;
+        final data = entry.value;
+        if (key is! String || !pattern.hasMatch(key) || data is! String) {
+          throw _invalid;
+        }
+        await directory.childFile(key).writeAsString(data);
+      }
       await _manifest(directory.parent).writeAsString(
         jsonEncode({
           'version': _version,
-          'source': source,
-          'title': document.title,
+          'source': source.uri.pathSegments.last,
           'tracks': manifest,
         }),
       );
-      return;
+      return (await open(source))!;
     }
     throw _invalid;
-  }
-
-  Future<RhythmScoreTrack> track(int index) async {
-    final metadata = _trackAt(index);
-    final file = File.fromUri(_directory.uri.resolve('rhythm-$index.json'));
-    try {
-      return RhythmScoreTrack(
-        id: metadata.id,
-        name: metadata.name,
-        notationTrackIndex: index,
-        score: await compute(_readRhythm, file.path),
-      );
-    } on Exception {
-      throw _invalid;
-    } on TypeError {
-      throw _invalid;
-    }
-  }
-
-  Future<RhythmScoreDocument> document() async {
-    return RhythmScoreDocument(
-      title: _title,
-      musicXml: await File.fromUri(
-        _directory.uri.resolve('rhythm.xml'),
-      ).readAsString(),
-      tracks: [for (final (index, _) in _tracks.indexed) await track(index)],
-    );
   }
 
   File engraving(
@@ -151,9 +118,7 @@ final class PreparedGuitarProScore {
   }) {
     final mode = _trackAt(index).hasTab ? notation : ScoreNotation.standard;
     final suffix = writtenTempo ? '-written' : '';
-    return File.fromUri(
-      _directory.uri.resolve('track-$index-${mode.name}$suffix.json'),
-    );
+    return _directory.childFile('track-$index-${mode.name}$suffix.json');
   }
 
   ({String id, String name, bool hasTab}) _trackAt(int index) {
@@ -172,13 +137,8 @@ final class PreparedGuitarProScore {
     throw _invalid;
   }
 
-  static Future<RhythmScore> _readRhythm(String path) async =>
-      RhythmScore.fromJson(
-        jsonDecode(await File(path).readAsString()) as Map<String, dynamic>,
-      );
-
-  static File _manifest(Directory sourceDirectory) =>
-      File.fromUri(sourceDirectory.uri.resolve('.prepared-guitar-pro.json'));
+  static File _manifest(filesystem.Directory directory) =>
+      directory.childFile('prepared-guitar-pro.json');
 
   static const _invalid = FormatException('已保存的 Guitar Pro 谱例数据不完整，请重新导入。');
 }

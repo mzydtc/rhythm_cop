@@ -4,8 +4,8 @@ import '../models/rhythm_draft.dart';
 import '../models/rhythm_score.dart';
 
 const RhythmPosition _zero = (numerator: 0, denominator: 1);
-const _software = 'Rhythm Cop Rhythm Editor';
-const _customNoteId = 'rc-custom-';
+const _software = 'BeatPeck Rhythm Editor';
+const _customNoteId = 'beatpeck-custom-';
 
 /// Saves editor drafts as MusicXML and reopens scores authored by the editor.
 final class RhythmDraftCodec {
@@ -64,7 +64,9 @@ final class RhythmDraftCodec {
   }
 
   RhythmDraft? tryDecode(String musicXml) {
-    if (!musicXml.contains(_software)) return null;
+    if (!musicXml.contains(_software)) {
+      return null;
+    }
     final XmlElement? root;
     try {
       root = XmlDocument.parse(musicXml).childElements.firstOrNull;

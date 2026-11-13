@@ -24,19 +24,61 @@ final class AlphaTabProcess {
     if (await score.length() > _maxScoreBytes) {
       throw const FormatException('谱例文件过大。');
     }
+
+    return _run(
+      scriptName,
+      score.absolute.path,
+      action: action,
+      arguments: arguments,
+      outputLimit: outputLimit,
+      timeout: timeout,
+    );
+  }
+
+  Future<String> runBytes(
+    String scriptName,
+    Uint8List bytes, {
+    required String action,
+    List<String> arguments = const [],
+    int outputLimit = _maxScoreBytes,
+    Duration timeout = _timeout,
+  }) {
+    if (bytes.length > _maxScoreBytes) {
+      throw const FormatException('谱例文件过大。');
+    }
+    return _run(
+      scriptName,
+      '--stdin',
+      input: bytes,
+      action: action,
+      arguments: arguments,
+      outputLimit: outputLimit,
+      timeout: timeout,
+    );
+  }
+
+  Future<String> _run(
+    String scriptName,
+    String source, {
+    Uint8List? input,
+    required String action,
+    required List<String> arguments,
+    required int outputLimit,
+    required Duration timeout,
+  }) async {
     final script = helper ?? _findHelper(scriptName);
     final bundled = File.fromUri(
       script.parent.uri.resolve(Platform.isWindows ? 'node.exe' : 'node'),
     );
     final executable =
         nodeExecutable ??
-        Platform.environment['RHYTHM_COP_NODE'] ??
+        Platform.environment['BEATPECK_NODE'] ??
         (bundled.existsSync() ? bundled.path : 'node');
     final Process process;
     try {
       process = await Process.start(executable, [
         script.absolute.path,
-        score.absolute.path,
+        source,
         ...arguments,
       ]);
     } on ProcessException {
@@ -44,10 +86,11 @@ final class AlphaTabProcess {
     }
 
     try {
-      final results = await Future.wait<Object>([
+      final results = await Future.wait<Object?>([
         process.exitCode,
         _read(process.stdout, outputLimit),
         _read(process.stderr, 64 * 1024),
+        if (input != null) _send(process.stdin, input),
       ], eagerError: true).timeout(timeout);
       if (results[0] != 0) {
         final error = (results[2] as String).split('\n').first.trim();
@@ -61,6 +104,12 @@ final class AlphaTabProcess {
       process.kill();
       rethrow;
     }
+  }
+
+  static Future<Object?> _send(IOSink sink, Uint8List bytes) async {
+    await sink.addStream(Stream.value(bytes));
+    await sink.close();
+    return null;
   }
 
   static File _findHelper(String scriptName) {

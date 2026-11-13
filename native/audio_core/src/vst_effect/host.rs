@@ -18,7 +18,7 @@ impl IHostApplicationTrait for HostApplication {
             return kInvalidArgument;
         };
         *name = [0; 128];
-        for (slot, unit) in name.iter_mut().zip("Rhythm Cop".encode_utf16()) {
+        for (slot, unit) in name.iter_mut().zip("BeatPeck".encode_utf16()) {
             *slot = unit;
         }
         kResultOk

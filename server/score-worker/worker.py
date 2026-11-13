@@ -10,7 +10,12 @@ from threading import BoundedSemaphore
 from time import monotonic
 
 MAX_BYTES = 8 * 1024 * 1024
-FORMATS = re.compile(r"/parse/(musicxml|xml|mxl|gp|gpx|gp3|gp4|gp5)")
+FORMAT = r"(musicxml|xml|mxl|gp|gpx|gp3|gp4|gp5)"
+PARSE = re.compile(r"/parse/" + FORMAT)
+RENDER = re.compile(
+    r"/render/" + FORMAT + r"/([0-9]{1,4})/(standard|tablature|combined)/(preview|playback|practice)"
+)
+MAX_RENDER_BYTES = 32 * 1024 * 1024
 REQUESTS = BoundedSemaphore(1)
 
 
@@ -48,7 +53,8 @@ class ParseRequest(BaseHTTPRequestHandler):
             self.wfile.write(body)
 
     def do_POST(self):
-        match = FORMATS.fullmatch(self.path)
+        render = RENDER.fullmatch(self.path)
+        match = render or PARSE.fullmatch(self.path)
         length = self.headers.get("Content-Length", "")
         if not match or not length.isascii() or not length.isdigit() or len(length) > 8:
             self.reply(400)
@@ -70,7 +76,7 @@ class ParseRequest(BaseHTTPRequestHandler):
                             return
                         target.write(chunk)
                         size -= len(chunk)
-                status, body = parse(score, directory)
+                status, body = run_score_tool(score, directory, render.groups()[1:] if render else ())
                 self.reply(status, body)
         except TimeoutError:
             self.reply(408)
@@ -78,14 +84,15 @@ class ParseRequest(BaseHTTPRequestHandler):
             self.reply(503)
 
 
-def parse(score, directory):
+def run_score_tool(score, directory, render_args):
     output = directory / "output.json"
+    max_result = MAX_RENDER_BYTES if render_args else MAX_BYTES
     with output.open("wb") as result:
         process = subprocess.Popen(
-            ["/usr/bin/prlimit", f"--fsize={MAX_BYTES}", "--cpu=28", "--",
-             "/usr/bin/python3", "/worker/parser_sandbox.py", str(score)],
+            ["/usr/bin/prlimit", f"--fsize={max_result}", "--cpu=28", "--",
+             "/usr/bin/python3", "/worker/parser_sandbox.py", str(score), *render_args],
             cwd="/worker",
-            env={"RHYTHM_COP_NODE": "/usr/local/bin/node", "TMPDIR": str(directory),
+            env={"BEATPECK_NODE": "/usr/local/bin/node", "TMPDIR": str(directory),
                  "HOME": str(directory)},
             stdout=result,
             stderr=subprocess.DEVNULL,
@@ -102,9 +109,9 @@ def parse(score, directory):
             except ProcessLookupError:
                 pass
             process.wait()
-    if code in (65, 66, -signal.SIGXFSZ):
+    if code in (65, 66, -signal.SIGXFSZ) or (render_args and code == 1):
         return 422, b""
-    if code != 0 or not 0 < output.stat().st_size <= MAX_BYTES:
+    if code != 0 or not 0 < output.stat().st_size <= max_result:
         return 503, b""
     return 200, output.read_bytes()
 

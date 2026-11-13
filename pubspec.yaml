@@ -1,5 +1,5 @@
-name: rhythm_cop
-description: "A new Flutter project."
+name: beatpeck
+description: "BeatPeck — 精准节奏训练与练习复盘。"
 # The following line prevents the package from being accidentally published to
 # pub.dev using `flutter pub publish`. This is preferred for private packages.
 publish_to: 'none' # Remove this line if you wish to publish to pub.dev
@@ -32,6 +32,7 @@ dependencies:
     sdk: flutter
 
   ffi: ^2.1.2
+  file: ^7.0.1
   file_selector: ^1.0.3
   fl_chart: ^1.1.1
   waveform_pro: ^1.2.1
@@ -45,7 +46,16 @@ dependencies:
   xml: ^7.0.1
   archive: ^3.6.1
   crypto: ^3.0.0
+  sqlite3: '>=3.5.2 <3.6.0'
+  flutter_secure_storage: ^10.0.0
+  http: ^1.6.0
   meta: ^1.18.0
+  pub_semver: ^2.2.1
+
+hooks:
+  user_defines:
+    sqlite3:
+      source: sqlcipher
 
 dev_dependencies:
   flutter_test:
@@ -70,6 +80,7 @@ flutter:
   uses-material-design: true
 
   assets:
+    - assets/branding/beatpeck.png
     - assets/fonts/OFL-NotoSansSC.txt
 
   fonts:

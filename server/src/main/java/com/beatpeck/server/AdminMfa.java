@@ -1,4 +1,4 @@
-package com.rhythmcop.server;
+package com.beatpeck.server;
 
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;

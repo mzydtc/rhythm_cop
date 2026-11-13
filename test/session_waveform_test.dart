@@ -10,19 +10,19 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shadcn_ui/shadcn_ui.dart';
 import 'package:waveform_pro/waveform_pro.dart';
-import 'package:rhythm_cop/src/models/metronome_settings.dart';
-import 'package:rhythm_cop/src/models/onset_event.dart';
-import 'package:rhythm_cop/src/models/subdivision.dart';
-import 'package:rhythm_cop/src/services/audio_backend.dart';
-import 'package:rhythm_cop/src/services/waveform_history.dart';
-import 'package:rhythm_cop/src/ui/session_waveform.dart';
-import 'package:rhythm_cop/src/ui/rhythm_theme.dart';
+import 'package:beatpeck/src/models/metronome_settings.dart';
+import 'package:beatpeck/src/models/onset_event.dart';
+import 'package:beatpeck/src/models/subdivision.dart';
+import 'package:beatpeck/src/services/audio_backend.dart';
+import 'package:beatpeck/src/services/waveform_history.dart';
+import 'package:beatpeck/src/ui/session_waveform.dart';
+import 'package:beatpeck/src/ui/rhythm_theme.dart';
 
 void main() {
   testWidgets(
     'package renderer zooms, scrolls and keeps the viewport during streaming',
     (tester) async {
-      final output = Platform.environment['RHYTHM_COP_WAVE_PREVIEW'];
+      final output = Platform.environment['BEATPECK_WAVE_PREVIEW'];
       if (output != null) {
         await tester.runAsync(() async {
           final font = FontLoader('WavePreview')

@@ -1,4 +1,5 @@
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:crypto/crypto.dart';
 
@@ -9,6 +10,11 @@ import 'score_loader.dart';
 class CloudScore {
   CloudScore(this.client, this.accessToken);
 
+  static const useCloudRendering = bool.fromEnvironment(
+    'BEATPECK_CLOUD_SCORE_RENDER',
+  );
+  static const maxInputBytes = 8 * 1024 * 1024;
+
   final AccountClient client;
   final String? Function() accessToken;
   final _documents = <String, Future<RhythmScoreDocument>>{};
@@ -18,12 +24,11 @@ class CloudScore {
     if (!notationScoreExtensions.contains(format)) {
       throw const AccountApiException(400, 'UNSUPPORTED_SCORE');
     }
-    const maxBytes = 8 * 1024 * 1024;
-    if (await file.length() > maxBytes) {
+    if (await file.length() > maxInputBytes) {
       throw const AccountApiException(413, 'SCORE_TOO_LARGE');
     }
     final bytes = await file.readAsBytes();
-    if (bytes.length > maxBytes) {
+    if (bytes.length > maxInputBytes) {
       throw const AccountApiException(413, 'SCORE_TOO_LARGE');
     }
     final key = '$format:${sha256.convert(bytes)}';
@@ -41,6 +46,32 @@ class CloudScore {
       if (identical(_documents[key], pending)) _documents.remove(key);
       rethrow;
     }
+  }
+
+  Future<Uint8List> render(
+    String format,
+    List<int> bytes, {
+    required int trackIndex,
+    required ScoreNotation notation,
+    required String mode,
+  }) async {
+    if (!notationScoreExtensions.contains(format)) {
+      throw const AccountApiException(400, 'UNSUPPORTED_SCORE');
+    }
+    if (bytes.length > maxInputBytes) {
+      throw const AccountApiException(413, 'SCORE_TOO_LARGE');
+    }
+    final token =
+        accessToken() ??
+        (throw const AccountApiException(401, 'SESSION_INVALID'));
+    return client.renderScore(
+      token,
+      format,
+      trackIndex,
+      notation.name,
+      mode,
+      bytes,
+    );
   }
 
   Future<RhythmScoreDocument> _load(

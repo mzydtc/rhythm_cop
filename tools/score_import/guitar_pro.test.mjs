@@ -14,7 +14,7 @@ test('decodes real GP bytes and projects an exact septuplet and a repeated 3/4 b
     \ro :4 {tu 7} 0.6 * 7 |
     \rc 2 \ts 3 4 :4 (0.6 2.5) r 3.6
   `);
-  const directory = mkdtempSync(join(tmpdir(), 'rhythm-cop-gp-'));
+  const directory = mkdtempSync(join(tmpdir(), 'beatpeck-gp-'));
   const file = join(directory, 'repeat septuplet.gp');
   try {
     writeFileSync(file, new exporter.Gp7Exporter().export(score));

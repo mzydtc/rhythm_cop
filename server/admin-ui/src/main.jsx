@@ -86,10 +86,10 @@ function App() {
   const user = data?.users.find(item => item.id === selected);
 
   return <div className={data ? 'shell' : 'access'}>
-    {data && <aside><strong>Rhythm Cop</strong><small>管理台</small><nav>{Object.entries(tabs).map(([key, label]) =>
+    {data && <aside><img className="brand-logo" src="/beatpeck.png" alt="BeatPeck" /><strong>BeatPeck</strong><small>管理台</small><nav>{Object.entries(tabs).map(([key, label]) =>
       <button key={key} className={tab === key ? 'active' : ''} onClick={() => selectTab(key)}>{label}</button>)}</nav></aside>}
     <main>
-      <header><h1>{data ? tabs[tab] : 'Rhythm Cop 管理台'}</h1>
+      <header><h1>{data ? tabs[tab] : 'BeatPeck 管理台'}</h1>
         {auth && <button disabled={busy} onClick={() => run(async () => {
           await request('/logout', { method: 'POST' }); setSecret(''); setQr(''); await load();
         })}>退出登录</button>}</header>
@@ -108,7 +108,7 @@ function App() {
         {!auth.enrolled && !secret && <form onSubmit={submit(form => run(async () => {
           const { secret: value } = await request('/admin/mfa/enroll', { method: 'POST', body: { bootstrapToken: form.get('bootstrapToken') } });
           setSecret(value);
-          setQr(await QRCode.toDataURL(`otpauth://totp/Rhythm%20Cop:admin?secret=${value}&issuer=Rhythm%20Cop`));
+          setQr(await QRCode.toDataURL(`otpauth://totp/BeatPeck:admin?secret=${value}&issuer=BeatPeck`));
         }))}>
           <label>初始化凭据<input name="bootstrapToken" type="password" autoComplete="off" minLength="43" maxLength="43" required /></label>
           <button className="primary">生成绑定二维码</button>

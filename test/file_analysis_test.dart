@@ -1,14 +1,20 @@
+import 'support/fake_cloud.dart';
 import 'dart:async';
 import 'dart:io';
 import 'dart:math' as math;
 import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
-import 'package:rhythm_cop/src/models/input_source.dart';
-import 'package:rhythm_cop/src/services/audio_backend.dart';
-import 'package:rhythm_cop/src/services/audio_controller.dart';
-import 'package:rhythm_cop/src/services/native_bridge.dart';
-import 'package:rhythm_cop/src/services/onset_detector.dart';
+import 'package:beatpeck/src/models/input_source.dart';
+import 'package:beatpeck/src/models/metronome_settings.dart';
+import 'package:beatpeck/src/models/subdivision.dart';
+import 'package:beatpeck/src/services/audio_backend.dart';
+import 'package:beatpeck/src/services/audio_controller.dart';
+import 'package:beatpeck/src/services/native_bridge.dart';
+import 'package:beatpeck/src/services/onset_detector.dart';
+import 'package:beatpeck/src/services/recording_audio.dart';
+import 'package:beatpeck/src/services/recording_history.dart';
+import 'package:beatpeck/src/services/rhythm_analyzer.dart';
 
 Uint8List wav(List<int> samples, int rate, int channels) {
   final bytes = ByteData(44 + samples.length * 2);
@@ -38,8 +44,81 @@ Uint8List wav(List<int> samples, int rate, int channels) {
 }
 
 void main() {
-  final dll = Platform.environment['RHYTHM_COP_FILE_DLL'];
-  final ffmpeg = Platform.environment['RHYTHM_COP_TEST_FFMPEG'];
+  final dll = Platform.environment['BEATPECK_FILE_DLL'];
+  final ffmpeg = Platform.environment['BEATPECK_TEST_FFMPEG'];
+  for (final format in [RecordingFormat.mp3, RecordingFormat.aac]) {
+    test(
+      'saves ${format.name} and decodes it on the original onset timeline',
+      () async {
+        final directory = await Directory.systemTemp.createTemp(
+          'beatpeck-codec-',
+        );
+        addTearDown(() => directory.delete(recursive: true));
+        final source = await File('${directory.path}/source.wav').writeAsBytes(
+          wav(
+            List<int>.filled(48000, 0)
+              ..fillRange(12000, 12128, 16000)
+              ..fillRange(36000, 36128, -16000),
+            48000,
+            1,
+          ),
+        );
+        final assets = fakeCloud().assets;
+        final history = RecordingHistory(
+          Directory('${directory.path}/local'),
+          assets: assets,
+        );
+        final saved = await history.save(
+          audio: source,
+          recordedAt: DateTime.now(),
+          durationMs: 1000,
+          settings: const MetronomeSettings(
+            bpm: 120,
+            subdivision: Subdivision.quarter,
+            toleranceMs: 20,
+            calibrationMs: 0,
+            beatsPerBar: 4,
+            beatUnit: 4,
+          ),
+          practiceStartMs: 0,
+          statistics: const TimingStatistics.empty(),
+          format: format == RecordingFormat.aac ? RecordingFormat.wav : format,
+        );
+        await history.sync(saved);
+        final other = RecordingHistory(
+          Directory('${directory.path}/remote'),
+          assets: assets,
+        );
+        final entry = (await other.list()).single;
+        await other.ensureAudio(entry);
+        final encoded = entry.audio;
+        expect(encoded.path, endsWith(format.fileName));
+        expect(await encoded.length(), lessThan((await source.length()) ~/ 3));
+        final decoded = await transcodeRecording(
+          encoded,
+          File('${directory.path}/decoded.wav'),
+          RecordingFormat.wav,
+        );
+        final bridge = NativeBridge(libraryPath: dll);
+        final events = <double>[];
+        final subscription = bridge.onsetStream().listen(
+          (event) => events.add(event.timestampMs),
+        );
+        addTearDown(subscription.cancel);
+        addTearDown(bridge.stopCapture);
+        final completion = bridge.completionStream().first;
+        await bridge.startFileAnalysis(decoded.path);
+        await completion.timeout(const Duration(seconds: 10));
+        expect(events, hasLength(2));
+        expect(events.first, closeTo(250, 5));
+        expect(events.last, closeTo(750, 5));
+      },
+      skip: dll == null || ffmpeg == null
+          ? 'Set BEATPECK_FILE_DLL and BEATPECK_TEST_FFMPEG, with FFmpeg on PATH.'
+          : false,
+    );
+  }
+
   test(
     'file gate rejects quiet attacks without changing decoded PCM',
     () async {
@@ -74,7 +153,7 @@ void main() {
       expect(onsets, [60.0]);
       expect(quietPcmPresent, isTrue);
     },
-    skip: dll == null ? 'Set RHYTHM_COP_FILE_DLL.' : false,
+    skip: dll == null ? 'Set BEATPECK_FILE_DLL.' : false,
   );
 
   for (final extension in ['mp3', 'flac', 'ogg', 'aac', 'm4a']) {
@@ -159,7 +238,7 @@ void main() {
       await done.timeout(const Duration(seconds: 5));
       expect(completed, isTrue);
     },
-    skip: dll == null ? 'Set RHYTHM_COP_FILE_DLL.' : false,
+    skip: dll == null ? 'Set BEATPECK_FILE_DLL.' : false,
   );
   for (final channels in [1, 2]) {
     test(
@@ -190,7 +269,11 @@ void main() {
           ),
         );
         final bridge = NativeBridge(libraryPath: dll);
-        final controller = AudioController(backend: bridge);
+        final controller = AudioController(
+          cloudLibrary: fakeCloud(),
+          cloudScore: fakeScore(),
+          backend: bridge,
+        );
         addTearDown(controller.dispose);
         // Device refresh selects the calibration profile before this test sets it.
         await controller.refreshDevices();
@@ -228,7 +311,7 @@ void main() {
         expect(controller.originalStatistics.onTime, 3);
       },
       skip: dll == null
-          ? 'Set RHYTHM_COP_FILE_DLL to the built decoder DLL.'
+          ? 'Set BEATPECK_FILE_DLL to the built decoder DLL.'
           : false,
     );
   }
@@ -254,7 +337,7 @@ void main() {
       await bridge.stopCapture();
     },
     skip: dll == null
-        ? 'Set RHYTHM_COP_FILE_DLL to the built decoder DLL.'
+        ? 'Set BEATPECK_FILE_DLL to the built decoder DLL.'
         : false,
   );
 }

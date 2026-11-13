@@ -218,6 +218,22 @@ class AccountClient {
         timeout: const Duration(seconds: 60),
       );
 
+  Future<Uint8List> renderScore(
+    String token,
+    String format,
+    int trackIndex,
+    String notation,
+    String mode,
+    List<int> bytes,
+  ) => _exchange(
+    'POST',
+    '/v1/scores/render/$format/$trackIndex/$notation/$mode',
+    200,
+    bearer: token,
+    binary: bytes,
+    timeout: const Duration(seconds: 60),
+  );
+
   Future<Json> listAssets(
     String token,
     String kind,

@@ -1,13 +1,13 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:rhythm_cop/src/models/metronome_settings.dart';
-import 'package:rhythm_cop/src/models/onset_event.dart';
-import 'package:rhythm_cop/src/models/practice_plan.dart';
-import 'package:rhythm_cop/src/models/practice_timing.dart';
-import 'package:rhythm_cop/src/models/subdivision.dart';
-import 'package:rhythm_cop/src/services/practice_log.dart';
-import 'package:rhythm_cop/src/services/rhythm_analyzer.dart';
-import 'package:rhythm_cop/src/ui/practice_timing_analysis.dart';
+import 'package:beatpeck/src/models/metronome_settings.dart';
+import 'package:beatpeck/src/models/onset_event.dart';
+import 'package:beatpeck/src/models/practice_plan.dart';
+import 'package:beatpeck/src/models/practice_timing.dart';
+import 'package:beatpeck/src/models/subdivision.dart';
+import 'package:beatpeck/src/services/practice_log.dart';
+import 'package:beatpeck/src/services/rhythm_analyzer.dart';
+import 'package:beatpeck/src/ui/practice_timing_analysis.dart';
 
 const _settings = MetronomeSettings(
   bpm: 100,

@@ -191,7 +191,7 @@ impl EditorWindow {
             "在 Windows 中显示插件界面",
         )?;
         let instance = GetModuleHandleW(null());
-        let class_name = w!("RhythmCopVst3Editor");
+        let class_name = w!("BeatPeckVst3Editor");
         RegisterClassW(&WNDCLASSW {
             lpfnWndProc: Some(window_proc),
             hInstance: instance,
@@ -200,7 +200,7 @@ impl EditorWindow {
             ..std::mem::zeroed()
         });
         let title: Vec<_> = format!(
-            "{} · Rhythm Cop",
+            "{} · BeatPeck",
             path.file_stem().unwrap_or_default().to_string_lossy()
         )
         .encode_utf16()

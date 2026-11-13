@@ -1,11 +1,12 @@
+import 'support/fake_cloud.dart';
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
-import 'package:rhythm_cop/src/services/audio_controller.dart';
-import 'package:rhythm_cop/src/services/guitar_pro_score_loader.dart';
-import 'package:rhythm_cop/src/services/musicxml_score_loader.dart';
-import 'package:rhythm_cop/src/services/score_loader.dart';
-import 'package:rhythm_cop/src/services/score_renderer.dart';
+import 'package:beatpeck/src/services/audio_controller.dart';
+import 'package:beatpeck/src/services/guitar_pro_score_loader.dart';
+import 'package:beatpeck/src/services/musicxml_score_loader.dart';
+import 'package:beatpeck/src/services/score_loader.dart';
+import 'package:beatpeck/src/services/score_renderer.dart';
 
 import 'support/fake_audio_backend.dart';
 
@@ -33,12 +34,12 @@ void main() {
   final dependency = Directory.fromUri(
     tools.uri.resolve('node_modules/@coderline/alphatab/'),
   );
-  final node = Platform.environment['RHYTHM_COP_NODE'] ?? 'node';
+  final node = Platform.environment['BEATPECK_NODE'] ?? 'node';
 
   test(
     'bundled GP reader feeds the shared compiler with exact playback positions',
     () async {
-      final directory = await Directory.systemTemp.createTemp('rhythm-cop-gp-');
+      final directory = await Directory.systemTemp.createTemp('beatpeck-gp-');
       addTearDown(() => directory.delete(recursive: true));
       final helper = File.fromUri(directory.uri.resolve('guitar_pro.mjs'));
       await File.fromUri(tools.uri.resolve('guitar_pro.mjs')).copy(helper.path);
@@ -83,7 +84,7 @@ void main() {
   );
 
   test(
-    'imported GP preview and live scoring work from saved data without Node',
+    'GP preview uses cached engraving while live scoring uses the cloud service',
     () async {
       final directory = await Directory.systemTemp.createTemp('prepared-gp-');
       addTearDown(() => directory.delete(recursive: true));
@@ -91,12 +92,10 @@ void main() {
       await _writeFixture(tools, node, source);
       final backend = FakeAudioBackend();
       final controller = AudioController(
+        cloudLibrary: fakeCloud(),
+        cloudScore: fakeScore(),
         backend: backend,
-        settingsFile: File.fromUri(directory.uri.resolve('settings.json')),
-        scoreLoaders: RhythmScoreLoaders(
-          const [],
-          compile: (_) => throw StateError('Unexpected source compilation'),
-        ),
+        storageRoot: directory,
       );
       addTearDown(() async {
         await controller.shutdown();

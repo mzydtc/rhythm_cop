@@ -5,6 +5,7 @@ import 'dart:io';
 import 'dart:isolate';
 
 import 'package:ffi/ffi.dart';
+import 'package:flutter/services.dart';
 
 import '../models/metronome_settings.dart';
 import 'package:flutter/foundation.dart';
@@ -27,6 +28,8 @@ class NativeBridge
   NativeBridge({String? libraryPath}) : _libraryPath = libraryPath;
 
   static final NativeBridge instance = NativeBridge();
+  static const _audioPermissions = MethodChannel('beatpeck/audio_permissions');
+  static const _simulatedInputId = 0;
   static const _driverInputGap = 1;
   static const _previewDropped = 2;
   static const _analysisGap = 4;
@@ -34,6 +37,7 @@ class NativeBridge
   static const _beatOutputGap = 16;
   static const _effectFailure = 32;
   final String? _libraryPath;
+  bool get _usesMacOSRunner => Platform.isMacOS && _libraryPath == null;
   String? _resolvedLibraryPath;
   String _initializationError = '音频引擎尚未初始化。';
   double? detectionGateDb;
@@ -128,7 +132,8 @@ class NativeBridge
 
   final Map<String, int> _deviceIds = <String, int>{};
 
-  bool isSimulatedDevice(String? device) => _deviceIds[device] == 0;
+  bool isSimulatedDevice(String? device) =>
+      _deviceIds[device] == _simulatedInputId;
 
   void simulateHit() {
     final hit = _lib!.lookupFunction<Uint8 Function(), int Function()>(
@@ -250,6 +255,7 @@ class NativeBridge
       final List<String> names = <String>[];
       for (int i = 0; i < count.clamp(0, maxDevices); i++) {
         final info = (ptr + i).ref;
+        if (_usesMacOSRunner && info.id == _simulatedInputId) continue;
         final name = utf8.decode(
           info.name.asTypedList(info.nameLen),
           allowMalformed: true,
@@ -314,7 +320,7 @@ class NativeBridge
       final matching = outputDevices.entries
           .where((e) => device.endsWith(e.key))
           .firstOrNull;
-      if (isSimulatedDevice(device)) {
+      if (Platform.isMacOS || isSimulatedDevice(device)) {
         outputDeviceId = outputDevices.values.firstOrNull ?? 0xffffffff;
       } else if (matching != null) {
         outputDeviceId = matching.value;
@@ -371,6 +377,16 @@ class NativeBridge
     final id = _deviceIds[deviceName];
     if (id == null) throw const AudioBackendException('所选输入设备已不可用，请刷新设备列表。');
     if (_engineOpen) return;
+    if (_usesMacOSRunner) {
+      final granted = await _audioPermissions.invokeMethod<bool>(
+        'requestAudioInput',
+      );
+      if (granted != true) {
+        throw const AudioBackendException(
+          '无法使用音频输入。请在“系统设置 → 隐私与安全性 → 麦克风”中允许盯拍访问。',
+        );
+      }
+    }
     final library = _resolvedLibraryPath!;
     final channels = (
       inputChannel,
@@ -1228,25 +1244,36 @@ Uint8List _editVst3(
           Pointer<_AcVst3Config>,
           Uint32,
           Uint32,
-          Pointer<Uint8>,
-          IntPtr,
+          Pointer<Pointer<Uint8>>,
+          Pointer<UintPtr>,
         ),
-        int Function(int, Pointer<_AcVst3Config>, int, int, Pointer<Uint8>, int)
-      >('ac_edit_vst3');
-  final temporary = Directory.systemTemp.createTempSync('rhythm-vst3-');
+        int Function(
+          int,
+          Pointer<_AcVst3Config>,
+          int,
+          int,
+          Pointer<Pointer<Uint8>>,
+          Pointer<UintPtr>,
+        )
+      >('ac_edit_vst3_state');
+  final release = lib
+      .lookupFunction<
+        Void Function(Pointer<Uint8>, UintPtr),
+        void Function(Pointer<Uint8>, int)
+      >('ac_free_vst3_state');
+  final data = calloc<Pointer<Uint8>>();
+  final length = calloc<UintPtr>();
   try {
-    final file = File.fromUri(temporary.uri.resolve('state.bin'));
     final success = _withVst3Config(
       effect,
-      (config) => _withPath(
-        file.path,
-        (path, len) => edit(request, config, rate, frames, path, len),
-      ),
+      (config) => edit(request, config, rate, frames, data, length),
     );
     if (success == 0) throw AudioBackendException(_readLibraryError(lib));
-    return file.readAsBytesSync();
+    return Uint8List.fromList(data.value.asTypedList(length.value));
   } finally {
-    temporary.deleteSync(recursive: true);
+    release(data.value, length.value);
+    calloc.free(length);
+    calloc.free(data);
   }
 }
 

@@ -1,10 +1,11 @@
+import 'support/fake_cloud.dart';
 import 'dart:async';
 
 import 'package:flutter_test/flutter_test.dart';
-import 'package:rhythm_cop/src/models/input_source.dart';
-import 'package:rhythm_cop/src/models/onset_event.dart';
-import 'package:rhythm_cop/src/services/audio_backend.dart';
-import 'package:rhythm_cop/src/services/audio_controller.dart';
+import 'package:beatpeck/src/models/input_source.dart';
+import 'package:beatpeck/src/models/onset_event.dart';
+import 'package:beatpeck/src/services/audio_backend.dart';
+import 'package:beatpeck/src/services/audio_controller.dart';
 
 import 'support/fake_audio_backend.dart';
 
@@ -14,7 +15,11 @@ void main() {
 
   setUp(() {
     backend = FakeAudioBackend();
-    controller = AudioController(backend: backend);
+    controller = AudioController(
+      cloudLibrary: fakeCloud(),
+      cloudScore: fakeScore(),
+      backend: backend,
+    );
     controller.confirmReplacement = () async => UnsavedChoice.discard;
   });
 

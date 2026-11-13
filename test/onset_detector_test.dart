@@ -1,8 +1,8 @@
 import 'dart:math' as math;
 
 import 'package:flutter_test/flutter_test.dart';
-import 'package:rhythm_cop/src/services/audio_backend.dart';
-import 'package:rhythm_cop/src/services/onset_detector.dart';
+import 'package:beatpeck/src/services/audio_backend.dart';
+import 'package:beatpeck/src/services/onset_detector.dart';
 
 List<double> detect(
   OnsetDetector detector,

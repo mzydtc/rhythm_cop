@@ -1,22 +1,23 @@
+import 'support/fake_cloud.dart';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:rhythm_cop/src/models/generated_practice_plan.dart';
-import 'package:rhythm_cop/src/models/metronome_settings.dart';
-import 'package:rhythm_cop/src/models/onset_event.dart';
-import 'package:rhythm_cop/src/models/practice_plan.dart';
-import 'package:rhythm_cop/src/models/practice_scoring_trace.dart';
-import 'package:rhythm_cop/src/models/rhythm_score.dart';
-import 'package:rhythm_cop/src/models/subdivision.dart';
-import 'package:rhythm_cop/src/services/global_practice_data.dart';
-import 'package:rhythm_cop/src/services/practice_ai_arrangement.dart';
-import 'package:rhythm_cop/src/services/practice_log.dart';
-import 'package:rhythm_cop/src/services/practice_passage_transfer.dart';
-import 'package:rhythm_cop/src/services/practice_plan_generator.dart';
-import 'package:rhythm_cop/src/services/practice_recommendation_report.dart';
-import 'package:rhythm_cop/src/services/rhythm_analyzer.dart';
-import 'package:rhythm_cop/src/ui/practice_planner.dart';
+import 'package:beatpeck/src/models/generated_practice_plan.dart';
+import 'package:beatpeck/src/models/metronome_settings.dart';
+import 'package:beatpeck/src/models/onset_event.dart';
+import 'package:beatpeck/src/models/practice_plan.dart';
+import 'package:beatpeck/src/models/practice_scoring_trace.dart';
+import 'package:beatpeck/src/models/rhythm_score.dart';
+import 'package:beatpeck/src/models/subdivision.dart';
+import 'package:beatpeck/src/services/global_practice_data.dart';
+import 'package:beatpeck/src/services/practice_ai_arrangement.dart';
+import 'package:beatpeck/src/services/practice_log.dart';
+import 'package:beatpeck/src/services/practice_passage_transfer.dart';
+import 'package:beatpeck/src/services/practice_plan_generator.dart';
+import 'package:beatpeck/src/services/practice_recommendation_report.dart';
+import 'package:beatpeck/src/services/rhythm_analyzer.dart';
+import 'package:beatpeck/src/ui/practice_planner.dart';
 
 final day = DateTime(2026, 11, 10);
 final nextDay = DateTime(2026, 11, 11);
@@ -144,7 +145,7 @@ void main() {
     () async {
       final root = await Directory.systemTemp.createTemp('rhythm-planner-');
       addTearDown(() => root.delete(recursive: true));
-      final log = PracticeLog(root);
+      final log = cloudLog(root);
       final project = await log.saveProject(
         name: '练习',
         currentBpm: 90,
@@ -160,7 +161,7 @@ void main() {
       expect(await log.generatedPlans(), isEmpty);
       await Future.wait([
         log.saveGeneratedPlan(draft),
-        PracticeLog(root).saveGeneratedPlan(draft),
+        cloudLog(root).saveGeneratedPlan(draft),
       ]);
       expect(await log.generatedPlans(), hasLength(1));
       final first = draft.tasks.first;

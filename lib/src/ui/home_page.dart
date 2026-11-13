@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io' show Directory;
 import 'dart:math' as math;
 import 'dart:ui' show FontFeature, AppExitResponse;
 import 'package:flutter/foundation.dart';
@@ -17,6 +18,7 @@ import '../services/cloud_score.dart';
 import '../services/cloud_library.dart';
 import 'cloud_practice_dialog.dart';
 import '../services/audio_controller.dart';
+import '../services/local_data.dart';
 import '../services/calibration.dart';
 import '../services/recording_history.dart';
 import '../services/rhythm_analyzer.dart';
@@ -34,6 +36,7 @@ import 'practice_score.dart';
 import 'practice_history.dart';
 import 'session_score.dart';
 import 'session_waveform.dart';
+import 'app_logo.dart';
 
 enum _WorkspacePage {
   live('', Icons.bolt),
@@ -54,6 +57,8 @@ class HomePage extends StatefulWidget {
   const HomePage({
     super.key,
     this.controller,
+    this.storage,
+    this.storageRoot,
     this.customWindowFrame = false,
     this.permissions = const {
       WorkspaceFeature.history,
@@ -61,14 +66,20 @@ class HomePage extends StatefulWidget {
       WorkspaceFeature.score,
     },
     this.onLogout,
+    this.accountId,
+    this.accountContact,
     this.cloud,
     this.cloudScore,
     this.cloudLibrary,
   });
   final AudioController? controller;
+  final LocalData? storage;
+  final Directory? storageRoot;
   final bool customWindowFrame;
   final Set<WorkspaceFeature> permissions;
   final VoidCallback? onLogout;
+  final String? accountId;
+  final String? accountContact;
   final CloudPractice? cloud;
   final CloudScore? cloudScore;
   final CloudLibrary? cloudLibrary;
@@ -80,7 +91,7 @@ enum _PracticeDisplay { waveform, score }
 
 class _HomePageState extends State<HomePage> {
   static const _simulatedInputWindow = MethodChannel(
-    'rhythm_cop/simulated_input_window',
+    'beatpeck/simulated_input_window',
   );
   late final AudioController c;
   late final AppLifecycleListener lifecycle;
@@ -114,7 +125,7 @@ class _HomePageState extends State<HomePage> {
     allowHistory: _allows(WorkspaceFeature.history),
     allowStatistics: _allows(WorkspaceFeature.statistics),
     allowScore: _allows(WorkspaceFeature.score),
-    cloudScore: widget.cloudScore,
+    cloudScore: c.cloudScore,
     onCloudStatistics: widget.cloud == null
         ? null
         : () => _showCloud(statistics: true),
@@ -213,17 +224,23 @@ class _HomePageState extends State<HomePage> {
   final _practiceDisplay = ValueNotifier(_PracticeDisplay.waveform);
   bool _openedScorePanel = false;
   final _quickScoreKey = GlobalKey<PracticeScoreState>();
-  static const _scoreDropChannel = MethodChannel('rhythm_cop/score_drop');
+  static const _scoreDropChannel = MethodChannel('beatpeck/score_drop');
   @override
   void initState() {
     super.initState();
     c =
         widget.controller ??
         AudioController(
+          storage: widget.storage,
+          storageRoot: widget.storageRoot,
           allows: (feature) => mounted && _allows(feature),
           cloud: widget.cloud,
-          cloudScore: widget.cloudScore,
-          cloudLibrary: widget.cloudLibrary,
+          cloudScore:
+              widget.cloudScore ??
+              (throw const AccountApiException(401, 'SESSION_INVALID')),
+          cloudLibrary:
+              widget.cloudLibrary ??
+              (throw const AccountApiException(401, 'SESSION_INVALID')),
         );
     if (!c.settingsLocked &&
         !c.hasTake &&
@@ -529,9 +546,7 @@ class _HomePageState extends State<HomePage> {
       case _WorkspacePage.statistics:
         _showStatistics(_statisticsProject, _statisticsItem);
       case _WorkspacePage.history:
-        if (widget.cloudLibrary != null || _historyEntries.value == null) {
-          _historyEntries.value = c.listHistory();
-        }
+        _historyEntries.value = c.listHistory();
         _page.value = page;
     }
   }
@@ -866,12 +881,7 @@ class _HomePageState extends State<HomePage> {
         tooltip: expanded ? '收起项目栏' : '展开项目栏',
         onPressed: c.settingsLocked ? null : _toggleLeft,
         padding: EdgeInsets.zero,
-        icon: const Icon(
-          LucideIcons.audioLines,
-          key: ValueKey('workspace-logo'),
-          semanticLabel: 'Rhythm Cop',
-          size: 20,
-        ),
+        icon: const AppLogo(key: ValueKey('workspace-logo'), size: 24),
       ),
     ),
   );
@@ -974,22 +984,19 @@ class _HomePageState extends State<HomePage> {
                 )
               : const SizedBox.shrink(),
         ),
-        if (widget.onLogout != null)
-          TextButton(onPressed: _logout, child: const Text('退出登录')),
-        if (widget.cloudLibrary != null)
-          IconButton(
-            tooltip: '刷新云端练习库',
-            onPressed: () {
-              _refreshLeft();
-              _refreshHistory();
-              if (_page.value == _WorkspacePage.calendar) {
-                _showSchedule(_practiceDate);
-              } else if (_page.value == _WorkspacePage.practice) {
-                _showPracticeOverview(_practiceLocation);
-              }
-            },
-            icon: const Icon(Icons.refresh),
-          ),
+        IconButton(
+          tooltip: '刷新云端练习库',
+          onPressed: () {
+            _refreshLeft();
+            _refreshHistory();
+            if (_page.value == _WorkspacePage.calendar) {
+              _showSchedule(_practiceDate);
+            } else if (_page.value == _WorkspacePage.practice) {
+              _showPracticeOverview(_practiceLocation);
+            }
+          },
+          icon: const Icon(Icons.refresh),
+        ),
         if (widget.customWindowFrame)
           const SizedBox(
             width: 158,
@@ -1002,7 +1009,9 @@ class _HomePageState extends State<HomePage> {
 
   Future<void> _logout() async {
     await c.prepareExit();
-    if (mounted && await c.protectTake() && mounted) widget.onLogout?.call();
+    if (!mounted || !await c.protectTake() || !mounted) return;
+    await c.shutdown();
+    if (mounted) widget.onLogout?.call();
   }
 
   Widget _workspaceNavigation() => AnimatedBuilder(
@@ -1054,16 +1063,65 @@ class _HomePageState extends State<HomePage> {
             ],
           ),
         ),
+        IconButton(
+          tooltip: '用户信息',
+          onPressed: () => _showSettings(showAccount: true),
+          icon: const CircleAvatar(
+            radius: 14,
+            backgroundColor: RhythmColors.mint,
+            foregroundColor: RhythmColors.accent,
+            child: Icon(Icons.person, size: 20),
+          ),
+        ),
         _workspaceAction(
           tooltip: '设置',
           icon: Icons.settings_outlined,
-          onPressed: c.settingsLocked
-              ? null
-              : () => _audioStatusBar.showSystemSettings(context),
+          onPressed: c.settingsLocked ? null : () => _showSettings(),
         ),
       ],
     ),
   );
+
+  Future<void> _showSettings({bool showAccount = false}) =>
+      _audioStatusBar.showSystemSettings(
+        context,
+        showAccount: showAccount,
+        accountBuilder: (dialogContext) => Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            const Align(
+              alignment: Alignment.centerLeft,
+              child: CircleAvatar(
+                radius: 30,
+                backgroundColor: RhythmColors.mint,
+                foregroundColor: RhythmColors.accent,
+                child: Icon(Icons.person, size: 36),
+              ),
+            ),
+            const SizedBox(height: 20),
+            Text('账号', style: Theme.of(dialogContext).textTheme.bodySmall),
+            SelectableText(widget.accountContact ?? '未提供'),
+            const SizedBox(height: 16),
+            Text('用户 ID', style: Theme.of(dialogContext).textTheme.bodySmall),
+            SelectableText(widget.accountId ?? '未提供'),
+            const SizedBox(height: 16),
+            Text(widget.accountId == null ? '尚未登录' : '当前状态：已登录'),
+            if (widget.onLogout != null) ...[
+              const SizedBox(height: 24),
+              Align(
+                alignment: Alignment.centerLeft,
+                child: ShadButton.destructive(
+                  onPressed: () {
+                    Navigator.of(dialogContext).pop();
+                    unawaited(_logout());
+                  },
+                  child: const Text('退出登录'),
+                ),
+              ),
+            ],
+          ],
+        ),
+      );
 
   void _quickStart() {
     _previewPracticeScore = true;
@@ -2007,13 +2065,16 @@ class _HomePageState extends State<HomePage> {
                               : project == null
                               ? const Center(child: Text('暂无谱面'))
                               : PracticeScore(
-                                  cloudScore: widget.cloudScore,
+                                  cloudScore: c.cloudScore,
                                   key: project.isQuickStart
                                       ? _quickScoreKey
                                       : ValueKey((project.id, item?.id)),
                                   log: c.practiceLog,
-                                  renderer: const AlphaTabScoreRenderer(
+                                  renderer: AlphaTabScoreRenderer(
                                     usePracticeTempo: true,
+                                    cloud: CloudScore.useCloudRendering
+                                        ? c.cloudScore
+                                        : null,
                                   ),
                                   practiceSettings: c.metronome.value,
                                   recording: c.isCapturing,
@@ -2092,6 +2153,7 @@ class _HomePageState extends State<HomePage> {
       key: ObjectKey(c.takeScoreSession),
       score: score,
       source: c.takeNotation,
+      cloud: CloudScore.useCloudRendering ? c.cloudScore : null,
       timeline: timeline,
       settings: c.displaySettings.value,
       onsets: c.allOnsets.value,

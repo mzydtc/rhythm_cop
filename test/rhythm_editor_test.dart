@@ -1,9 +1,9 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:rhythm_cop/src/models/rhythm_draft.dart';
-import 'package:rhythm_cop/src/services/musicxml_score_loader.dart';
-import 'package:rhythm_cop/src/services/rhythm_draft_codec.dart';
-import 'package:rhythm_cop/src/ui/rhythm_editor.dart';
+import 'package:beatpeck/src/models/rhythm_draft.dart';
+import 'package:beatpeck/src/services/musicxml_score_loader.dart';
+import 'package:beatpeck/src/services/rhythm_draft_codec.dart';
+import 'package:beatpeck/src/ui/rhythm_editor.dart';
 
 const _addAttack = ValueKey('rhythm-editor-add-event');
 const _eighthNote = ValueKey('rhythm-editor-note-eighth');

@@ -8,6 +8,7 @@ import '../services/practice_log.dart';
 import '../services/practice_plan_generator.dart';
 import '../services/practice_recommendation_report.dart';
 import '../services/recording_history.dart';
+import '../services/score_renderer.dart';
 import 'global_practice_statistics.dart';
 import 'practice_schedule.dart';
 import 'practice_planner.dart';
@@ -39,7 +40,7 @@ class PracticePage extends StatefulWidget {
     this.allowStatistics = true,
     this.allowScore = true,
     this.onCloudStatistics,
-    this.cloudScore,
+    required this.cloudScore,
   });
 
   final AudioController controller;
@@ -53,7 +54,7 @@ class PracticePage extends StatefulWidget {
   final void Function(PracticeProject, PracticeItem?) onHistory;
   final bool allowHistory, allowStatistics, allowScore;
   final VoidCallback? onCloudStatistics;
-  final CloudScore? cloudScore;
+  final CloudScore cloudScore;
 
   @override
   State<PracticePage> createState() => PracticePageState();
@@ -618,7 +619,7 @@ class PracticePageState extends State<PracticePage> {
       final statistics = _statistics!;
       final project = statistics.project;
       final item = statistics.item;
-      final local = GlobalPracticeStatistics(
+      final statisticsView = GlobalPracticeStatistics(
         entries: statistics.entries,
         generatedHistory: statistics.generatedHistory,
         listRecordings: widget.allowHistory ? _controller.listHistory : null,
@@ -631,7 +632,7 @@ class PracticePageState extends State<PracticePage> {
             : '${item?.name ?? project.name} · 统计分析',
         onScopeDetails: project == null ? null : () => showScope(project, item),
       );
-      if (widget.onCloudStatistics == null) return local;
+      if (widget.onCloudStatistics == null) return statisticsView;
       return Column(
         children: [
           Align(
@@ -641,7 +642,7 @@ class PracticePageState extends State<PracticePage> {
               child: const Text('云端练习统计'),
             ),
           ),
-          Expanded(child: local),
+          Expanded(child: statisticsView),
         ],
       );
     }
@@ -842,6 +843,11 @@ class PracticePageState extends State<PracticePage> {
                 ? const Center(child: Text('当前账号未开通乐谱解析'))
                 : PracticeScore(
                     cloudScore: widget.cloudScore,
+                    renderer: AlphaTabScoreRenderer(
+                      cloud: CloudScore.useCloudRendering
+                          ? widget.cloudScore
+                          : null,
+                    ),
                     key: ValueKey((project.id, item.id)),
                     log: _log,
                     recording: widget.controller.isCapturing,

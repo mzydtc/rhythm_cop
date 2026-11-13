@@ -27,4 +27,7 @@ try:
 finally:
     seccomp.seccomp_release(context)
 
+if len(sys.argv) == 5:
+    node = "/usr/local/bin/node"
+    os.execve(node, [node, "/worker/render_score.mjs", *sys.argv[1:]], os.environ)
 os.execve("/worker/parse-score", ["/worker/parse-score", sys.argv[1]], os.environ)

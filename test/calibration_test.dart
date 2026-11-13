@@ -1,5 +1,5 @@
 import 'package:flutter_test/flutter_test.dart';
-import 'package:rhythm_cop/src/services/calibration.dart';
+import 'package:beatpeck/src/services/calibration.dart';
 
 void main() {
   test('fixed offset is not filtered by the practice tolerance', () {

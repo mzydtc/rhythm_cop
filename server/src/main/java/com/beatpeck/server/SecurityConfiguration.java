@@ -1,4 +1,4 @@
-package com.rhythmcop.server;
+package com.beatpeck.server;
 
 import java.io.IOException;
 import jakarta.servlet.FilterChain;

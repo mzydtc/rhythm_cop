@@ -1,4 +1,3 @@
-import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:archive/archive.dart';
@@ -77,28 +76,19 @@ class CloudAssets {
     return bytes;
   }
 
-  static Future<List<int>> pack(Directory directory) async {
+  static List<int> pack(Map<String, List<int>> files) {
     final archive = Archive();
-    final root = directory.absolute.uri;
     var total = 0;
-    final files =
-        (await directory.list(recursive: true, followLinks: false).toList())
-            .whereType<File>()
-            .toList()
-          ..sort((a, b) => a.path.compareTo(b.path));
-    for (final file in files) {
-      final path = file.absolute.uri.pathSegments
-          .skip(root.pathSegments.length - 1)
-          .join('/');
+    for (final path in files.keys.toList()..sort()) {
       if (path.split('/').any((part) => part.startsWith('.')) ||
           path == 'view.json') {
         continue;
       }
-      total += await file.length();
+      final data = files[path]!;
+      total += data.length;
       if (total > maxBytes || archive.length >= 1000) {
         throw const AccountApiException(413, 'ASSET_TOO_LARGE');
       }
-      final data = await file.readAsBytes();
       archive.addFile(
         ArchiveFile(path, data.length, data)
           ..lastModTime = 0
@@ -108,7 +98,7 @@ class CloudAssets {
     return ZipEncoder().encode(archive)!;
   }
 
-  static Future<void> unpack(List<int> bytes, Directory directory) async {
+  static Map<String, Uint8List> unpack(List<int> bytes) {
     final headers = ZipDirectory.read(InputStream(bytes)).fileHeaders;
     if (headers.length > 1000 ||
         headers.any(
@@ -120,6 +110,7 @@ class CloudAssets {
     }
     final archive = ZipDecoder().decodeBytes(bytes);
     final seen = <String>{};
+    final files = <String, Uint8List>{};
     var total = 0;
     if (archive.length > 1000) throw const FormatException('云端文件包包含过多文件。');
     for (final entry in archive) {
@@ -149,9 +140,10 @@ class CloudAssets {
       if (content.length != entry.size) {
         throw const FormatException('云端文件包不完整。');
       }
-      final file = File('${directory.path}/${entry.name}');
-      await file.parent.create(recursive: true);
-      await file.writeAsBytes(content, flush: true);
+      files[entry.name] = content is Uint8List
+          ? content
+          : Uint8List.fromList(content);
     }
+    return files;
   }
 }

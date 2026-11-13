@@ -16,16 +16,16 @@ import '../models/practice_timing.dart';
 import '../models/rhythm_score.dart';
 import '../models/subdivision.dart';
 import 'account_client.dart';
+import 'local_data.dart';
 import 'cloud_practice.dart';
 import 'cloud_score.dart';
 import 'cloud_library.dart';
 import 'audio_backend.dart';
 import 'calibration.dart';
-import 'guitar_pro_score_loader.dart';
-import 'musicxml_score_loader.dart';
 import 'native_bridge.dart' show NativeBridge, Vst3Configuration;
 import 'prepared_guitar_pro_score.dart';
 import 'practice_log.dart';
+import 'recording_audio.dart';
 import 'recording_history.dart';
 import 'rhythm_analyzer.dart';
 import 'score_loader.dart';
@@ -57,21 +57,17 @@ enum MetronomeSound {
 class AudioController extends ChangeNotifier {
   AudioController({
     AudioBackend? backend,
-    this.settingsFile,
-    RhythmScoreLoaders? scoreLoaders,
+    LocalData? storage,
+    Directory? storageRoot,
     bool Function(WorkspaceFeature)? allows,
     this.cloud,
-    this.cloudScore,
-    this.cloudLibrary,
+    required this.cloudScore,
+    required this.cloudLibrary,
   }) : _bridge = backend ?? NativeBridge.instance,
        _allows = allows,
-       _scoreLoaders =
-           scoreLoaders ??
-           RhythmScoreLoaders(const [
-             MusicXmlScoreLoader(),
-             GuitarProScoreLoader(),
-           ], compile: const MusicXmlScoreCompiler().parse),
-       _persistPreferences = backend == null || settingsFile != null {
+       _storage = storage ?? LocalData.memory(),
+       _storageRoot = storageRoot,
+       _persistPreferences = storage != null {
     _rhythm = RhythmAnalyzer(settings: metronome.value);
     metronome.addListener(_onSettingsChanged);
     _bridge.audioChunk.addListener(_onAudioChunk);
@@ -92,13 +88,19 @@ class AudioController extends ChangeNotifier {
 
   final AudioBackend _bridge;
   final CloudPractice? cloud;
-  final CloudScore? cloudScore;
-  final CloudLibrary? cloudLibrary;
+  final CloudScore cloudScore;
+  final CloudLibrary cloudLibrary;
   final bool Function(WorkspaceFeature)? _allows;
   bool _permitted(WorkspaceFeature feature) => _allows?.call(feature) ?? true;
-  final RhythmScoreLoaders _scoreLoaders;
   final bool _persistPreferences;
-  final File? settingsFile;
+  final LocalData _storage;
+  final Directory? _storageRoot;
+  late final _localRoot =
+      _storageRoot ??
+      Directory(
+        '${Directory.systemTemp.path}/beatpeck-session-${newLocalId()}',
+      );
+  late final _preferences = _storage.bucket('settings');
   SessionBackend? get transport =>
       _bridge is SessionBackend ? _bridge as SessionBackend : null;
   ValueListenable<double?>? get _analysisProgress => switch (_bridge) {
@@ -317,6 +319,7 @@ class AudioController extends ChangeNotifier {
   bool _playbackLoaded = false, _finishingCalibration = false;
   bool _calibrationIncomplete = false;
   Directory? _temporaryDirectory;
+  String? _decodedTakePath;
   StreamSubscription<DetectedOnset>? _onsetSub;
   StreamSubscription<void>? _completionSub;
   StreamSubscription<LiveAudioIssue>? _liveIssueSub;
@@ -325,6 +328,8 @@ class AudioController extends ChangeNotifier {
   bool _disposed = false;
   bool _saving = false;
   bool historyEnabled = false;
+  RecordingFormat _recordingFormat = RecordingFormat.wav;
+  RecordingFormat get recordingFormat => _recordingFormat;
   final historyRevision = ValueNotifier(0);
   static const minDetectionGateDb = -90.0;
   static const maxDetectionGateDb = 0.0;
@@ -332,21 +337,18 @@ class AudioController extends ChangeNotifier {
   double _detectionGateDb = -40.0;
   bool get detectionGateEnabled => _detectionGateEnabled;
   double get detectionGateDb => _detectionGateDb;
+  late final _accountBucket = LocalData.accountBucket(cloudLibrary.accountId);
   late final _history = RecordingHistory(
-    Directory(
-      cloudLibrary == null
-          ? '${_preferences.parent.path}/history'
-          : '${_preferences.parent.path}/accounts/${Uri.encodeComponent(cloudLibrary!.accountId)}/history',
-    ),
-    assets: cloudLibrary?.assets,
+    LocalData.audioDirectory(_localRoot, cloudLibrary.accountId),
+    assets: cloudLibrary.assets,
+    storage: _storage,
+    bucket: '$_accountBucket/history',
   );
   late final practiceLog = PracticeLog(
-    Directory(
-      cloudLibrary == null
-          ? '${_preferences.parent.path}/practice'
-          : '${_preferences.parent.path}/accounts/${Uri.encodeComponent(cloudLibrary!.accountId)}/practice',
-    ),
+    Directory('${_localRoot.path}/$_accountBucket/practice'),
     cloudLibrary: cloudLibrary,
+    storage: _storage,
+    bucket: '$_accountBucket/practice',
   );
   PracticeProject? _practiceProject, _takeProject;
   PracticeProject? get practiceProject => _practiceProject;
@@ -915,14 +917,11 @@ class AudioController extends ChangeNotifier {
     }
   }
 
-  Future<RhythmScoreDocument> loadScore(String path) async {
+  Future<RhythmScoreDocument> _loadScore(File file) async {
     if (!_permitted(WorkspaceFeature.score)) {
       throw const AudioBackendException('当前账号未开通乐谱解析');
     }
-    final file = File(path);
-    if (cloudScore case final cloud?) return cloud.load(file);
-    final prepared = await PreparedGuitarProScore.open(file);
-    return prepared == null ? _scoreLoaders.load(file) : prepared.document();
+    return cloudScore.load(file);
   }
 
   Future<void> importAudio(
@@ -1045,7 +1044,7 @@ class AudioController extends ChangeNotifier {
     _stopStandaloneMetronome();
     errorMessage.value = null;
     bool attempted = false;
-    String? newPath;
+    String? newPath, decodedPath;
     try {
       final live = nextSource == InputSource.liveCapture;
       var settings = importSettings ?? metronome.value;
@@ -1059,11 +1058,12 @@ class AudioController extends ChangeNotifier {
         if (score != null) {
           throw const AudioBackendException('请选择一个谱例来源。');
         }
-        final document = await loadScore(scorePath);
+        final scoreFile = File(scorePath);
+        final document = await _loadScore(scoreFile);
         if (_disposed) return false;
         final track = document.track(scoreTrackId);
         sessionScore = track.score;
-        sessionNotation = await _readTakeNotation(scorePath, document, track);
+        sessionNotation = await _readTakeNotation(scoreFile, document, track);
       } else if (scoreTrackId != null) {
         throw const AudioBackendException('指定练习声部需要提供谱例文件。');
       }
@@ -1176,7 +1176,7 @@ class AudioController extends ChangeNotifier {
           transport!.control(2, metronomeOn.value ? 1 : 0);
           try {
             _temporaryDirectory ??= await Directory.systemTemp.createTemp(
-              'rhythm-cop-',
+              'beatpeck-',
             );
             newPath =
                 '${_temporaryDirectory!.path}/take-${DateTime.now().microsecondsSinceEpoch}.wav';
@@ -1202,13 +1202,17 @@ class AudioController extends ChangeNotifier {
       } else {
         _startingFileAnalysis = true;
         _changed();
-        final path = filePath ?? selectedFilePath.value;
+        final path = history?.audio.path ?? filePath ?? selectedFilePath.value;
         if (path == null) throw const AudioBackendException('请先选择音频文件。');
         if (_disposed) return false;
         await transport?.closeEngine();
         _playbackLoaded = false;
+        if (history != null &&
+            RecordingFormat.fromPath(path)?.compressed == true) {
+          decodedPath = await _decodeRecording(path);
+        }
         attempted = true;
-        await _bridge.startFileAnalysis(path);
+        await _bridge.startFileAnalysis(decodedPath ?? path);
         newPath = path;
         _captureOriginMs = 0;
       }
@@ -1217,6 +1221,8 @@ class AudioController extends ChangeNotifier {
         return false;
       }
       final oldPath = takePath;
+      final oldDecodedPath = _decodedTakePath;
+      _decodedTakePath = decodedPath;
       inputSource.value = nextSource;
       if (!live) selectedFilePath.value = newPath;
       analysisComplete.value = false;
@@ -1284,6 +1290,7 @@ class AudioController extends ChangeNotifier {
       _listenOnsets();
       _syncControls();
       if (oldPath != newPath) _deleteTemporary(oldPath);
+      _deleteTemporary(oldDecodedPath);
       return true;
     } catch (e) {
       if (attempted) {
@@ -1292,6 +1299,7 @@ class AudioController extends ChangeNotifier {
         } catch (_) {}
       }
       if (nextSource == InputSource.liveCapture) _deleteTemporary(newPath);
+      _deleteTemporary(decodedPath);
       if (!_disposed) {
         errorMessage.value = history == null
             ? _messageFor(e)
@@ -1335,12 +1343,11 @@ class AudioController extends ChangeNotifier {
   }
 
   Future<PlaybackScoreSource?> _readTakeNotation(
-    String path,
+    File file,
     RhythmScoreDocument document,
     RhythmScoreTrack track, {
     ScoreNotation notation = ScoreNotation.combined,
   }) async {
-    final file = File(path);
     final index = track.notationTrackIndex ?? document.tracks.indexOf(track);
     final prepared = await PreparedGuitarProScore.open(file);
     return readPlaybackScoreSource(
@@ -1354,43 +1361,15 @@ class AudioController extends ChangeNotifier {
   Future<({RhythmScore score, PlaybackScoreSource? notation})>
   _loadPracticeScore(PracticeScoreSelection selection) async {
     final file = selection.file;
-    final index = selection.trackIndex;
-    final mode = selection.notation;
-    if (cloudScore != null) {
-      final document = await loadScore(file.path);
-      final track = _practiceScoreTrack(document, selection);
-      return (
-        score: track.score,
-        notation: await _readTakeNotation(
-          file.path,
-          document,
-          track,
-          notation: mode,
-        ),
-      );
-    }
-    final prepared = await PreparedGuitarProScore.open(file);
-    if (prepared != null) {
-      final track = await prepared.track(index);
-      return (
-        score: track.score,
-        notation: await readPlaybackScoreSource(
-          file,
-          index,
-          notation: mode,
-          engraving: prepared.engraving(index, mode, writtenTempo: false),
-        ),
-      );
-    }
-    final document = await _scoreLoaders.load(file);
+    final document = await _loadScore(file);
     final track = _practiceScoreTrack(document, selection);
     return (
       score: track.score,
       notation: await _readTakeNotation(
-        file.path,
+        file,
         document,
         track,
-        notation: mode,
+        notation: selection.notation,
       ),
     );
   }
@@ -1565,7 +1544,7 @@ class AudioController extends ChangeNotifier {
           cloud!.record(project.scopeName(_takeItem), session).catchError((
             Object _,
           ) {
-            if (!_disposed) errorMessage.value = '练习已保存到本机，打开云端练习历史可重试同步。';
+            if (!_disposed) errorMessage.value = '练习明细已保存到云端，摘要同步失败，请打开练习历史重试。';
           }),
         );
       }
@@ -1584,6 +1563,7 @@ class AudioController extends ChangeNotifier {
         settings: takeSettings!,
         practiceStartMs: practiceStartMs,
         statistics: originalStatistics,
+        format: recordingFormat,
         score: takeScore,
         loopScore: takeLoopsScore,
         notation: _takeNotation,
@@ -1624,6 +1604,13 @@ class AudioController extends ChangeNotifier {
     _changed();
   }
 
+  void setRecordingFormat(RecordingFormat format) {
+    if (settingsLocked || format == _recordingFormat) return;
+    _recordingFormat = format;
+    _queuePreferencesWrite();
+    _changed();
+  }
+
   void updateDetectionGate({bool? enabled, double? db}) {
     if (settingsLocked || (db != null && !db.isFinite)) return;
     final nextEnabled = enabled ?? _detectionGateEnabled;
@@ -1646,15 +1633,11 @@ class AudioController extends ChangeNotifier {
     }
   }
 
-  Future<bool> loadHistory(RecordingEntry entry) => _start(
-    source: InputSource.fileImport,
-    filePath: entry.audio.path,
-    history: entry,
-  );
+  Future<bool> loadHistory(RecordingEntry entry) =>
+      _start(source: InputSource.fileImport, history: entry);
 
   Future<bool> loadHistoryAt(RecordingEntry entry, double positionMs) => _start(
     source: InputSource.fileImport,
-    filePath: entry.audio.path,
     history: entry,
     initialPlaybackMs: positionMs,
   );
@@ -1949,7 +1932,12 @@ class AudioController extends ChangeNotifier {
     try {
       await _openEngine();
       if (!_playbackLoaded) {
-        await transport!.loadPlayback(takePath!);
+        final path = takePath!;
+        if (!takeImported &&
+            RecordingFormat.fromPath(path)?.compressed == true) {
+          _decodedTakePath ??= await _decodeRecording(path);
+        }
+        await transport!.loadPlayback(_decodedTakePath ?? path);
         _playbackLoaded = true;
       }
       if (_bridge case final NativeBridge bridge) {
@@ -2001,32 +1989,37 @@ class AudioController extends ChangeNotifier {
     final wasBusy = isBusy.value;
     isBusy.value = true;
     try {
+      final format = recordingFormat;
       path ??= chooseSavePath != null
           ? await chooseSavePath!()
           : (await getSaveLocation(
               suggestedName:
-                  'Rhythm-Cop-${DateTime.now().toIso8601String().replaceAll(':', '-')}.wav',
+                  'BeatPeck-${DateTime.now().toIso8601String().replaceAll(':', '-')}.${format.extension}',
               acceptedTypeGroups: [
-                const XTypeGroup(label: 'WAV 音频', extensions: ['wav']),
+                XTypeGroup(
+                  label: format.label,
+                  extensions: [format.extension],
+                  uniformTypeIdentifiers: [format.uniformTypeIdentifier],
+                ),
               ],
             ))?.path;
       if (path == null) return false;
-      if (!path.toLowerCase().endsWith('.wav')) path = '$path.wav';
+      final pathFormat = RecordingFormat.fromPath(path);
+      if (pathFormat != format) {
+        if (pathFormat != null) {
+          path = path.substring(
+            0,
+            path.length - pathFormat.extension.length - 1,
+          );
+        }
+        path = '$path.${format.extension}';
+      }
       final source = File(takePath!);
       if (source.absolute.path.toLowerCase() ==
           File(path).absolute.path.toLowerCase()) {
         throw const AudioBackendException('请选择其他文件名，不能覆盖当前片段的源文件。');
       }
-      if (_vst3Enabled ||
-          (takeImported && !takePath!.toLowerCase().endsWith('.wav'))) {
-        final bridge = _bridge;
-        if (bridge is! NativeBridge) {
-          throw const AudioBackendException('导出引擎不可用');
-        }
-        await bridge.exportWav(takePath!, path);
-      } else {
-        await source.copy(path);
-      }
+      await _exportRecording(source, File(path), format);
       savedPath = path;
       unsaved = false;
       _changed();
@@ -2044,6 +2037,68 @@ class AudioController extends ChangeNotifier {
     }
   }
 
+  Future<void> _exportRecording(
+    File source,
+    File destination,
+    RecordingFormat format,
+  ) async {
+    final sourceFormat = RecordingFormat.fromPath(source.path);
+    if (!_vst3Enabled && sourceFormat == format) {
+      await source.copy(destination.path);
+      return;
+    }
+    final staging = await Directory.systemTemp.createTemp('beatpeck-export-');
+    try {
+      final output = File.fromUri(staging.uri.resolve(format.fileName));
+      var input = _decodedTakePath == null ? source : File(_decodedTakePath!);
+      if (takeImported && _decodedTakePath == null && Platform.isMacOS) {
+        // The open panel grants access to the app, not its encoder process.
+        final stagedSource = File.fromUri(staging.uri.resolve('source'));
+        input = await source.copy(stagedSource.path);
+      }
+      if (_vst3Enabled || sourceFormat == null) {
+        final bridge = _bridge;
+        if (bridge is! NativeBridge) {
+          throw const AudioBackendException('导出引擎不可用');
+        }
+        if (_vst3Enabled &&
+            sourceFormat?.compressed == true &&
+            _decodedTakePath == null) {
+          input = await transcodeRecording(
+            input,
+            File.fromUri(staging.uri.resolve('decoded.wav')),
+            RecordingFormat.wav,
+          );
+        }
+        final rendered = File.fromUri(staging.uri.resolve('rendered.wav'));
+        await bridge.exportWav(input.path, rendered.path);
+        input = rendered;
+      }
+      if (RecordingFormat.fromPath(input.path) != format) {
+        input = await transcodeRecording(input, output, format);
+      }
+      await input.copy(destination.path);
+    } finally {
+      await staging.delete(recursive: true);
+    }
+  }
+
+  // Decode the container edit list before reusing the recording's timing grid.
+  Future<String> _decodeRecording(String path) async {
+    final temporary = _temporaryDirectory ??= await Directory.systemTemp
+        .createTemp('beatpeck-');
+    final decoded = File.fromUri(
+      temporary.uri.resolve('decoded-${newLocalId()}.wav'),
+    );
+    try {
+      await transcodeRecording(File(path), decoded, RecordingFormat.wav);
+      return decoded.path;
+    } catch (_) {
+      _deleteTemporary(decoded.path);
+      rethrow;
+    }
+  }
+
   void _deleteTemporary(String? path) {
     if (path != null &&
         _temporaryDirectory != null &&
@@ -2056,6 +2111,8 @@ class AudioController extends ChangeNotifier {
     if (settingsLocked) return;
     pause();
     _deleteTemporary(takePath);
+    _deleteTemporary(_decodedTakePath);
+    _decodedTakePath = null;
     hasTake = false;
     unsaved = false;
     detectionIncomplete = false;
@@ -2168,24 +2225,15 @@ class AudioController extends ChangeNotifier {
     _changed();
   }
 
-  File get _preferences =>
-      settingsFile ?? File('${_preferencesBase.path}/RhythmCop/settings.json');
-  Directory get _preferencesBase {
-    final appData = Platform.environment['APPDATA'];
-    if (appData != null) return Directory(appData);
-    final home = Platform.environment['HOME'];
-    if (Platform.isMacOS && home != null) {
-      return Directory('$home/Library/Application Support');
-    }
-    return Directory.systemTemp;
-  }
-
   void _loadPreferences() {
     try {
-      if (!_preferences.existsSync()) return;
-      final data =
-          jsonDecode(_preferences.readAsStringSync()) as Map<String, dynamic>;
+      final preferences = _preferences.text('preferences');
+      if (preferences == null) return;
+      final data = jsonDecode(preferences) as Map<String, dynamic>;
       historyEnabled = data['historyEnabled'] == true;
+      _recordingFormat =
+          RecordingFormat.fromName(data['recordingFormat']) ??
+          RecordingFormat.wav;
       if (data['practiceProjectId'] case final String id) {
         _practiceSelectionLoad = _restorePracticeSelection(
           id,
@@ -2305,6 +2353,7 @@ class AudioController extends ChangeNotifier {
       final data = jsonEncode({
         'calibrationByConfiguration': _calibrationByConfiguration,
         'historyEnabled': historyEnabled,
+        'recordingFormat': recordingFormat.name,
         'practiceProjectId': _practiceProject?.id,
         'practiceItemId': _practiceItem?.id,
         'detectionGateEnabled': _detectionGateEnabled,
@@ -2338,17 +2387,7 @@ class AudioController extends ChangeNotifier {
         'clickPan': clickPan,
         'playbackVolume': playbackVolume,
       });
-      final file = _preferences;
-      await file.parent.create(recursive: true);
-      final staging = await file.parent.createTemp('.settings-');
-      try {
-        final pending = await File.fromUri(
-          staging.uri.resolve('settings.json'),
-        ).writeAsString(data, flush: true);
-        await pending.rename(file.absolute.path);
-      } finally {
-        await staging.delete(recursive: true);
-      }
+      _preferences.writeText('preferences', data);
     } catch (e) {
       if (!_disposed) errorMessage.value = '设置未能保存：$e';
     }

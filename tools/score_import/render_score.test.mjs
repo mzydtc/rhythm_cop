@@ -10,7 +10,7 @@ import { exporter, importer, model } from '@coderline/alphatab';
 import { renderScoreFile } from './render_score.mjs';
 
 async function withScore(name, source, run) {
-  const directory = await mkdtemp(join(tmpdir(), 'rhythm-cop-render-'));
+  const directory = await mkdtemp(join(tmpdir(), 'beatpeck-render-'));
   const path = join(directory, name);
   try {
     await writeFile(path, source);
@@ -78,14 +78,14 @@ test('practice engraving hides the written tempo and keeps playback anchors', as
   });
 });
 
-test('prepares scoring and both preview variants for every track in a single invocation', async () => {
+test('prepares only both preview variants for every track in a single invocation', async () => {
   const score = importer.ScoreLoader.loadAlphaTex(String.raw`
     \tempo 137
     \track "Electric Guitar" :4 3.6 5.6 3.5 5.5 |
     \track "Drums" \instrument percussion :4 36 38 36 38
   `);
   await withScore('prepared score.gp', new exporter.Gp7Exporter().export(score), async path => {
-    const directory = await mkdtemp(join(tmpdir(), 'rhythm-cop-prepared-'));
+    const directory = await mkdtemp(join(tmpdir(), 'beatpeck-prepared-'));
     try {
       const script = fileURLToPath(new URL('./render_score.mjs', import.meta.url));
       const { stdout } = await promisify(execFile)(process.execPath, [script, path, 'prepare', directory]);
@@ -96,12 +96,8 @@ test('prepares scoring and both preview variants for every track in a single inv
       assert.deepEqual(JSON.parse(stdout), { tracks });
       const modes = [[0, 'standard'], [0, 'tablature'], [0, 'combined'], [1, 'standard']];
       assert.deepEqual((await readdir(directory)).sort(), [
-        'rhythm.xml',
         ...modes.flatMap(([index, mode]) => [`track-${index}-${mode}.json`, `track-${index}-${mode}-written.json`]),
       ].sort());
-      const rhythmXml = await readFile(join(directory, 'rhythm.xml'), 'utf8');
-      assert.match(rhythmXml, /<part-name>Electric Guitar<\/part-name>/);
-      assert.match(rhythmXml, /<part-name>Drums<\/part-name>/);
       for (const [index, mode] of modes) {
         const practice = JSON.parse(await readFile(join(directory, `track-${index}-${mode}.json`), 'utf8'));
         const written = JSON.parse(await readFile(join(directory, `track-${index}-${mode}-written.json`), 'utf8'));

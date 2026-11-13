@@ -1,11 +1,11 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:rhythm_cop/src/models/metronome_settings.dart';
-import 'package:rhythm_cop/src/models/onset_event.dart';
-import 'package:rhythm_cop/src/models/rhythm_score.dart';
-import 'package:rhythm_cop/src/models/subdivision.dart';
-import 'package:rhythm_cop/src/ui/rhythm_theme.dart';
-import 'package:rhythm_cop/src/ui/session_score.dart';
+import 'package:beatpeck/src/models/metronome_settings.dart';
+import 'package:beatpeck/src/models/onset_event.dart';
+import 'package:beatpeck/src/models/rhythm_score.dart';
+import 'package:beatpeck/src/models/subdivision.dart';
+import 'package:beatpeck/src/ui/rhythm_theme.dart';
+import 'package:beatpeck/src/ui/session_score.dart';
 
 void main() {
   const settings = MetronomeSettings(

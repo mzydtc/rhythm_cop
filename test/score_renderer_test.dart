@@ -1,14 +1,44 @@
+import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
-import 'package:rhythm_cop/src/models/rhythm_draft.dart';
-import 'package:rhythm_cop/src/models/rhythm_score.dart';
-import 'package:rhythm_cop/src/services/musicxml_score_loader.dart';
-import 'package:rhythm_cop/src/services/rhythm_draft_codec.dart';
-import 'package:rhythm_cop/src/services/score_loader.dart';
-import 'package:rhythm_cop/src/services/score_renderer.dart';
+import 'package:beatpeck/src/models/rhythm_draft.dart';
+import 'package:beatpeck/src/models/rhythm_score.dart';
+import 'package:beatpeck/src/services/account_client.dart';
+import 'package:beatpeck/src/services/cloud_score.dart';
+import 'package:beatpeck/src/services/musicxml_score_loader.dart';
+import 'package:beatpeck/src/services/rhythm_draft_codec.dart';
+import 'package:beatpeck/src/services/score_loader.dart';
+import 'package:beatpeck/src/services/score_renderer.dart';
 
 void main() {
+  test('cloud preview and playback render without a local score tool', () async {
+    final directory = await Directory.systemTemp.createTemp('cloud-score-');
+    addTearDown(() => directory.delete(recursive: true));
+    final score = File.fromUri(directory.uri.resolve('score.gp'));
+    await score.writeAsBytes([1, 2, 3]);
+    final client = _CloudRenderClient();
+    final renderer = AlphaTabScoreRenderer(
+      cloud: CloudScore(client, () => 'test-token'),
+      nodeExecutable: 'missing-local-node',
+    );
+
+    final preview = await renderer.render(score, trackIndex: 2);
+    expect(preview.title, 'Cloud score');
+    final source = (await readPlaybackScoreSource(score, 2))!;
+    final playback = await renderer.renderForPlayback(
+      source,
+      RhythmScore(
+        attacks: const [(numerator: 0, denominator: 1)],
+        duration: (numerator: 1, denominator: 1),
+      ),
+      usePracticeTempo: true,
+    );
+    expect(playback.anchors.single?.page, 0);
+    expect(client.modes, ['preview', 'practice']);
+  });
+
   final rendererSkip =
       !Directory(
         'tools/score_import/node_modules/@coderline/alphaskia',
@@ -160,4 +190,39 @@ void main() {
     },
     skip: rendererSkip,
   );
+}
+
+class _CloudRenderClient extends AccountClient {
+  final modes = <String>[];
+
+  @override
+  Future<Uint8List> renderScore(
+    String token,
+    String format,
+    int trackIndex,
+    String notation,
+    String mode,
+    List<int> bytes,
+  ) async {
+    expect(token, 'test-token');
+    expect(format, 'gp');
+    expect(trackIndex, 2);
+    expect(notation, 'combined');
+    expect(bytes, [1, 2, 3]);
+    modes.add(mode);
+    final response = {
+      'title': 'Cloud score',
+      'tracks': [
+        {'index': 2, 'name': 'Guitar', 'hasTab': true},
+      ],
+      'pages': [
+        {'width': 20, 'height': 20, 'png': 'AA=='},
+      ],
+      'actualMode': 'combined',
+      'anchors': [
+        {'position': 0, 'page': 0, 'x': 1, 'top': 1, 'bottom': 2},
+      ],
+    };
+    return Uint8List.fromList(utf8.encode(jsonEncode(response)));
+  }
 }

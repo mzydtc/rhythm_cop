@@ -7,6 +7,10 @@ import 'package:flutter/services.dart';
 import 'package:window_manager/window_manager.dart';
 
 import '../services/account_client.dart';
+import '../services/app_updates.dart';
+import '../app_brand.dart';
+import 'app_logo.dart';
+import 'app_update_dialog.dart';
 import 'rhythm_theme.dart';
 
 String accountError(Object error) {
@@ -51,12 +55,14 @@ class AccountPage extends StatefulWidget {
     required this.onLogin,
     required this.customWindowFrame,
     this.notice,
+    this.onRetrySession,
   });
 
   final AccountClient client;
   final Future<void> Function(RegistrationChannel, String, String) onLogin;
   final bool customWindowFrame;
   final String? notice;
+  final VoidCallback? onRetrySession;
 
   @override
   State<AccountPage> createState() => _AccountPageState();
@@ -67,7 +73,14 @@ class _AccountPageState extends State<AccountPage> {
   final _password = TextEditingController();
   final _code = TextEditingController();
   final _resume = TextEditingController();
-  RegistrationChannel _channel = RegistrationChannel.email;
+  RegistrationChannel get _channel => _contact.text.contains('@')
+      ? RegistrationChannel.email
+      : RegistrationChannel.sms;
+  String get _identifier {
+    final value = _contact.text.trim();
+    return RegExp(r'^1\d{10}$').hasMatch(value) ? '+86$value' : value;
+  }
+
   RegistrationTicket? _ticket;
   RegistrationStatus? _status;
   Timer? _poll;
@@ -162,7 +175,7 @@ class _AccountPageState extends State<AccountPage> {
   }
 
   Future<void> _submit() => _run(() async {
-    final contact = _contact.text.trim();
+    final contact = _identifier;
     if (contact.isEmpty || (!_registering && _password.text.isEmpty)) {
       _message = '请填写账号信息。';
       return;
@@ -221,127 +234,189 @@ class _AccountPageState extends State<AccountPage> {
     _message = '账号已激活，请登录。';
   });
 
+  InputDecoration _decoration(String hint) => InputDecoration(hintText: hint);
+
   @override
   Widget build(BuildContext context) => Scaffold(
     body: RhythmBackdrop(
       child: Column(
         children: [
-          if (widget.customWindowFrame)
-            const SizedBox(
-              height: 36,
-              child: Row(
-                children: [
-                  Expanded(
-                    child: DragToMoveArea(
-                      child: ColoredBox(
-                        color: Colors.transparent,
-                        child: SizedBox.expand(),
-                      ),
+          SizedBox(
+            height: 40,
+            child: Row(
+              children: [
+                const Padding(
+                  padding: EdgeInsets.symmetric(horizontal: 12),
+                  child: Row(
+                    children: [
+                      AppLogo(size: 28),
+                      SizedBox(width: 8),
+                      Text(AppBrand.name, style: TextStyle(fontSize: 13)),
+                    ],
+                  ),
+                ),
+                Expanded(
+                  child: widget.customWindowFrame
+                      ? const DragToMoveArea(child: SizedBox.expand())
+                      : const SizedBox.expand(),
+                ),
+                if (AppUpdates.isSupported)
+                  IconButton(
+                    tooltip: '检查更新',
+                    onPressed: () => showAppUpdateDialog(context),
+                    icon: const Icon(
+                      Icons.system_update_alt,
+                      size: 20,
+                      color: RhythmColors.muted,
                     ),
                   ),
-                  SizedBox(
-                    width: 158,
-                    child: WindowCaption(brightness: Brightness.light),
+                if (widget.customWindowFrame)
+                  IconButton(
+                    tooltip: '关闭',
+                    onPressed: () => windowManager.close(),
+                    icon: const Icon(
+                      Icons.close,
+                      size: 20,
+                      color: RhythmColors.muted,
+                    ),
                   ),
-                ],
-              ),
+              ],
             ),
+          ),
           Expanded(
-            child: Center(
-              child: SingleChildScrollView(
-                padding: const EdgeInsets.all(24),
+            child: SingleChildScrollView(
+              padding: EdgeInsets.fromLTRB(24, _registering ? 20 : 0, 24, 20),
+              child: Center(
                 child: ConstrainedBox(
-                  constraints: const BoxConstraints(maxWidth: 440),
-                  child: Card(
-                    child: Padding(
-                      padding: const EdgeInsets.all(24),
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.stretch,
-                        mainAxisSize: MainAxisSize.min,
-                        spacing: 12,
+                  constraints: const BoxConstraints(maxWidth: 332),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      Text(
+                        _registering ? '注册账号' : '登录账号',
+                        style: Theme.of(context).textTheme.headlineSmall,
+                      ),
+                      const SizedBox(height: 40),
+                      if (widget.notice != null) ...[
+                        Text(
+                          widget.notice!,
+                          style: const TextStyle(color: RhythmColors.muted),
+                        ),
+                        const SizedBox(height: 16),
+                      ],
+                      if (!_registering && widget.onRetrySession != null)
+                        TextButton(
+                          onPressed: _busy ? null : widget.onRetrySession,
+                          child: const Text('重试恢复登录'),
+                        ),
+                      if (_ticket != null)
+                        ..._application().expand(
+                          (child) => [child, const SizedBox(height: 12)],
+                        )
+                      else if (_restoring) ...[
+                        TextField(
+                          controller: _resume,
+                          enabled: !_busy,
+                          obscureText: true,
+                          decoration: _decoration('申请凭据'),
+                        ),
+                        const SizedBox(height: 16),
+                        FilledButton(
+                          onPressed: _busy ? null : _restore,
+                          child: const Text('查询申请'),
+                        ),
+                      ] else ...[
+                        TextField(
+                          controller: _contact,
+                          enabled: !_busy,
+                          key: const Key('account-contact'),
+                          autofocus: true,
+                          keyboardType: TextInputType.emailAddress,
+                          decoration: _decoration('手机号/邮箱'),
+                          onChanged: (_) => setState(() {}),
+                          textInputAction: TextInputAction.next,
+                        ),
+                        const SizedBox(height: 15),
+                        _passwordField(
+                          '密码',
+                          onSubmitted: (_) {
+                            if (!_registering) _submit();
+                          },
+                        ),
+                        const SizedBox(height: 15),
+                        if (_registering) ...[
+                          const Text(
+                            '注册需管理员审核，审核通过后发送验证码。',
+                            style: TextStyle(
+                              color: RhythmColors.muted,
+                              fontSize: 13,
+                              height: 1.6,
+                            ),
+                          ),
+                          const SizedBox(height: 15),
+                        ],
+                        FilledButton(
+                          key: const Key('account-submit'),
+                          onPressed:
+                              _busy ||
+                                  _contact.text.trim().isEmpty ||
+                                  _password.text.isEmpty
+                              ? null
+                              : _submit,
+                          child: Text(_registering ? '注册' : '登录'),
+                        ),
+                        if (!_registering)
+                          TextButton(
+                            onPressed: _busy
+                                ? null
+                                : () => setState(() {
+                                    _message = '请联系管理员协助重置密码。';
+                                  }),
+                            style: TextButton.styleFrom(
+                              foregroundColor: RhythmColors.muted,
+                            ),
+                            child: const Text('忘记密码'),
+                          )
+                        else
+                          TextButton(
+                            onPressed: _busy
+                                ? null
+                                : () => setState(() {
+                                    _restoring = true;
+                                    _message = null;
+                                  }),
+                            child: const Text('恢复已有申请'),
+                          ),
+                      ],
+                      if (_busy) const LinearProgressIndicator(),
+                      if (_message != null) ...[
+                        const SizedBox(height: 12),
+                        Text(
+                          _message!,
+                          key: const Key('account-message'),
+                          style: const TextStyle(
+                            color: RhythmColors.muted,
+                            height: 1.5,
+                          ),
+                        ),
+                      ],
+                      const SizedBox(height: 18),
+                      Row(
+                        mainAxisAlignment: MainAxisAlignment.center,
                         children: [
                           Text(
-                            _registering ? '注册 Rhythm Cop' : '登录 Rhythm Cop',
-                            style: Theme.of(context).textTheme.headlineSmall,
+                            _registering ? '已有账号？' : '还没有账号？',
+                            style: const TextStyle(color: RhythmColors.muted),
                           ),
-                          if (widget.notice != null) Text(widget.notice!),
-                          if (_ticket != null)
-                            ..._application()
-                          else if (_restoring) ...[
-                            TextField(
-                              controller: _resume,
-                              enabled: !_busy,
-                              obscureText: true,
-                              decoration: const InputDecoration(
-                                labelText: '申请凭据',
-                              ),
-                            ),
-                            FilledButton(
-                              onPressed: _busy ? null : _restore,
-                              child: const Text('查询申请'),
-                            ),
-                          ] else ...[
-                            DropdownButtonFormField<RegistrationChannel>(
-                              initialValue: _channel,
-                              decoration: const InputDecoration(
-                                labelText: '账号类型',
-                              ),
-                              items: [
-                                for (final channel
-                                    in RegistrationChannel.values)
-                                  DropdownMenuItem(
-                                    value: channel,
-                                    child: Text(channel.label),
-                                  ),
-                              ],
-                              onChanged: _busy
-                                  ? null
-                                  : (value) =>
-                                        setState(() => _channel = value!),
-                            ),
-                            TextField(
-                              controller: _contact,
-                              enabled: !_busy,
-                              key: const Key('account-contact'),
-                              decoration: InputDecoration(
-                                labelText: _channel.label,
-                                hintText: _channel == RegistrationChannel.sms
-                                    ? '+8613812345678'
-                                    : null,
-                              ),
-                            ),
-                            if (!_registering)
-                              _passwordField(
-                                '密码',
-                                onSubmitted: (_) => _submit(),
-                              ),
-                            FilledButton(
-                              onPressed: _busy ? null : _submit,
-                              child: Text(_registering ? '提交注册申请' : '联网登录'),
-                            ),
-                            if (_registering)
-                              TextButton(
-                                onPressed: _busy
-                                    ? null
-                                    : () => setState(() {
-                                        _restoring = true;
-                                        _message = null;
-                                      }),
-                                child: const Text('恢复已有申请'),
-                              ),
-                          ],
-                          if (_busy) const LinearProgressIndicator(),
-                          if (_message != null)
-                            Text(_message!, key: const Key('account-message')),
                           TextButton(
                             onPressed: _busy
                                 ? null
                                 : () => _switchMode(!_registering),
-                            child: Text(_registering ? '返回登录' : '申请注册'),
+                            child: Text(_registering ? '登录' : '注册'),
                           ),
                         ],
                       ),
-                    ),
+                    ],
                   ),
                 ),
               ),
@@ -360,7 +435,8 @@ class _AccountPageState extends State<AccountPage> {
         obscureText: true,
         autocorrect: false,
         enableSuggestions: false,
-        decoration: InputDecoration(labelText: label),
+        decoration: _decoration(label),
+        onChanged: (_) => setState(() {}),
         onSubmitted: onSubmitted,
       );
 
@@ -394,7 +470,7 @@ class _AccountPageState extends State<AccountPage> {
           enabled: !_busy,
           key: const Key('registration-code'),
           keyboardType: TextInputType.number,
-          decoration: const InputDecoration(labelText: '验证码'),
+          decoration: _decoration('手机/邮箱验证码'),
         ),
         _passwordField('设置密码'),
         FilledButton(

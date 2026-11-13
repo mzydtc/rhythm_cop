@@ -2,9 +2,11 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'cloud_assets.dart';
+import 'local_data.dart';
 import '../models/metronome_settings.dart';
 import '../models/rhythm_score.dart';
 import '../models/subdivision.dart';
+import 'recording_audio.dart';
 import 'rhythm_analyzer.dart';
 import 'score_loader.dart';
 
@@ -15,72 +17,93 @@ class RecordingEntry {
     this.durationMs,
     this.bpm,
     this.statistics, {
+    RecordingFormat format = RecordingFormat.wav,
     this.practiceProjectId,
     this.practiceItemId,
     this.practiceLabel,
-  });
+  }) : _format = format;
 
   final Directory directory;
   final DateTime recordedAt;
   final double durationMs;
   final double bpm;
   final TimingStatistics statistics;
+  final RecordingFormat _format;
   final String? practiceProjectId, practiceItemId, practiceLabel;
 
   String get id =>
       directory.uri.pathSegments.where((part) => part.isNotEmpty).last;
-  File get audio => File.fromUri(directory.uri.resolve('recording.wav'));
+  File _audioFile(RecordingFormat format) =>
+      File.fromUri(directory.uri.resolve(format.fileName));
+
+  File get audio {
+    final preferred = _audioFile(_format);
+    if (preferred.existsSync()) return preferred;
+    for (final format in RecordingFormat.values) {
+      if (format == _format) continue;
+      final cached = _audioFile(format);
+      if (cached.existsSync()) return cached;
+    }
+    return preferred;
+  }
 }
 
 class RecordingHistory {
-  RecordingHistory(this.root, {this.assets});
+  RecordingHistory(
+    this.root, {
+    required this.assets,
+    LocalData? storage,
+    String? bucket,
+    RecordingTranscoder transcode = transcodeRecording,
+  }) : _storage = (storage ?? LocalData.memory()).bucket(
+         bucket ?? root.absolute.path,
+       ),
+       _transcode = transcode;
 
   static const _engravingFileName = 'engraving.json';
 
   final Directory root;
-  final CloudAssets? assets;
+  final CloudAssets assets;
+  final LocalDataBucket _storage;
+  final RecordingTranscoder _transcode;
+  final _downloads = <String, Future<void>>{};
+  final _uploads = <String, Future<void>>{};
   final _remote = <String, CloudAsset>{};
 
   Future<List<RecordingEntry>> list() async {
-    if (!await root.exists() && assets == null) return [];
-    if (assets != null) {
-      final remote = await assets!.list('recording', 'all');
-      _remote
-        ..clear()
-        ..addEntries(remote.map((entry) => MapEntry(entry.id, entry)));
-      for (final entry in remote) {
-        if (!RegExp(
-              r'^take-(?:\.pending-)?[a-zA-Z0-9-]{1,80}$',
-            ).hasMatch(entry.id) ||
-            entry.summary == null) {
+    final remote = await assets.list('recording', 'all');
+    _remote
+      ..clear()
+      ..addEntries(remote.map((entry) => MapEntry(entry.id, entry)));
+
+    for (final entry in remote) {
+      final summary = entry.summary;
+      if (!_validId(entry.id) || summary == null) continue;
+      final key = '${entry.id}/summary.json';
+      if (!_storage.contains(key)) {
+        try {
+          jsonDecode(summary) as Map<String, dynamic>;
+          _storage.writeText(key, summary);
+        } on FormatException {
           continue;
-        }
-        final directory = Directory('${root.path}/${entry.id}');
-        if (!await File('${directory.path}/summary.json').exists()) {
-          try {
-            final data = jsonDecode(entry.summary!) as Map<String, dynamic>;
-            await directory.create(recursive: true);
-            await _write(directory, 'summary', data);
-          } on FormatException {
-            continue;
-          } on TypeError {
-            continue;
-          }
+        } on TypeError {
+          continue;
         }
       }
     }
-    if (!await root.exists()) return [];
+
     final entries = <RecordingEntry>[];
-    await for (final directory in root.list(followLinks: false)) {
-      if (directory is! Directory ||
-          !directory.uri.pathSegments.reversed
-              .skip(1)
-              .first
-              .startsWith('take-')) {
+    for (final name in _storage.names()) {
+      final parts = name.split('/');
+      if (parts.length != 2 ||
+          parts.last != 'summary.json' ||
+          !_validId(parts.first)) {
         continue;
       }
+      final id = parts.first;
+      final directory = Directory('${root.path}/$id');
       try {
-        final data = await _read(directory, 'summary');
+        final data = _read(id, 'summary');
         final stats = data['statistics'] as Map<String, dynamic>;
         final entry = RecordingEntry(
           directory,
@@ -97,13 +120,14 @@ class RecordingHistory {
             lastCombo: stats['lastCombo'] as int? ?? 0,
             bestCombo: stats['bestCombo'] as int? ?? 0,
           ),
+          format: _storedFormat(data),
           practiceProjectId: data['practiceProjectId'] as String?,
           practiceItemId: data['practiceItemId'] as String?,
           practiceLabel: data['practiceLabel'] as String?,
         );
-        if (await entry.audio.exists()) {
+        if (_recoverAudio(entry)) {
           entries.add(entry);
-          if (assets != null && !_remote.containsKey(entry.id)) {
+          if (!_remote.containsKey(entry.id)) {
             try {
               await sync(entry);
             } on Exception {
@@ -122,45 +146,132 @@ class RecordingHistory {
     return entries..sort((a, b) => b.recordedAt.compareTo(a.recordedAt));
   }
 
-  Future<void> sync(RecordingEntry entry) async {
-    if (assets == null) return;
-    final summary = await File(
-      '${entry.directory.path}/summary.json',
-    ).readAsString();
-    final remote = await assets!.upload(
-      'recording',
-      'all',
-      entry.id,
-      await CloudAssets.pack(entry.directory),
-      summary: summary,
-    );
-    _remote[entry.id] = remote;
+  static bool _validId(String id) =>
+      RegExp(r'^take-(?:\.pending-)?[a-zA-Z0-9-]{1,80}$').hasMatch(id);
+
+  static RecordingFormat _storedFormat(Map<String, dynamic> summary) =>
+      RecordingFormat.fromName(summary['audioFormat']) ?? RecordingFormat.wav;
+
+  Future<void> sync(RecordingEntry entry) => _uploads.putIfAbsent(
+    entry.id,
+    () => _sync(entry).whenComplete(() {
+      _uploads.remove(entry.id);
+    }),
+  );
+
+  Future<void> _sync(RecordingEntry entry) async {
+    if (_remote.containsKey(entry.id)) return;
+    final audio = entry.audio;
+    final localFormat = RecordingFormat.fromPath(audio.path)!;
+    final cloudFormat = localFormat.cloudFormat;
+    final files = _storage.readAll('${entry.id}/');
+    final summary = jsonEncode({
+      ..._read(entry.id, 'summary'),
+      'audioFormat': cloudFormat.name,
+    });
+    Directory? staging;
+    try {
+      var uploadAudio = audio;
+      if (cloudFormat != localFormat) {
+        staging = await entry.directory.createTemp('.sync-');
+        uploadAudio = await _transcode(
+          audio,
+          File.fromUri(staging.uri.resolve(cloudFormat.fileName)),
+          cloudFormat,
+        );
+      }
+      if (await uploadAudio.length() > CloudAssets.maxBytes) {
+        throw const FormatException('压缩后的录音文件超过云端大小限制。');
+      }
+      files['summary.json'] = utf8.encode(summary);
+      files[cloudFormat.fileName] = await uploadAudio.readAsBytes();
+      _remote[entry.id] = await assets.upload(
+        'recording',
+        'all',
+        entry.id,
+        CloudAssets.pack(files),
+        summary: summary,
+      );
+    } finally {
+      await staging?.delete(recursive: true);
+    }
   }
 
   Future<void> ensureAudio(RecordingEntry entry) async {
-    if (await entry.audio.exists()) return;
-    final remote = _remote[entry.id];
-    if (assets == null || remote == null) {
-      throw const FileSystemException('找不到录音文件。');
-    }
-    final staging = await root.createTemp('.download-');
+    final existing = _downloads[entry.id];
+    if (existing != null) return existing;
+    final pending = _downloadAudio(entry);
+    _downloads[entry.id] = pending;
     try {
-      await CloudAssets.unpack(
-        await assets!.download('recording', 'all', remote),
-        staging,
+      await pending;
+    } finally {
+      _downloads.remove(entry.id);
+    }
+  }
+
+  Future<void> _downloadAudio(RecordingEntry entry) async {
+    if (_recoverAudio(entry)) return;
+    final remote = _remote[entry.id];
+    if (remote == null) throw const FileSystemException('找不到录音文件。');
+    final files = CloudAssets.unpack(
+      await assets.download('recording', 'all', remote),
+    );
+    final formats = RecordingFormat.values
+        .where((format) => files.containsKey(format.fileName))
+        .toList();
+    if (formats.length != 1 || !files.containsKey('snapshot.json')) {
+      throw const FormatException('云端录音包的音频或练习参数无效。');
+    }
+    final format = formats.single;
+    final audio = files.remove(format.fileName)!;
+    if (audio.isEmpty) throw const FormatException('云端录音文件为空。');
+    await _commit(entry, format, {
+      ...files,
+      'summary.json': utf8.encode(
+        jsonEncode({..._read(entry.id, 'summary'), 'audioFormat': format.name}),
+      ),
+    }, (pending) => pending.writeAsBytes(audio, flush: true));
+  }
+
+  File _pendingAudio(RecordingEntry entry, RecordingFormat format) =>
+      File.fromUri(
+        entry.directory.uri.resolve('recording.pending.${format.extension}'),
       );
-      final audio = File('${staging.path}/recording.wav');
-      if (!await audio.exists() ||
-          !await File('${staging.path}/snapshot.json').exists()) {
-        throw const FormatException('云端录音包缺少音频或练习参数。');
+
+  bool _recoverAudio(RecordingEntry entry) {
+    if (entry.audio.existsSync()) return true;
+    if (!_storage.contains('${entry.id}/snapshot.json')) return false;
+    final format = _storedFormat(_read(entry.id, 'summary'));
+    final pending = _pendingAudio(entry, format);
+    if (!pending.existsSync()) return false;
+    pending.renameSync(entry._audioFile(format).path);
+    return true;
+  }
+
+  Future<void> _commit(
+    RecordingEntry entry,
+    RecordingFormat format,
+    Map<String, List<int>> metadata,
+    Future<File> Function(File) writeAudio,
+  ) async {
+    await entry.directory.create(recursive: true);
+    final pending = _pendingAudio(entry, format);
+    final staging = await entry.directory.createTemp('.audio-');
+    try {
+      final audio = await writeAudio(
+        File.fromUri(staging.uri.resolve(format.fileName)),
+      );
+      audio.renameSync(pending.path);
+      try {
+        _storage.update({
+          for (final file in metadata.entries)
+            '${entry.id}/${file.key}': file.value,
+        });
+      } catch (_) {
+        await pending.delete();
+        rethrow;
       }
-      await for (final file in staging.list()) {
-        if (file is! File || file.path == audio.path) continue;
-        await file.copy(
-          '${entry.directory.path}/${file.uri.pathSegments.last}',
-        );
-      }
-      await audio.rename(entry.audio.path);
+      pending.renameSync(entry._audioFile(format).path);
     } finally {
       await staging.delete(recursive: true);
     }
@@ -173,6 +284,7 @@ class RecordingHistory {
     required MetronomeSettings settings,
     required double practiceStartMs,
     required TimingStatistics statistics,
+    RecordingFormat format = RecordingFormat.wav,
     RhythmScore? score,
     bool loopScore = false,
     PlaybackScoreSource? notation,
@@ -180,87 +292,85 @@ class RecordingHistory {
     String? practiceItemId,
     String? practiceLabel,
   }) async {
-    await root.create(recursive: true);
-    final staging = await root.createTemp('.pending-');
-    try {
-      await audio.copy('${staging.path}/recording.wav');
-      if (notation != null) {
-        await File.fromUri(
-          staging.uri.resolve('score.${notation.extension}'),
-        ).writeAsBytes(notation.bytes, flush: true);
-      }
-      if (notation?.engraving case final engraving?
-          when engraving.isNotEmpty &&
-              engraving.length <= maxScoreEngravingBytes) {
-        await File.fromUri(
-          staging.uri.resolve(_engravingFileName),
-        ).writeAsBytes(engraving, flush: true);
-      }
-      await _write(staging, 'summary', {
-        'recordedAt': recordedAt.toUtc().toIso8601String(),
-        'durationMs': durationMs,
+    final summary = {
+      'recordedAt': recordedAt.toUtc().toIso8601String(),
+      'durationMs': durationMs,
+      'bpm': settings.bpm,
+      'audioFormat': format.name,
+      'practiceProjectId': ?practiceProjectId,
+      'practiceItemId': ?practiceItemId,
+      'practiceLabel': ?practiceLabel,
+      'statistics': {
+        'total': statistics.total,
+        'onTime': statistics.onTime,
+        'early': statistics.early,
+        'late': statistics.late,
+        if (statistics.missed != 0) 'missed': statistics.missed,
+        if (statistics.extra != 0) 'extra': statistics.extra,
+        'lastCombo': statistics.lastCombo,
+        'bestCombo': statistics.bestCombo,
+      },
+    };
+    final snapshot = {
+      'settings': {
         'bpm': settings.bpm,
-        'practiceProjectId': ?practiceProjectId,
-        'practiceItemId': ?practiceItemId,
-        'practiceLabel': ?practiceLabel,
-        'statistics': {
-          'total': statistics.total,
-          'onTime': statistics.onTime,
-          'early': statistics.early,
-          'late': statistics.late,
-          if (statistics.missed != 0) 'missed': statistics.missed,
-          if (statistics.extra != 0) 'extra': statistics.extra,
-          'lastCombo': statistics.lastCombo,
-          'bestCombo': statistics.bestCombo,
-        },
-      });
-      await _write(staging, 'snapshot', {
-        'settings': {
-          'bpm': settings.bpm,
-          'subdivision': settings.subdivision.name,
-          'toleranceMs': settings.toleranceMs,
-          'calibrationMs': settings.calibrationMs,
-          'beatsPerBar': settings.beatsPerBar,
-          'beatUnit': settings.beatUnit,
-          if (settings.tempoChanges.isNotEmpty)
-            'tempoChanges': [
-              for (final change in settings.tempoChanges)
-                [change.timeMs, change.beat, change.bpm],
-            ],
-          if (settings.tempoLoop case final loop?)
-            'tempoLoop': [
-              loop.startMs,
-              loop.startBeat,
-              loop.durationMs,
-              loop.durationBeats,
-            ],
-        },
-        'practiceStartMs': practiceStartMs,
-        if (score != null) 'score': score.toJson(),
-        if (loopScore) 'loopScore': true,
-        if (notation?.preparedEngraving == true) 'preparedEngraving': true,
-        if (notation != null)
-          'notation': [
-            notation.extension,
-            notation.trackIndex,
-            notation.notation.name,
+        'subdivision': settings.subdivision.name,
+        'toleranceMs': settings.toleranceMs,
+        'calibrationMs': settings.calibrationMs,
+        'beatsPerBar': settings.beatsPerBar,
+        'beatUnit': settings.beatUnit,
+        if (settings.tempoChanges.isNotEmpty)
+          'tempoChanges': [
+            for (final change in settings.tempoChanges)
+              [change.timeMs, change.beat, change.bpm],
           ],
-      });
-      final suffix = staging.uri.pathSegments.reversed.skip(1).first;
-      final committed = await staging.rename('${root.path}/take-$suffix');
-      return RecordingEntry(
-        committed,
-        recordedAt,
-        durationMs,
-        settings.bpm,
-        statistics,
-        practiceProjectId: practiceProjectId,
-        practiceItemId: practiceItemId,
-        practiceLabel: practiceLabel,
-      );
-    } finally {
-      if (await staging.exists()) await staging.delete(recursive: true);
-    }
+        if (settings.tempoLoop case final loop?)
+          'tempoLoop': [
+            loop.startMs,
+            loop.startBeat,
+            loop.durationMs,
+            loop.durationBeats,
+          ],
+      },
+      'practiceStartMs': practiceStartMs,
+      if (score != null) 'score': score.toJson(),
+      if (loopScore) 'loopScore': true,
+      if (notation?.preparedEngraving == true) 'preparedEngraving': true,
+      if (notation != null)
+        'notation': [
+          notation.extension,
+          notation.trackIndex,
+          notation.notation.name,
+        ],
+    };
+    final entry = RecordingEntry(
+      Directory('${root.path}/take-${newLocalId()}'),
+      recordedAt,
+      durationMs,
+      settings.bpm,
+      statistics,
+      format: format,
+      practiceProjectId: practiceProjectId,
+      practiceItemId: practiceItemId,
+      practiceLabel: practiceLabel,
+    );
+    await _commit(
+      entry,
+      format,
+      {
+        'summary.json': utf8.encode(jsonEncode(summary)),
+        'snapshot.json': utf8.encode(jsonEncode(snapshot)),
+        if (notation != null) 'score.${notation.extension}': notation.bytes,
+        if (notation?.engraving case final engraving?
+            when engraving.isNotEmpty &&
+                engraving.length <= maxScoreEngravingBytes)
+          _engravingFileName: engraving,
+      },
+      (pending) => RecordingFormat.fromPath(audio.path) == format
+          ? audio.copy(pending.path)
+          : _transcode(audio, pending, format),
+    );
+    return entry;
   }
 
   Future<
@@ -276,7 +386,7 @@ class RecordingHistory {
     if (!await entry.audio.exists()) {
       throw const FormatException('历史录音文件不存在');
     }
-    final data = await _read(entry.directory, 'snapshot');
+    final data = _read(entry.id, 'snapshot');
     final settings = data['settings'] as Map<String, dynamic>;
     final score = data['score'] as Map<String, dynamic>?;
     TempoLoop? tempoLoop;
@@ -308,14 +418,28 @@ class RecordingHistory {
       final int trackIndex,
       ...final options,
     ] when notationScoreExtensions.contains(extension) && trackIndex >= 0) {
-      notation = await readPlaybackScoreSource(
-        File.fromUri(entry.directory.uri.resolve('score.$extension')),
-        trackIndex,
-        notation: ScoreNotation.fromStoredName(options.firstOrNull),
-        engraving: data['preparedEngraving'] == true
-            ? File.fromUri(entry.directory.uri.resolve(_engravingFileName))
-            : null,
-      );
+      final bytes = _storage.read('${entry.id}/score.$extension');
+      if (bytes != null &&
+          bytes.isNotEmpty &&
+          bytes.length <= CloudAssets.maxBytes) {
+        final prepared = data['preparedEngraving'] == true;
+        final engraving = prepared
+            ? _storage.read('${entry.id}/$_engravingFileName')
+            : null;
+        notation = (
+          extension: extension,
+          trackIndex: trackIndex,
+          bytes: bytes,
+          notation: ScoreNotation.fromStoredName(options.firstOrNull),
+          preparedEngraving: prepared,
+          engraving:
+              engraving != null &&
+                  engraving.isNotEmpty &&
+                  engraving.length <= maxScoreEngravingBytes
+              ? engraving
+              : null,
+        );
+      }
     }
     return (
       settings: MetronomeSettings(
@@ -344,17 +468,9 @@ class RecordingHistory {
     );
   }
 
-  Future<Map<String, dynamic>> _read(Directory directory, String name) async =>
-      jsonDecode(await File('${directory.path}/$name.json').readAsString())
-          as Map<String, dynamic>;
-
-  Future<void> _write(
-    Directory directory,
-    String name,
-    Map<String, dynamic> data,
-  ) async {
-    await File(
-      '${directory.path}/$name.json',
-    ).writeAsString(jsonEncode(data), flush: true);
+  Map<String, dynamic> _read(String id, String name) {
+    final text = _storage.text('$id/$name.json');
+    if (text == null) throw const FormatException('历史录音参数不存在。');
+    return jsonDecode(text) as Map<String, dynamic>;
   }
 }

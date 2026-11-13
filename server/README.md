@@ -1,4 +1,4 @@
-# Rhythm Cop 联网后端
+# BeatPeck 联网后端
 
 ## 一键启动
 
@@ -6,15 +6,27 @@
 
 ## 本地启动
 
+已配置的本地测试环境可从仓库根目录执行 `pwsh -File server/start-test.ps1`，
+复用 `target/local-test-credentials.json` 中的管理员凭据。首次使用会生成随机凭据；
+该文件及 MFA 密钥均在 Git 忽略目录内。此入口使用当前 `beatpeck.db`，不清空已有服务端数据。
+
+启动后执行 `python server/seed-local-test-data.py`，通过正式注册、审核、模拟验证和授权接口
+创建 `tester@example.test`，再写入 2 个项目、4 个条目、当天及周计划、20 条练习记录、
+3 份 MusicXML 谱例和 1 段 8 秒合成录音。账号密码见上述凭据文件。
+脚本只连接本机模拟投递服务；固定的测试数据标识和日期保存在 `target/local-test-fixture.json`，
+重复运行不会重复追加练习记录，但会恢复测试项目与计划的预设内容。
+执行 `python server/seed-local-test-data.py --totp` 可获取测试管理员当前的六位 MFA 验证码。
+
+
 需要 Java 21 和 Maven 3.9。进入 `server` 后执行以下命令。设置一个至少 12 字符的管理员密码，密码以 UTF-8 编码后的长度上限为 72 字节。
 
 ```powershell
 $env:RHYTHM_ADMIN_PASSWORD = '换成自己的长密码'
 mvn package
-java -jar target/rhythm-cop-server-0.1.0.jar
+java -jar target/beatpeck-server-0.1.0.jar
 ```
 
-后端默认在 `http://127.0.0.1:8080` 提供 API。默认 `local` 配置只监听本机，数据库为当前目录的 `rhythm-cop.db`。邮件和手机号渠道使用模拟投递，验证码在管理员手动发送后显示一次。
+后端默认在 `http://127.0.0.1:8080` 提供 API。默认 `local` 配置只监听本机，数据库为当前目录的 `beatpeck.db`。邮件和手机号渠道使用模拟投递，验证码在管理员手动发送后显示一次。
 
 ## 独立 React 管理台
 
@@ -30,7 +42,7 @@ java -jar target/rhythm-cop-server-0.1.0.jar
 
 ## 切换 PostgreSQL
 
-使用同一个 JAR，将 `SPRING_PROFILES_ACTIVE` 设为 `production`，设置 `JDBC_DATABASE_URL`（例如 `jdbc:postgresql://db:5432/rhythm_cop`）、`JDBC_DATABASE_USER`、`JDBC_DATABASE_PASSWORD` 和 `RHYTHM_ADMIN_PASSWORD`。两个环境执行同一份建表 SQL。切换配置会连接目标数据库，既有 SQLite 数据需要另做迁移。
+使用同一个 JAR，将 `SPRING_PROFILES_ACTIVE` 设为 `production`，设置 `JDBC_DATABASE_URL`（例如 `jdbc:postgresql://db:5432/beatpeck`）、`JDBC_DATABASE_USER`、`JDBC_DATABASE_PASSWORD` 和 `RHYTHM_ADMIN_PASSWORD`。两个环境执行同一份建表 SQL。切换配置会连接目标数据库，既有 SQLite 数据需要另做迁移。
 
 生产配置关闭模拟投递，并启用安全 Cookie，管理台通过 HTTPS 访问。部署时设置独立且稳定的高熵 `RHYTHM_MFA_KEY`，用于加密数据库中的 TOTP 密钥。邮件发送需要配置 `SPRING_MAIL_HOST`、端口、账号凭据、SMTP 加密选项和 `RHYTHM_EMAIL_FROM`。生产短信供应商、MFA 恢复码和生产迁移版本管理属于后续工作。
 
@@ -55,11 +67,11 @@ pwsh -File server/start-local.ps1
 
 代理部署时应为管理入口设置可信来源限制。应用按直接连接 IP 限制密码尝试，经过代理的请求可能共享同一个来源计数。
 
-## 乐谱解析器
+## 乐谱解析和排版 worker
 
-Windows 一键启动会构建本地解析器。直接启动子进程只用于绑定 `127.0.0.1` 的 `local` 配置，子进程使用清理后的环境和独立临时目录。手动启动时设置 `RHYTHM_SCORE_PARSER`、`RHYTHM_SCORE_TOOLS` 和 `RHYTHM_COP_NODE` 的绝对路径。
+Windows 一键启动会构建本地解析器。直接启动子进程只用于绑定 `127.0.0.1` 的 `local` 配置，子进程使用清理后的环境和独立临时目录。手动启动时设置 `RHYTHM_SCORE_PARSER`、`RHYTHM_SCORE_TOOLS` 和 `BEATPECK_NODE` 的绝对路径。
 
-生产 API 只调用 `RHYTHM_SCORE_WORKER_URL` 指定的私有解析服务。未配置时解析接口返回 503。从仓库根目录在目标 Linux 架构上构建 worker。
+生产 API 使用 `RHYTHM_SCORE_WORKER_URL` 指定的私有 worker 解析和排版乐谱。首发桌面构建使用云端排版，需先部署包含排版路由的 API 和 worker。未配置 worker 时，生产解析和所有排版请求返回 503。从仓库根目录在目标 Linux 架构上构建 worker。
 
 ```sh
 flutter pub get

@@ -1,4 +1,4 @@
-Rhythm Cop 原创谱例：准点巡逻 · 四小节节奏练习
+BeatPeck 原创谱例：准点巡逻 · 四小节节奏练习
 
 文件：docs/promo/assets/scores/punctual_patrol.musicxml
 这是可导入的结构化 MusicXML，不是谱面图片。单轨 P1，轨道名 Guitar — Open E。

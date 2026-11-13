@@ -1,16 +1,18 @@
+import 'support/fake_cloud.dart';
 import 'dart:io';
 
+import 'package:file/file.dart' as filesystem;
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:rhythm_cop/src/models/metronome_settings.dart';
-import 'package:rhythm_cop/src/models/practice_plan.dart';
-import 'package:rhythm_cop/src/models/subdivision.dart';
-import 'package:rhythm_cop/src/services/practice_log.dart';
-import 'package:rhythm_cop/src/services/rhythm_analyzer.dart';
-import 'package:rhythm_cop/src/services/score_loader.dart';
-import 'package:rhythm_cop/src/ui/practice_calendar.dart';
-import 'package:rhythm_cop/src/ui/practice_tree.dart';
+import 'package:beatpeck/src/models/metronome_settings.dart';
+import 'package:beatpeck/src/models/practice_plan.dart';
+import 'package:beatpeck/src/models/subdivision.dart';
+import 'package:beatpeck/src/services/practice_log.dart';
+import 'package:beatpeck/src/services/rhythm_analyzer.dart';
+import 'package:beatpeck/src/services/score_loader.dart';
+import 'package:beatpeck/src/ui/practice_calendar.dart';
+import 'package:beatpeck/src/ui/practice_tree.dart';
 
 final _day = DateTime(2026, 11, 10, 12);
 
@@ -49,7 +51,7 @@ void main() {
   test('restores the latest saved score zoom and fit layout', () async {
     final root = await Directory.systemTemp.createTemp('rhythm-score-view-');
     addTearDown(() => root.delete(recursive: true));
-    final log = PracticeLog(root);
+    final log = cloudLog(root);
     const latest = (scale: .625, tilePages: true);
     await Future.wait([
       log.saveScoreView(quickStartProject, quickStartItem, (
@@ -58,11 +60,8 @@ void main() {
       )),
       log.saveScoreView(quickStartProject, quickStartItem, latest),
     ]);
-    expect(
-      PracticeLog(root).scoreView(quickStartProject, quickStartItem),
-      latest,
-    );
-    expect(PracticeLog(root).scoreView(quickStartProject, null), isNull);
+    expect(cloudLog(root).scoreView(quickStartProject, quickStartItem), latest);
+    expect(cloudLog(root).scoreView(quickStartProject, null), isNull);
   });
 
   test(
@@ -70,7 +69,7 @@ void main() {
     () async {
       final root = await Directory.systemTemp.createTemp('rhythm-score-image-');
       addTearDown(() => root.delete(recursive: true));
-      final log = PracticeLog(root);
+      final log = cloudLog(root);
       final project = await log.saveProject(
         name: '练习',
         currentBpm: 80,
@@ -81,6 +80,7 @@ void main() {
           .scoreDirectory(project, item)
           .create(recursive: true);
       final legacy = await File('${directory.path}/1.score').writeAsBytes([1]);
+      expect(await log.scorePages(project, item), isEmpty);
       final notation = await log.saveNotationScore(
         project,
         item,
@@ -95,7 +95,7 @@ void main() {
 
       await log.saveImageScore(project, item, [2]);
       final replacement = await log.saveImageScore(project, item, [3]);
-      final reopened = PracticeLog(root);
+      final reopened = cloudLog(root);
       expect(await reopened.scoreSelection(project, item), isNull);
       final page = (await reopened.scorePages(project, item)).single;
       expect(page.absolute.uri, replacement.absolute.uri);
@@ -115,7 +115,7 @@ void main() {
     () async {
       final root = await Directory.systemTemp.createTemp('rhythm-score-edit-');
       addTearDown(() => root.delete(recursive: true));
-      final log = PracticeLog(root);
+      final log = cloudLog(root);
       final project = await log.saveProject(
         name: '节奏编辑',
         currentBpm: 80,
@@ -151,7 +151,7 @@ void main() {
         musicXml: editedXml,
         replace: saved,
       );
-      final reopened = PracticeLog(root);
+      final reopened = cloudLog(root);
       final selection = await reopened.scoreSelection(project, item);
       expect(replacement.absolute.uri, saved.absolute.uri);
       expect(selection?.file.absolute.uri, saved.absolute.uri);
@@ -189,7 +189,7 @@ void main() {
     () async {
       final root = await Directory.systemTemp.createTemp('rhythm-score-prep-');
       addTearDown(() => root.delete(recursive: true));
-      final log = PracticeLog(Directory('${root.path}/library'));
+      final log = cloudLog(Directory('${root.path}/library'));
       final source = await File('${root.path}/练习.gp').writeAsBytes([1, 2]);
       final saved = await log.addPreparedNotationScore(
         quickStartProject,
@@ -201,7 +201,7 @@ void main() {
             await log.notationScores(quickStartProject, quickStartItem),
             isEmpty,
           );
-          await File('${prepared.path}/score.json').writeAsString('{}');
+          await prepared.childFile('score.json').writeAsString('{}');
         },
       );
       await log.selectNotationScore(
@@ -216,14 +216,14 @@ void main() {
           quickStartItem,
           source,
           (_, prepared) async {
-            await File('${prepared.path}/partial.json').writeAsString('{}');
+            await prepared.childFile('partial.json').writeAsString('{}');
             throw const FormatException('preparation failed');
           },
         ),
         throwsFormatException,
       );
 
-      final reopened = PracticeLog(log.root);
+      final reopened = cloudLog(log.root);
       final selection = await reopened.scoreSelection(
         quickStartProject,
         quickStartItem,
@@ -231,112 +231,117 @@ void main() {
       expect(selection?.file.absolute.uri, saved.absolute.uri);
       expect(await saved.readAsBytes(), [1, 2]);
       expect(
-        await File('${saved.parent.path}/prepared/score.json').readAsString(),
+        await (saved as filesystem.File).parent
+            .childDirectory('prepared')
+            .childFile('score.json')
+            .readAsString(),
         '{}',
       );
-      expect(await saved.parent.parent.list().toList(), hasLength(1));
-    },
-  );
-
-  test(
-    'moving items preserves plans, score files and scoped history',
-    () async {
-      final root = await Directory.systemTemp.createTemp('rhythm-move-item-');
-      addTearDown(() => root.delete(recursive: true));
-      final log = PracticeLog(root);
-      final source = await log.saveProject(
-        name: '原项目',
-        currentBpm: 80,
-        targetBpm: 100,
-      );
-      final target = await log.saveProject(
-        name: '新项目',
-        currentBpm: 80,
-        targetBpm: 100,
-      );
-      final item = await log.saveItem(source, '换把');
-      final other = await log.saveItem(standalonePractice, '扫弦');
-      await log.savePlan(source, item, _plan(PracticePeriod.day, 1));
-      await log.record(
-        source,
-        _session(item.id, 60000, const TimingStatistics(total: 10, onTime: 10)),
-      );
-      await log.record(source, _session(null, 60000, null));
-      await log.checkIn(source, item, _day);
-      final score = log.scoreDirectory(source, item);
-      await score.create(recursive: true);
-      await File('${score.path}/1.score').writeAsBytes([1, 2, 3]);
-      final original = await File(
-        '${root.path}/练习.MUSICXML',
-      ).writeAsString('<score-partwise/>');
-      final imported = await log.addNotationScore(source, item, original);
-      await log.selectNotationScore(source, item, file: imported);
-      await log.selectNotationScore(
-        source,
-        item,
-        file: imported,
-        trackIndex: 1,
-        trackName: 'Guitar',
-      );
-
-      await log.moveItems([
-        (project: source, item: item),
-        (project: standalonePractice, item: other),
-      ], target);
-      expect(await log.items(source), isEmpty);
       expect(
-        (await log.items(target)).map((entry) => entry.id),
-        unorderedEquals([item.id, other.id]),
-      );
-      expect((await log.sessions(source)).single.itemId, isNull);
-      expect((await log.sessions(target)).single.itemId, item.id);
-      expect((await log.agenda(target, item)).planFor(_day)?.dailyMinutes, 1);
-      expect(
-        (await log.agenda(target, item)).checkIns,
-        contains(practiceDateKey(_day)),
-      );
-      expect(await (await log.scorePages(target, item)).single.readAsBytes(), [
-        1,
-        2,
-        3,
-      ]);
-      expect(await log.scoreSelection(source, item), isNull);
-      final reopened = PracticeLog(root);
-      final moved = (await reopened.notationScores(target, item)).single;
-      final selected = await reopened.scoreSelection(target, item);
-      expect(moved.uri.pathSegments.last, '练习.MUSICXML');
-      expect(await moved.readAsString(), '<score-partwise/>');
-      expect(selected?.file.absolute.uri, moved.absolute.uri);
-      expect(selected?.trackIndex, 1);
-      expect(selected?.trackName, 'Guitar');
-      await expectLater(
-        log.selectNotationScore(target, item, file: original),
-        throwsArgumentError,
-      );
-
-      await log.moveItems([(project: target, item: item)], standalonePractice);
-      expect((await log.items(standalonePractice)).single.id, item.id);
-      expect((await log.sessions(standalonePractice)).single.itemId, item.id);
-      expect((await log.items(target)).single.id, other.id);
-      expect(
-        (await reopened.scoreSelection(standalonePractice, item))?.trackIndex,
-        1,
-      );
-      await reopened.selectNotationScore(standalonePractice, item, file: null);
-      expect(await reopened.scoreSelection(standalonePractice, item), isNull);
-      expect(
-        await reopened.notationScores(standalonePractice, item),
+        await reopened.notationScores(quickStartProject, quickStartItem),
         hasLength(1),
       );
     },
   );
+
+  test('moving items preserves plans, score files and scoped history', () async {
+    final root = await Directory.systemTemp.createTemp('rhythm-move-item-');
+    addTearDown(() => root.delete(recursive: true));
+    final log = cloudLog(root);
+    final source = await log.saveProject(
+      name: '原项目',
+      currentBpm: 80,
+      targetBpm: 100,
+    );
+    final target = await log.saveProject(
+      name: '新项目',
+      currentBpm: 80,
+      targetBpm: 100,
+    );
+    final item = await log.saveItem(source, '换把');
+    final other = await log.saveItem(standalonePractice, '扫弦');
+    await log.savePlan(source, item, _plan(PracticePeriod.day, 1));
+    await log.record(
+      source,
+      _session(item.id, 60000, const TimingStatistics(total: 10, onTime: 10)),
+    );
+    await log.record(source, _session(null, 60000, null));
+    await log.checkIn(source, item, _day);
+    await log.saveImageScore(source, other, [1, 2, 3]);
+    final original = await File(
+      '${root.path}/练习.MUSICXML',
+    ).writeAsString('<score-partwise/>');
+    final imported = await log.addNotationScore(source, item, original);
+    await log.selectNotationScore(source, item, file: imported);
+    await log.selectNotationScore(
+      source,
+      item,
+      file: imported,
+      trackIndex: 1,
+      trackName: 'Guitar',
+    );
+
+    await log.moveItems([
+      (project: source, item: item),
+      (project: standalonePractice, item: other),
+    ], target);
+    expect(await log.items(source), isEmpty);
+    expect(
+      (await log.items(target)).map((entry) => entry.id),
+      unorderedEquals([item.id, other.id]),
+    );
+    expect((await log.sessions(source)).single.itemId, isNull);
+    expect((await log.sessions(target)).single.itemId, item.id);
+    expect((await log.agenda(target, item)).planFor(_day)?.dailyMinutes, 1);
+    expect(
+      (await log.agenda(target, item)).checkIns,
+      contains(practiceDateKey(_day)),
+    );
+    expect(await (await log.scorePages(target, other)).single.readAsBytes(), [
+      1,
+      2,
+      3,
+    ]);
+    // Cloud score assets follow stable item IDs, independent of project paths.
+    expect(
+      log.scoreDirectory(source, item).path,
+      log.scoreDirectory(target, item).path,
+    );
+    final reopened = cloudLog(root);
+    final moved = (await reopened.notationScores(target, item)).single;
+    final selected = await reopened.scoreSelection(target, item);
+    expect(moved.uri.pathSegments.last, '练习.MUSICXML');
+    expect(await moved.readAsString(), '<score-partwise/>');
+    expect(selected?.file.absolute.uri, moved.absolute.uri);
+    expect(selected?.trackIndex, 1);
+    expect(selected?.trackName, 'Guitar');
+    await expectLater(
+      log.selectNotationScore(target, item, file: original),
+      throwsArgumentError,
+    );
+
+    await log.moveItems([(project: target, item: item)], standalonePractice);
+    expect((await log.items(standalonePractice)).single.id, item.id);
+    expect((await log.sessions(standalonePractice)).single.itemId, item.id);
+    expect((await log.items(target)).single.id, other.id);
+    expect(
+      (await reopened.scoreSelection(standalonePractice, item))?.trackIndex,
+      1,
+    );
+    await reopened.selectNotationScore(standalonePractice, item, file: null);
+    expect(await reopened.scoreSelection(standalonePractice, item), isNull);
+    expect(
+      await reopened.notationScores(standalonePractice, item),
+      hasLength(1),
+    );
+  });
 
   test(
     'quick start is always available, immutable, plan-free and retains history',
     () async {
       final root = await Directory.systemTemp.createTemp('rhythm-quick-start-');
       addTearDown(() => root.delete(recursive: true));
-      final log = PracticeLog(Directory('${root.path}/library'));
+      final log = cloudLog(Directory('${root.path}/library'));
       expect((await log.projects()).single.id, quickStartProject.id);
       expect((await log.items(quickStartProject)).single.id, quickStartItem.id);
       await expectLater(
@@ -377,7 +382,7 @@ void main() {
           const TimingStatistics(total: 10, onTime: 9),
         ),
       );
-      final reopened = PracticeLog(log.root);
+      final reopened = cloudLog(log.root);
       expect((await reopened.projects()).single.id, quickStartProject.id);
       expect(
         (await reopened.sessions(quickStartProject)).single.itemId,
@@ -397,7 +402,7 @@ void main() {
         'rhythm-library-test-',
       );
       addTearDown(() => root.delete(recursive: true));
-      final log = PracticeLog(root);
+      final log = cloudLog(root);
       final project = await log.saveProject(
         name: 'Z',
         currentBpm: 90,
@@ -610,7 +615,7 @@ void main() {
   test('plan precedence, daily totals and check-ins stay scoped', () async {
     final root = await Directory.systemTemp.createTemp('rhythm-practice-test-');
     addTearDown(() => root.delete(recursive: true));
-    final log = PracticeLog(root);
+    final log = cloudLog(root);
     final project = await log.saveProject(
       name: '三连音',
       currentBpm: 90,
@@ -659,7 +664,7 @@ void main() {
     await log.checkIn(project, null, _day);
     await log.checkIn(project, first, _day);
     await log.savePlan(project, null, _plan(PracticePeriod.day, 5));
-    final reopened = PracticeLog(root);
+    final reopened = cloudLog(root);
     expect(
       (await reopened.agenda(project, null)).planFor(_day)!.dailyMinutes,
       5,

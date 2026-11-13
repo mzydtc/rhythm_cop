@@ -3,8 +3,8 @@ import 'dart:io';
 
 import 'package:archive/archive.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:rhythm_cop/src/models/rhythm_score.dart';
-import 'package:rhythm_cop/src/services/musicxml_score_loader.dart';
+import 'package:beatpeck/src/models/rhythm_score.dart';
+import 'package:beatpeck/src/services/musicxml_score_loader.dart';
 
 const _loader = MusicXmlScoreLoader();
 const _compiler = MusicXmlScoreCompiler();

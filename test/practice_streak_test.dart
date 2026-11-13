@@ -1,5 +1,5 @@
 import 'package:flutter_test/flutter_test.dart';
-import 'package:rhythm_cop/src/models/practice_streak.dart';
+import 'package:beatpeck/src/models/practice_streak.dart';
 
 void main() {
   test(

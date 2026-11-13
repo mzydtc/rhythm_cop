@@ -1,10 +1,10 @@
 import 'package:flutter_test/flutter_test.dart';
-import 'package:rhythm_cop/src/models/metronome_settings.dart';
-import 'package:rhythm_cop/src/models/practice_plan.dart';
-import 'package:rhythm_cop/src/models/subdivision.dart';
-import 'package:rhythm_cop/src/services/practice_log.dart';
-import 'package:rhythm_cop/src/services/practice_weekly_achievement.dart';
-import 'package:rhythm_cop/src/services/rhythm_analyzer.dart';
+import 'package:beatpeck/src/models/metronome_settings.dart';
+import 'package:beatpeck/src/models/practice_plan.dart';
+import 'package:beatpeck/src/models/subdivision.dart';
+import 'package:beatpeck/src/services/practice_log.dart';
+import 'package:beatpeck/src/services/practice_weekly_achievement.dart';
+import 'package:beatpeck/src/services/rhythm_analyzer.dart';
 
 DateTime _date(int day) => DateTime(2026, 11, day);
 

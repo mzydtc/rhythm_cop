@@ -32,7 +32,7 @@ class PracticeScore extends StatefulWidget {
     this.practiceSettings,
     this.recording,
     this.renderer = const AlphaTabScoreRenderer(),
-    this.cloudScore,
+    required this.cloudScore,
   });
 
   final PracticeLog log;
@@ -40,7 +40,7 @@ class PracticeScore extends StatefulWidget {
   final PracticeItem? item;
   final bool editable, showDropHint;
   final ScoreRenderer renderer;
-  final CloudScore? cloudScore;
+  final CloudScore cloudScore;
   final ValueChanged<double>? onScaleChanged;
   final MetronomeSettings? practiceSettings;
   final ValueListenable<bool>? recording;
@@ -96,7 +96,7 @@ class PracticeScoreState extends State<PracticeScore> {
         } else {
           _pages = [
             for (final (index, file) in images.indexed)
-              _imagePage(file, await _imageSize(file), index),
+              await _imagePage(file, index),
           ];
         }
       }
@@ -125,9 +125,9 @@ class PracticeScoreState extends State<PracticeScore> {
 
   String _name(File file) => file.uri.pathSegments.last;
 
-  Future<Size> _imageSize(File file) async {
+  Future<Size> _imageSize(Uint8List bytes) async {
     try {
-      final buffer = await ui.ImmutableBuffer.fromFilePath(file.path);
+      final buffer = await ui.ImmutableBuffer.fromUint8List(bytes);
       try {
         final image = await ui.ImageDescriptor.encoded(buffer);
         try {
@@ -143,8 +143,14 @@ class PracticeScoreState extends State<PracticeScore> {
     }
   }
 
-  _PreviewPage _imagePage(File file, Size size, int index) =>
-      (image: FileImage(file), size: size, label: '谱例图片 第 ${index + 1} 页');
+  Future<_PreviewPage> _imagePage(File file, int index, {Size? size}) async {
+    final bytes = await file.readAsBytes();
+    return (
+      image: MemoryImage(bytes),
+      size: size ?? await _imageSize(bytes),
+      label: '谱例图片 第 ${index + 1} 页',
+    );
+  }
 
   List<_PreviewPage> _renderedPages(RenderedScore? score) => [
     if (score != null)
@@ -237,14 +243,14 @@ class PracticeScoreState extends State<PracticeScore> {
   Future<void> _importFile(XFile input) async {
     final file = File(input.path);
     final extension = scoreFileExtension(_name(file));
-    if (notationScoreExtensions.contains(extension) &&
-        widget.cloudScore != null) {
-      await widget.cloudScore!.load(file);
+    if (notationScoreExtensions.contains(extension)) {
+      await widget.cloudScore.load(file);
       if (!mounted) return;
     }
     final renderer = widget.renderer;
     if (guitarProScoreExtensions.contains(extension) &&
-        renderer is AlphaTabScoreRenderer) {
+        renderer is AlphaTabScoreRenderer &&
+        renderer.cloud == null) {
       late final RenderedScore score;
       final stored = await widget.log.addPreparedNotationScore(
         widget.project,
@@ -299,7 +305,7 @@ class PracticeScoreState extends State<PracticeScore> {
         widget.item,
         bytes,
       );
-      _show(null, null, 0, image: _imagePage(page, size, 0));
+      _show(null, null, 0, image: await _imagePage(page, 0, size: size));
     } else {
       throw const FormatException('不支持的谱例格式');
     }

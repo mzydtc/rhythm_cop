@@ -1,20 +1,21 @@
+import 'support/fake_cloud.dart';
 import 'dart:io';
 
 import 'package:fl_chart/fl_chart.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:rhythm_cop/src/models/generated_practice_plan.dart';
-import 'package:rhythm_cop/src/models/metronome_settings.dart';
-import 'package:rhythm_cop/src/models/practice_plan.dart';
-import 'package:rhythm_cop/src/models/subdivision.dart';
-import 'package:rhythm_cop/src/services/audio_controller.dart';
-import 'package:rhythm_cop/src/services/practice_log.dart';
-import 'package:rhythm_cop/src/services/recording_history.dart';
-import 'package:rhythm_cop/src/services/rhythm_analyzer.dart';
-import 'package:rhythm_cop/src/ui/home_page.dart';
-import 'package:rhythm_cop/src/ui/practice_sidebar.dart';
-import 'package:rhythm_cop/src/ui/practice_tree.dart';
-import 'package:rhythm_cop/src/ui/rhythm_theme.dart';
+import 'package:beatpeck/src/models/generated_practice_plan.dart';
+import 'package:beatpeck/src/models/metronome_settings.dart';
+import 'package:beatpeck/src/models/practice_plan.dart';
+import 'package:beatpeck/src/models/subdivision.dart';
+import 'package:beatpeck/src/services/audio_controller.dart';
+import 'package:beatpeck/src/services/practice_log.dart';
+import 'package:beatpeck/src/services/recording_history.dart';
+import 'package:beatpeck/src/services/rhythm_analyzer.dart';
+import 'package:beatpeck/src/ui/home_page.dart';
+import 'package:beatpeck/src/ui/practice_sidebar.dart';
+import 'package:beatpeck/src/ui/practice_tree.dart';
+import 'package:beatpeck/src/ui/rhythm_theme.dart';
 import 'package:shadcn_ui/shadcn_ui.dart';
 
 import 'support/fake_audio_backend.dart';
@@ -25,7 +26,41 @@ const _other = PracticeItem('item-triplet', '三连音');
 
 class _Library extends PracticeLog {
   _Library({this.practiceSessions = const [], required this.planPeriod})
-    : super(Directory.systemTemp);
+    : super(Directory.systemTemp, cloudLibrary: fakeCloud()) {
+    final api = cloudLibrary.client as FakeCloudApi;
+    api.snapshot['projects'] = [
+      {
+        'id': _project.id,
+        'name': _project.name,
+        'currentBpm': 90,
+        'targetBpm': 120,
+      },
+    ];
+    api.snapshot['items'] = [
+      for (final item in [_item, _other])
+        {
+          'id': item.id,
+          'projectId': _project.id,
+          'name': item.name,
+          'pinned': item.id == _item.id,
+        },
+    ];
+    for (final item in [_item, _other]) {
+      final plan = PracticePlan(
+        period: planPeriod,
+        date: DateTime.now(),
+        dailyMinutes: planPeriod == PracticePeriod.week ? 3 : 10,
+        bpm: item.id == _item.id ? 92 : 110,
+        method: item.id == _item.id
+            ? PracticeMethod.silent
+            : PracticeMethod.steady,
+        accuracyGoal: 80,
+      );
+      (api.snapshot['documents']
+          as Map<String, dynamic>)['${item.id}/plan-test.json'] = plan
+          .toJson();
+    }
+  }
 
   final List<PracticeSession> practiceSessions;
   final PracticePeriod planPeriod;
@@ -111,7 +146,11 @@ class _Controller extends AudioController {
     List<PracticeSession> sessions = const [],
     PracticePeriod planPeriod = PracticePeriod.day,
   }) : _library = _Library(practiceSessions: sessions, planPeriod: planPeriod),
-       super(backend: backend);
+       super(
+         cloudLibrary: fakeCloud(),
+         cloudScore: fakeScore(),
+         backend: backend,
+       );
 
   final _Library _library;
   int historyLoads = 0;
@@ -553,7 +592,8 @@ void main() {
       await tester.tap(recording);
       await tester.pumpAndSettle();
       expect(controller.openedHistory?.bpm, 77);
-      expect(controller.historyLoads, 1);
+      // Each visit refreshes the cloud recording list.
+      expect(controller.historyLoads, 2);
 
       controller.unsaved = false;
       await tester.tap(

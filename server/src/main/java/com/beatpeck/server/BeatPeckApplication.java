@@ -1,11 +1,11 @@
-package com.rhythmcop.server;
+package com.beatpeck.server;
 
 import org.springframework.boot.SpringApplication;
 import org.springframework.boot.autoconfigure.SpringBootApplication;
 
 @SpringBootApplication
-public class RhythmCopApplication {
+public class BeatPeckApplication {
     public static void main(String[] args) {
-        SpringApplication.run(RhythmCopApplication.class, args);
+        SpringApplication.run(BeatPeckApplication.class, args);
     }
 }

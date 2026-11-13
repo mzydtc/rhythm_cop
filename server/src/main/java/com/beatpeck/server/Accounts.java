@@ -1,4 +1,4 @@
-package com.rhythmcop.server;
+package com.beatpeck.server;
 
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
@@ -166,7 +166,7 @@ class Accounts {
                 SimpleMailMessage message = new SimpleMailMessage();
                 message.setFrom(sender);
                 message.setTo(row.contact());
-                message.setSubject("Rhythm Cop registration code");
+                message.setSubject("BeatPeck registration code");
                 message.setText("Your verification code is " + code + ". It expires in 5 minutes.");
                 provider.send(message);
             }

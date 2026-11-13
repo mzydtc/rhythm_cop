@@ -1,4 +1,4 @@
-# Rhythm Cop 界面设计说明
+# BeatPeck 界面设计说明
 
 日期：2026-11-09。配套：[技术设计](mvp-technical-design.md)、[功能清单](mvp-functional-checklist.md)。图片是目标界面概念，不是当前应用截图；示例设备名称、时间、成绩与偏移均为演示数据。
 

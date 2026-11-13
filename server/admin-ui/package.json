@@ -1,5 +1,5 @@
 {
-  "name": "rhythm-cop-admin",
+  "name": "beatpeck-admin",
   "private": true,
   "type": "module",
   "scripts": { "dev": "vite", "build": "vite build" },

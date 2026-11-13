@@ -1,11 +1,12 @@
+import 'support/fake_cloud.dart';
 import 'dart:math' as math;
 
 import 'package:flutter_test/flutter_test.dart';
-import 'package:rhythm_cop/src/models/onset_event.dart';
-import 'package:rhythm_cop/src/models/subdivision.dart';
-import 'package:rhythm_cop/src/services/audio_backend.dart';
-import 'package:rhythm_cop/src/services/audio_controller.dart';
-import 'package:rhythm_cop/src/services/onset_detector.dart';
+import 'package:beatpeck/src/models/onset_event.dart';
+import 'package:beatpeck/src/models/subdivision.dart';
+import 'package:beatpeck/src/services/audio_backend.dart';
+import 'package:beatpeck/src/services/audio_controller.dart';
+import 'package:beatpeck/src/services/onset_detector.dart';
 
 import 'support/fake_audio_backend.dart';
 
@@ -30,7 +31,11 @@ void main() {
         return sample;
       });
       final backend = FakeAudioBackend();
-      final controller = AudioController(backend: backend);
+      final controller = AudioController(
+        cloudLibrary: fakeCloud(),
+        cloudScore: fakeScore(),
+        backend: backend,
+      );
       final detector = OnsetDetector();
       addTearDown(() async {
         controller.dispose();

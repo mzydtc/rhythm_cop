@@ -1,6 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:rhythm_cop/src/ui/combo_celebration.dart';
+import 'package:beatpeck/src/ui/combo_celebration.dart';
 
 void main() {
   testWidgets('celebrates new counts above ten and lets taps through', (

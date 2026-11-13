@@ -2,7 +2,7 @@
 name = "audio_core"
 version = "0.1.0"
 edition = "2021"
-authors = ["rhythm_cop"]
+authors = ["beatpeck"]
 
 [lib]
 name = "audio_core"

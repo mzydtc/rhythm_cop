@@ -44,13 +44,16 @@
 
 无权限时返回 `403 FEATURE_FORBIDDEN`，写入配额耗尽返回 `429 QUOTA_EXHAUSTED`。输入或分页参数无效时返回 400。
 
-## 云端乐谱解析
+## 云端乐谱解析与排版
 
 | 方法和路径 | 权限 | 请求 | 成功响应 |
 | --- | --- | --- | --- |
 | `POST /v1/scores/parse/{format}` | 设备访问令牌、`score.parse` | `application/octet-stream` 原始文件，最多 8 MiB。格式为 `musicxml`、`xml`、`mxl`、`gp`、`gpx`、`gp3`、`gp4`、`gp5` | 200，`title`（可为空）和 `tracks`。每个声部含 `id`、`name`、从 0 开始的 `notationTrackIndex` 和与桌面端 `RhythmScore` 兼容的 `score` |
+| `POST /v1/scores/render/{format}/{track}/{notation}/{mode}` | 设备访问令牌、`score.parse` | 与解析接口相同的文件上传。`track` 为从 0 开始的声部索引，`notation` 为 `standard`、`tablature` 或 `combined`，`mode` 为 `preview`、`playback` 或 `practice` | 200，排版 JSON，最多 32 MiB。包含标题、轨道、PNG 页面、显示模式和回放定位数据 |
 
 成功返回解析结果扣一次 `score.parse` 日配额。失败不扣额。客户端在当前登录会话内缓存最近四份解析结果，按内容和格式复用。服务端每次成功请求单独计费。上传文件仅用于本次解析，服务端不建立乐谱库。
+
+排版请求不扣解析配额，使用独立的账号限流计数，与解析共用上传和执行并发限制。排版由 `RHYTHM_SCORE_WORKER_URL` 指定的私有 worker 执行。
 
 缺少权限返回 403，超额返回 `429 QUOTA_EXHAUSTED`。格式不支持返回 400，上传过大返回 413，无法解析返回 422。上传阶段最多 4 个并发请求，读取预算为 15 秒，上传超时返回 `408 UPLOAD_TIMEOUT`。解析阶段最多 2 个并发请求，解析器不可用或繁忙返回 503，执行超时返回 504。并发限制按 API 实例计算。生产模式只调用独立解析服务。
 
@@ -81,7 +84,7 @@
 | `GET /v1/assets/{kind}/{scope}/{id}` | — | 200，`application/octet-stream` 原始内容，`ETag` 为 SHA-256 |
 | `PUT /v1/assets/{kind}/{scope}/{id}` | `application/octet-stream`。替换谱面包需提供 `X-Asset-Base`（此前摘要）。录音可提供 `X-Asset-Summary`（Base64URL 编码的 UTF-8 JSON） | 200，返回文件条目 |
 
-`recording` 固定使用 `scope=all`，ID 为 `take-…`，内容为包含 WAV、摘要和回放参数的 ZIP 包。`score` 的范围是项目或条目 ID，资源 ID 为 `files`，内容为包含原始谱面、预处理数据和声部选择的 ZIP 包。`progress` 的范围是项目或条目 ID，资源 ID 为 `session-….json`，内容为单条详细练习记录。相同内容重传幂等，录音和进度不可覆盖。版本冲突或存储用尽返回 409，上传超限返回 413。
+`recording` 固定使用 `scope=all`，ID 为 `take-…`，内容为包含音频、摘要和回放参数的 ZIP 包。新版客户端上传 `recording.mp3` 或 `recording.m4a`（AAC），并在摘要的 `audioFormat` 字段标记 `mp3` 或 `aac`。客户端仍可读取历史包中的 `recording.wav`。服务端按原样存储文件包。`score` 的范围是项目或条目 ID，资源 ID 为 `files`，内容为包含原始谱面、预处理数据和声部选择的 ZIP 包。`progress` 的范围是项目或条目 ID，资源 ID 为 `session-….json`，内容为单条详细练习记录。相同内容重传幂等，录音和进度不可覆盖。版本冲突或存储用尽返回 409，上传超限返回 413。
 
 ## 管理员认证
 

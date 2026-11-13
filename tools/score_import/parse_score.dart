@@ -1,9 +1,9 @@
 import 'dart:convert';
 import 'dart:io';
 
-import 'package:rhythm_cop/src/services/guitar_pro_score_loader.dart';
-import 'package:rhythm_cop/src/services/musicxml_score_loader.dart';
-import 'package:rhythm_cop/src/services/score_loader.dart';
+import 'package:beatpeck/src/services/guitar_pro_score_loader.dart';
+import 'package:beatpeck/src/services/musicxml_score_loader.dart';
+import 'package:beatpeck/src/services/score_loader.dart';
 
 Future<void> main(List<String> arguments) async {
   if (arguments.length != 1) {

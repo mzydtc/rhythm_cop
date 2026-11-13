@@ -1,8 +1,8 @@
 import 'package:flutter_test/flutter_test.dart';
-import 'package:rhythm_cop/src/models/rhythm_draft.dart';
-import 'package:rhythm_cop/src/models/rhythm_score.dart';
-import 'package:rhythm_cop/src/services/musicxml_score_loader.dart';
-import 'package:rhythm_cop/src/services/rhythm_draft_codec.dart';
+import 'package:beatpeck/src/models/rhythm_draft.dart';
+import 'package:beatpeck/src/models/rhythm_score.dart';
+import 'package:beatpeck/src/services/musicxml_score_loader.dart';
+import 'package:beatpeck/src/services/rhythm_draft_codec.dart';
 
 const _codec = RhythmDraftCodec();
 const _compiler = MusicXmlScoreCompiler();
@@ -112,7 +112,7 @@ void main() {
       expect(score.duration, _beat(4));
       expect(score.attacks, isEmpty);
       expect(
-        _codec.tryDecode(xml.replaceFirst('Rhythm Cop Rhythm Editor', 'Other')),
+        _codec.tryDecode(xml.replaceFirst('BeatPeck Rhythm Editor', 'Other')),
         isNull,
       );
       expect(

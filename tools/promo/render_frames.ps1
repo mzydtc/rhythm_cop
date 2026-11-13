@@ -78,7 +78,7 @@ foreach ($edition in $editions) {
         $g.Clear((Color '#0A1728'))
         Fill $g '#5DE5D0' 0 0 $width 10
         if ($vertical) {
-            Label $g 'RHYTHM / COP' 32 '#5DE5D0' 88 98 700 60 $true
+            Label $g 'BEATPECK' 32 '#5DE5D0' 88 98 700 60 $true
             Label $g '吉他节奏训练  /  WINDOWS' 23 '#87A4BB' 88 162 840 50
             Label $g $scene.title 76 '#F1F5FA' 82 295 910 290 $true
             if ($scene.ui) {
@@ -102,7 +102,7 @@ foreach ($edition in $editions) {
             Label $g '分镜预览 · 合成音频与演示数据' 23 '#87A4BB' 88 1730 900 50
             Label $g '评分针对击弦时机，不判断音高' 23 '#87A4BB' 88 1776 900 50
         } else {
-            Label $g 'RHYTHM / COP' 26 '#5DE5D0' 80 45 650 50 $true
+            Label $g 'BEATPECK' 26 '#5DE5D0' 80 45 650 50 $true
             Label $g '功能演示分镜预览 · 合成数据' 25 '#87A4BB' 1310 45 550 50
             Label $g $scene.title 59 '#F1F5FA' 75 118 1770 115 $true
             if ($scene.ui) {
@@ -132,7 +132,7 @@ foreach ($vertical in @($true,$false)) {
     $g.TextRenderingHint = [Drawing.Text.TextRenderingHint]::AntiAliasGridFit
     $g.Clear((Color '#0A1728'))
     Fill $g '#5DE5D0' 0 0 $w 12
-    Label $g 'RHYTHM / COP' 34 '#5DE5D0' 80 80 ($w-160) 80 $true
+    Label $g 'BEATPECK' 34 '#5DE5D0' 80 80 ($w-160) 80 $true
     if ($vertical) {
         Label $g "我以为`n自己很稳" 115 '#F1F5FA' 72 260 950 400 $true
         Label $g '直到它来查拍。' 65 '#FF7C91' 80 710 940 110 $true

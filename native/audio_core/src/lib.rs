@@ -167,18 +167,13 @@ impl EffectConfig {
 struct EditorSession {
     request: u64,
     editor: vst_effect::Editor,
-    destination: String,
-    reply: mpsc::Sender<Result<(), String>>,
+    reply: mpsc::Sender<Result<Vec<u8>, String>>,
 }
 
 #[cfg(windows)]
 impl EditorSession {
     fn finish(self) {
-        let result = self.editor.finish().and_then(|state| {
-            std::fs::write(self.destination, state)
-                .map_err(|error| format!("无法写入插件参数：{error}"))
-        });
-        let _ = self.reply.send(result);
+        let _ = self.reply.send(self.editor.finish());
     }
 }
 
@@ -210,8 +205,7 @@ enum Command {
         EffectConfig,
         u32,
         usize,
-        String,
-        mpsc::Sender<Result<(), String>>,
+        mpsc::Sender<Result<Vec<u8>, String>>,
     ),
     #[cfg(windows)]
     CloseEffectEditor(u64),
@@ -388,6 +382,13 @@ impl AudioWorker {
         let mut outputs: Vec<_> = host.iter_output_devices().collect();
         if id == SIMULATED_INPUT_ID {
             outputs.sort_by_key(|info| !info.is_default_output);
+        } else if cfg!(target_os = "macos") {
+            let input = self
+                .devices
+                .iter()
+                .find(|device| device.id == id)
+                .map(|device| device.info.id);
+            outputs.sort_by_key(|info| (Some(info.id) != input, !info.is_default_output));
         }
         outputs
             .into_iter()
@@ -447,7 +448,7 @@ impl AudioWorker {
             && device.is_some_and(|info| info.output_channels > 0)
         {
             device.cloned()
-        } else if simulated && requested_output == u32::MAX {
+        } else if (simulated || cfg!(target_os = "macos")) && requested_output == u32::MAX {
             host_ref
                 .iter_output_devices()
                 .min_by_key(|info| !info.is_default_output)
@@ -460,7 +461,7 @@ impl AudioWorker {
                 }
             })
         }
-        .ok_or(if simulated {
+        .ok_or(if simulated || cfg!(target_os = "macos") {
             "请选择可用的音频输出设备。"
         } else {
             "请选择同一声卡的输出设备，建议使用 ASIO 驱动。"
@@ -714,7 +715,7 @@ impl Client {
         let (commands, receiver) = mpsc::channel();
         let (ready, initialized) = mpsc::channel();
         std::thread::Builder::new()
-            .name("rhythm-cop-audio".into())
+            .name("beatpeck-audio".into())
             .spawn(move || {
                 #[cfg(windows)]
                 let _apartment = match Apartment::new() {
@@ -788,7 +789,7 @@ impl Client {
                                 reply.send(file_audio::render_vst3(&config, &source, &destination));
                         }
                         #[cfg(windows)]
-                        Command::EditEffect(request, config, rate, frames, destination, reply) => {
+                        Command::EditEffect(request, config, rate, frames, reply) => {
                             if canceled_editor.take() == Some(request) {
                                 let _ = reply.send(Err("插件窗口已关闭。".into()));
                                 continue;
@@ -811,7 +812,6 @@ impl Client {
                                     editor = Some(EditorSession {
                                         request,
                                         editor: window,
-                                        destination,
                                         reply,
                                     })
                                 }
@@ -1062,9 +1062,9 @@ fn effect_result(result: Result<(), String>) -> bool {
 }
 
 #[cfg(windows)]
-fn run_effect_command(
-    command: impl FnOnce(mpsc::Sender<Result<(), String>>) -> Command,
-) -> Result<(), String> {
+fn run_effect_command<T>(
+    command: impl FnOnce(mpsc::Sender<Result<T, String>>) -> Command,
+) -> Result<T, String> {
     let (reply, result) = mpsc::channel();
     lock(&CLIENT)
         .as_mut()
@@ -1176,22 +1176,35 @@ pub unsafe extern "C" fn ac_render_vst3_with_state(
 
 #[cfg(windows)]
 #[no_mangle]
-pub unsafe extern "C" fn ac_edit_vst3(
+pub unsafe extern "C" fn ac_edit_vst3_state(
     request: u64,
     plugin: *const AcVst3Config,
     rate: u32,
     frames: u32,
-    destination: *const u8,
-    destination_len: usize,
+    state: *mut *mut u8,
+    state_len: *mut usize,
 ) -> bool {
     effect_result((|| {
+        if state.is_null() || state_len.is_null() {
+            return Err("插件参数缓冲区无效。".into());
+        }
         validate_parameters(rate, 1, frames)?;
         let effect = ffi_effect(plugin)?;
-        let destination = ffi_path(destination, destination_len)?.to_owned();
-        run_effect_command(|reply| {
-            Command::EditEffect(request, effect, rate, frames as usize, destination, reply)
-        })
+        let bytes = run_effect_command(|reply| {
+            Command::EditEffect(request, effect, rate, frames as usize, reply)
+        })?;
+        *state_len = bytes.len();
+        *state = Box::into_raw(bytes.into_boxed_slice()) as *mut u8;
+        Ok(())
     })())
+}
+
+#[cfg(windows)]
+#[no_mangle]
+pub unsafe extern "C" fn ac_free_vst3_state(state: *mut u8, state_len: usize) {
+    if !state.is_null() {
+        drop(Box::from_raw(std::ptr::slice_from_raw_parts_mut(state, state_len)));
+    }
 }
 
 #[cfg(windows)]

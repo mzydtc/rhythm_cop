@@ -37,6 +37,8 @@ class FlutterWindow : public Win32Window {
       simulated_input_channel_;
   std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>>
       score_drop_channel_;
+  std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>>
+      app_updates_channel_;
   HWND simulated_input_window_ = nullptr;
 };
 

@@ -1,22 +1,25 @@
+import 'support/fake_cloud.dart';
 import 'dart:async';
 import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shadcn_ui/shadcn_ui.dart';
-import 'package:rhythm_cop/src/models/metronome_training.dart';
-import 'package:rhythm_cop/src/models/onset_event.dart';
-import 'package:rhythm_cop/src/models/practice_plan.dart';
-import 'package:rhythm_cop/src/models/rhythm_score.dart';
-import 'package:rhythm_cop/src/models/subdivision.dart';
-import 'package:rhythm_cop/src/services/audio_backend.dart';
-import 'package:rhythm_cop/src/services/audio_controller.dart';
-import 'package:rhythm_cop/src/services/practice_log.dart';
-import 'package:rhythm_cop/src/services/recording_history.dart';
-import 'package:rhythm_cop/src/services/rhythm_analyzer.dart';
-import 'package:rhythm_cop/src/services/score_loader.dart';
-import 'package:rhythm_cop/src/services/session_backend.dart';
-import 'package:rhythm_cop/src/ui/home_page.dart';
-import 'package:rhythm_cop/src/ui/rhythm_theme.dart';
+import 'package:beatpeck/src/models/metronome_training.dart';
+import 'package:beatpeck/src/models/onset_event.dart';
+import 'package:beatpeck/src/models/practice_plan.dart';
+import 'package:beatpeck/src/models/rhythm_score.dart';
+import 'package:beatpeck/src/models/subdivision.dart';
+import 'package:beatpeck/src/services/local_data.dart';
+import 'package:beatpeck/src/services/audio_backend.dart';
+import 'package:beatpeck/src/services/audio_controller.dart';
+import 'package:beatpeck/src/services/practice_log.dart';
+import 'package:beatpeck/src/services/recording_audio.dart';
+import 'package:beatpeck/src/services/recording_history.dart';
+import 'package:beatpeck/src/services/rhythm_analyzer.dart';
+import 'package:beatpeck/src/services/score_loader.dart';
+import 'package:beatpeck/src/services/session_backend.dart';
+import 'package:beatpeck/src/ui/home_page.dart';
+import 'package:beatpeck/src/ui/rhythm_theme.dart';
 import 'support/fake_audio_backend.dart';
 
 class FakeDuplex extends FakeAudioBackend
@@ -104,12 +107,17 @@ void main() {
   late FakeDuplex b;
   late AudioController c;
   late Directory directory;
+  late LocalData storage;
   setUp(() async {
     directory = await Directory.systemTemp.createTemp('rhythm-session-test-');
     b = FakeDuplex();
+    storage = LocalData.memory();
     c = AudioController(
+      cloudLibrary: fakeCloud(directory.path),
+      cloudScore: fakeScore(),
       backend: b,
-      settingsFile: File('${directory.path}/settings.json'),
+      storage: storage,
+      storageRoot: directory,
     );
     await Future<void>.delayed(Duration.zero);
   });
@@ -117,6 +125,7 @@ void main() {
     await c.shutdown();
     c.dispose();
     await b.dispose();
+    storage.close();
     await directory.delete(recursive: true);
   });
   Future<void> attack(double ms) async {
@@ -481,8 +490,11 @@ void main() {
     await c.shutdown();
     c.dispose();
     c = AudioController(
+      cloudLibrary: fakeCloud(directory.path),
+      cloudScore: fakeScore(),
       backend: b,
-      settingsFile: File('${directory.path}/settings.json'),
+      storage: storage,
+      storageRoot: directory,
     );
     await c.start();
     expect(c.practiceProject?.id, project.id);
@@ -576,9 +588,14 @@ void main() {
       );
       c.updateTraining(rule);
       await c.shutdown();
-      final settings = c.settingsFile;
       c.dispose();
-      c = AudioController(backend: b, settingsFile: settings);
+      c = AudioController(
+        cloudLibrary: fakeCloud(directory.path),
+        cloudScore: fakeScore(),
+        backend: b,
+        storage: storage,
+        storageRoot: directory,
+      );
       await c.refreshDevices();
       expect(c.training.seconds, 2);
       expect(c.training.mode, TrainingMode.ramp);
@@ -602,9 +619,14 @@ void main() {
     expect(c.metronome.value.calibrationMs, 18);
 
     await c.shutdown();
-    final settings = c.settingsFile;
     c.dispose();
-    c = AudioController(backend: b, settingsFile: settings);
+    c = AudioController(
+      cloudLibrary: fakeCloud(directory.path),
+      cloudScore: fakeScore(),
+      backend: b,
+      storage: storage,
+      storageRoot: directory,
+    );
     await c.refreshDevices();
     expect(c.metronome.value.calibrationMs, 18);
     await c.configureDevice(buffer: 1024);
@@ -633,9 +655,14 @@ void main() {
 
       Future<void> restart() async {
         await c.shutdown();
-        final settings = c.settingsFile;
         c.dispose();
-        c = AudioController(backend: b, settingsFile: settings);
+        c = AudioController(
+          cloudLibrary: fakeCloud(directory.path),
+          cloudScore: fakeScore(),
+          backend: b,
+          storage: storage,
+          storageRoot: directory,
+        );
         await c.refreshDevices();
       }
 
@@ -706,13 +733,18 @@ void main() {
       await Future.wait([c.stop(), c.stop()]);
       expect(c.unsaved, isFalse);
       final archivedPath = c.takePath;
+      c.setRecordingFormat(RecordingFormat.mp3);
       await c.shutdown();
       c.dispose();
       c = AudioController(
+        cloudLibrary: fakeCloud(directory.path),
+        cloudScore: fakeScore(),
         backend: b,
-        settingsFile: File('${directory.path}/settings.json'),
+        storage: storage,
+        storageRoot: directory,
       );
       expect(c.historyEnabled, isTrue);
+      expect(c.recordingFormat, RecordingFormat.mp3);
       c.setHistoryEnabled(false);
       c.updateMetronome(bpm: 120);
       final entry = (await c.listHistory()).single;
@@ -986,17 +1018,18 @@ void main() {
 
       final archived = (await c.listHistory()).single;
       b.fileSupported = true;
-      final archivedScore = File.fromUri(
-        archived.directory.uri.resolve('score.musicxml'),
-      );
-      await archivedScore.delete();
+      final bucket = LocalData.accountBucket('test-account');
+      final history = storage.bucket('$bucket/history');
+      final archivedScore = '${archived.id}/score.musicxml';
+      history.delete(archivedScore);
       expect(await c.loadHistory(archived), isTrue);
       expect(c.takeNotation?.bytes, notationBytes);
       expect(c.takeNotation?.notation, ScoreNotation.standard);
       await c.stop();
 
-      await archivedScore.writeAsBytes(notationBytes);
-      await stored.delete();
+      history.write(archivedScore, notationBytes);
+      final path = stored.path.substring(stored.path.indexOf('/scores/') + 1);
+      storage.bucket('$bucket/practice').delete(path);
       expect(await c.loadHistory(archived), isTrue);
       expect(c.takeNotation?.trackIndex, 1);
       expect(c.takeNotation?.notation, ScoreNotation.standard);
@@ -1020,7 +1053,12 @@ void main() {
       engraving: engraving,
     ))!;
     await engraving.delete();
-    final history = RecordingHistory(Directory('${directory.path}/history'));
+    final history = RecordingHistory(
+      Directory('${directory.path}/accounts/test-account/history'),
+      assets: fakeCloud().assets,
+      storage: storage,
+      bucket: 'history',
+    );
     final entry = await history.save(
       audio: audio,
       recordedAt: DateTime.utc(2026, 1, 1),
@@ -1036,7 +1074,13 @@ void main() {
     expect(restored.engraving, preview.codeUnits);
     expect(restored.preparedEngraving, isTrue);
 
-    await File.fromUri(entry.directory.uri.resolve('engraving.json')).delete();
+    expect(
+      await File.fromUri(
+        entry.directory.uri.resolve('engraving.json'),
+      ).exists(),
+      isFalse,
+    );
+    storage.bucket('history').delete('${entry.id}/engraving.json');
     final withoutPreview = (await history.loadParameters(entry)).notation!;
     expect(withoutPreview.engraving, isNull);
     expect(withoutPreview.preparedEngraving, isTrue);
@@ -1209,10 +1253,7 @@ void main() {
       expect(c.metronome.value.calibrationMs, 18);
       expect(c.takeSettings!.calibrationMs, 0);
       await c.shutdown();
-      expect(
-        File('${directory.path}/settings.json').readAsStringSync(),
-        contains('18'),
-      );
+      expect(storage.bucket('settings').text('preferences'), contains('18'));
     },
   );
   test(

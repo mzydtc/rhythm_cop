@@ -2,7 +2,7 @@ import { readFile, stat, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import * as alphaTab from '@coderline/alphatab';
-import { playbackProjection, scoreToMusicXml } from './guitar_pro.mjs';
+import { playbackProjection } from './guitar_pro.mjs';
 
 const pageWidth = 1600;
 const pageHeight = 2264;
@@ -173,11 +173,25 @@ function renderPages(score, trackIndex, settings, backend, playback, projection)
   }
 }
 
+async function readScore(file) {
+  if (file !== '--stdin') {
+    if ((await stat(file)).size > maxScoreBytes) throw new Error('谱例文件过大。');
+    return readFile(file);
+  }
+  const chunks = [];
+  let length = 0;
+  for await (const chunk of process.stdin) {
+    length += chunk.length;
+    if (length > maxScoreBytes) throw new Error('谱例文件过大。');
+    chunks.push(chunk);
+  }
+  return Buffer.concat(chunks, length);
+}
+
 async function loadScore(file) {
-  if ((await stat(file)).size > maxScoreBytes) throw new Error('谱例文件过大。');
   const settings = new alphaTab.Settings();
   settings.core.logLevel = alphaTab.LogLevel.None;
-  const score = alphaTab.importer.ScoreLoader.loadScoreFromBytes(await readFile(file), settings);
+  const score = alphaTab.importer.ScoreLoader.loadScoreFromBytes(await readScore(file), settings);
   const tracks = score.tracks.map((track, index) => ({
     index,
     name: track.name || `Track ${index + 1}`,
@@ -220,27 +234,31 @@ export async function renderScoreFile(file, trackIndex = 0, mode = 'combined', p
 }
 
 async function prepareScoreFile(file, directory) {
-  if (!directory || !(await stat(directory)).isDirectory()) throw new Error('请提供谱例准备目录。');
+  if (file !== '--stdin' && (!directory || !(await stat(directory)).isDirectory())) throw new Error('请提供谱例准备目录。');
   const loaded = await loadScore(file);
   const { score, tracks, settings } = loaded;
   const projection = playbackProjection(score, settings);
-  const musicXml = scoreToMusicXml(score, settings, projection);
-  let bytes = Buffer.byteLength(musicXml);
-  if (bytes > maxScoreBytes) throw new Error('谱例评分数据过大。');
-  await writeFile(join(directory, 'rhythm.xml'), musicXml, { flag: 'wx' });
+  const files = {};
+  const limit = file === '--stdin' ? maxScoreBytes : maxPreparedBytes;
+  let bytes = 0;
   for (const { index, hasTab } of tracks) {
     for (const mode of hasTab ? modes : ['standard']) {
       for (const usePracticeTempo of [true, false]) {
         const engraving = await renderTrack(loaded, index, mode, usePracticeTempo, usePracticeTempo, projection);
         const output = JSON.stringify(engraving);
         bytes += Buffer.byteLength(output);
-        if (bytes > maxPreparedBytes) throw new Error('谱例预览过大，请选择较短的谱例。');
+        if (bytes > limit) throw new Error('谱例预览过大，请选择较短的谱例。');
         const suffix = usePracticeTempo ? '' : '-written';
-        await writeFile(join(directory, `track-${index}-${mode}${suffix}.json`), output, { flag: 'wx' });
+        const name = `track-${index}-${mode}${suffix}.json`;
+        if (file === '--stdin') {
+          files[name] = output;
+        } else {
+          await writeFile(join(directory, name), output, { flag: 'wx' });
+        }
       }
     }
   }
-  return { tracks };
+  return file === '--stdin' ? { tracks, files } : { tracks };
 }
 
 if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {

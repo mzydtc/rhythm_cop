@@ -1,8 +1,8 @@
 import 'dart:async';
 
 import 'package:flutter/foundation.dart';
-import 'package:rhythm_cop/src/models/onset_event.dart';
-import 'package:rhythm_cop/src/services/audio_backend.dart';
+import 'package:beatpeck/src/models/onset_event.dart';
+import 'package:beatpeck/src/services/audio_backend.dart';
 
 class FakeAudioBackend implements AudioBackend {
   List<String> deviceNames = ['Test input'];

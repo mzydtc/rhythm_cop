@@ -1,4 +1,12 @@
-# Rhythm Cop（桌面）
+# BeatPeck（桌面）
+
+<img src="assets/branding/beatpeck.png" alt="BeatPeck" width="160" />
+
+精准节奏训练：发现偏差，练出节奏感。
+
+应用显示名称为「BeatPeck」，Windows 发行程序为 `BeatPeck.exe`。品牌原图位于 `assets/branding/beatpeck.png`；替换原图后，在 Windows 上运行 `powershell -File tools/branding/generate-icons.ps1` 可更新 Windows、macOS 和管理台图标。
+
+Dart 包名为 `beatpeck`，本地数据使用 `BeatPeck` 目录，Node.js 路径由 `BEATPECK_NODE` 指定。编辑器保存的谱例标记为 `BeatPeck Rhythm Editor`。
 
 Windows 吉他节奏训练工具，使用 Flutter、waveform_pro、Dart FFI 与 Rust/RtAudio。首版范围和三张界面图见 [设计交付](docs/design/README.md)，功能实现与自动检查说明见 [交付说明](docs/implementation-notes.md)。macOS 不属于本次编译交付。
 
@@ -24,7 +32,24 @@ Windows 的「系统设置 → VST3」默认扫描系统和当前用户的标准
 
 项目详情、日程、实时检测和统计都显示在中间工作区。右侧录音历史可独立打开。在详情或日程中点击“开始计划”，会加载对应速度和练习方式并启动实时练习。“全部开始练习”会把尚未达标的计划排成队列，停止录制后可点击“下一项”。
 
-选择项目或条目后，实时练习结束时会在本机保存统计。项目汇总包含其下所有条目。时长扣除预备拍，小节按节拍器经过的完整小节计算。每日报告按练习结束日期汇总，同一天达到计划时长和有效击弦准时率后可以打卡。
+选择项目或条目后，实时练习结束时会上传详细练习记录，统计视图使用当前账号的云端数据。项目汇总包含其下所有条目。时长扣除预备拍，小节按节拍器经过的完整小节计算。每日报告按练习结束日期汇总，同一天达到计划时长和有效击弦准时率后可以打卡。
+
+## 云端模式与客户端职责
+
+应用只提供登录后的云端工作区，不再提供独立本地版或断网回退库。
+
+| 功能 | 唯一数据来源 / 执行位置 | 已移除的本地版路径 |
+| --- | --- | --- |
+| 项目、条目、归档与回收站 | 云端练习库 API | 本地 `project.json`、条目 JSON 的扫描和写入 |
+| 计划、打卡、跳过、生成计划 | 云端练习库文档 | 本地 agenda 和 generated-plans 读写 |
+| 练习明细与统计 | 云端 progress 文件；客户端按云端明细绘图和计算分析 | 旧项目目录中的 session 读取和迁移 |
+| 录音历史 | 云端 recording 文件列表和按需下载 | 无云端服务的独立历史库 |
+| 乐谱评分时间轴 | 云端乐谱解析 API | 客户端导入解析回退、预览缓存内的重复评分编译 |
+| 乐谱图片、源文件和声部选择 | 云端 score 文件包 | 旧 agenda 谱例迁移和未选择的旧图片扫描 |
+
+客户端仍负责声卡采集、节拍器、监听、实时评分、回放、VST、校准和谱面排版。设备设置、视图偏好、录音元数据、谱例和练习明细存入 SQLCipher 加密数据库，密钥由系统安全存储保护。Windows 数据库位于 `%APPDATA%\BeatPeck\data\local.sqlite3`，macOS 位于应用的 `Library/Application Support/BeatPeck/data/local.sqlite3`。录音 WAV 独立存放。云端读写失败会报错，待上传录音和练习明细可在恢复连接后重试。
+
+MusicXML 编译器仍供服务端解析工作进程及节奏编辑器校验共用，不作为桌面导入或练习加载的回退路径。服务端开发启动脚本和本地模拟验证码属于云端服务的开发环境，也予以保留。
 
 ## 模拟声卡测试
 
@@ -53,17 +78,17 @@ Windows 的「系统设置 → VST3」默认扫描系统和当前用户的标准
 
 自建节奏保存为 MusicXML，可在同一条目预览、再次编辑并开始检测。未填满的小节尾部按休止处理。多个声部同时发音时合并为一个检测目标。
 
-`AudioController.loadScore(path)` 支持 Guitar Pro（`.gp`、`.gpx`、`.gp3`、`.gp4`、`.gp5`）和 MusicXML（`.musicxml`、`.xml`、`.mxl`）。加载结果包含 MusicXML 谱面及各声部的评分时间轴。GP 先转换成供节奏练习使用的 MusicXML，再用同一编译器提取击弦位置、小节、拍号和速度标记。原生 MusicXML 保留输入的谱面内容。
+`AudioController.loadScore(path)` 支持 Guitar Pro（`.gp`、`.gpx`、`.gp3`、`.gp4`、`.gp5`）和 MusicXML（`.musicxml`、`.xml`、`.mxl`）。加载结果来自云端解析接口，包含各声部的评分时间轴、轨道名称与谱面轨道索引。服务端将 GP 转为 MusicXML 后使用共用编译器提取击弦位置、小节、拍号和速度标记；客户端保留原始文件用于谱面预览。
 
 调用 `start(scorePath: path, scoreTrackId: id)` 或 `importAudio(audioPath, scorePath: path, scoreTrackId: id)` 可以在开始检测前直接加载文件。多声部文件需要指定 `loadScore` 返回的声部 ID。也可以将已经加载的 `document.track(id).score` 传给现有 `score` 参数。录音历史保存编译后的谱例快照，回放和重算使用录制时的时间轴。
 
 检测以练习 BPM 为起始速度，保留谱内分段变速的比例。已配置的提速计划优先。变拍号影响谱面小节长度和评分位置，节拍器重音使用当前练习拍号。评分对象是击弦时机，同一时刻的和弦只产生一个目标。
 
-GP 解析和谱面预览使用本地 Node.js、锁定版本的 alphaTab 和 alphaSkia。需要这些功能时，在构建 Windows 包之前运行 `npm ci --prefix tools/score_import`。构建会把所需脚本、字体和依赖放进发行目录的 `score_import`。运行时从 `RHYTHM_COP_NODE` 指定的路径、同目录下的 `score_import/node.exe` 或系统 `PATH` 查找 Node.js。MusicXML 评分仍由 Dart 直接读取。
+GP/MusicXML 谱面预览使用本地 Node.js、锁定版本的 alphaTab 和 alphaSkia。需要这些功能时，在构建 Windows 包之前运行 `npm ci --prefix tools/score_import`。构建会把所需脚本、字体和依赖放进发行目录的 `score_import`。运行时从 `BEATPECK_NODE` 指定的路径、同目录下的 `score_import/node.exe` 或系统 `PATH` 查找 Node.js。评分时间轴统一由云端解析接口返回；客户端 Node.js 仅用于谱面排版和预览。
 
 ## 跟拍校准
 
-校准固定 100 BPM、4/4，一小节预备后跟拍 32 拍。显示估计偏移、有效数量、MAD、稳定性、搜索边界与多峰/整拍配对歧义。质量偏低时允许“仍然应用”，无可用估计时禁用应用。补偿按输入设备、输出设备、通道、采样率与缓冲设置保存在用户 APPDATA/RhythmCop/settings.json。切回已校准的配置会恢复对应补偿，首次使用某个配置时从零开始。原始成绩保持录制时补偿。
+校准固定 100 BPM、4/4，一小节预备后跟拍 32 拍。显示估计偏移、有效数量、MAD、稳定性、搜索边界与多峰/整拍配对歧义。质量偏低时允许“仍然应用”，无可用估计时禁用应用。补偿按输入设备、输出设备、通道、采样率与缓冲设置保存在加密的本地数据库中。切回已校准的配置会恢复对应补偿，首次使用某个配置时从零开始。原始成绩保持录制时补偿。
 
 校准保留当前片段与查看位置。结果包含当前监听链路和个人跟拍偏移，并非纯硬件延迟。
 
@@ -91,15 +116,19 @@ flutter run -d windows
 
 桌面端默认访问 `http://127.0.0.1:8080`。接入远程后端时在运行或构建命令中
 传入 `--dart-define=RHYTHM_API_BASE_URL=https://你的服务地址`。远程地址必须使用
-HTTPS。登录后按服务端权限开放本地历史、统计分析和乐谱。会话校验失败会返回登录页。
+HTTPS。登录后按服务端权限开放录音历史、统计分析和乐谱。会话校验失败会返回登录页。
 
 开启 `history.sync` 后，新完成的练习会把时长、名称和节奏成绩摘要同步到后端。
 「历史」页面可打开「云端练习历史」，开启 `statistics.advanced` 后可从「统计分析」
-打开「云端练习统计」。云端汇总仅包含已同步的练习，旧记录和录音继续保存在本机。
+打开「云端练习统计」。汇总仅包含已同步的练习；录音历史从云端列出，播放时按需下载到账号缓存。
 开通 `score.parse` 后，导入 MusicXML 或 Guitar Pro 乐谱会上传文件并获取服务端解析结果，
-练习评分使用返回的声部与节奏数据。谱面预览和原始文件仍由客户端管理。
+练习评分使用返回的声部与节奏数据。原始文件与选定声部同步到云端，客户端管理下载缓存和谱面预览。
 登录后，项目和条目、日历计划、跳过和打卡状态随账号保存在后端，看板按这些数据更新。
-点击窗口顶部的刷新按钮可载入其他设备的变更。开启录音历史后，新归档录音会同步，其他设备在播放时下载。谱面及选定声部会随项目或条目同步，详细练习记录用于跨设备恢复日历进度。旧的纯本机练习库保留原路径，尚未自动迁移。
+点击窗口顶部的刷新按钮可载入其他设备的变更。开启录音历史后，新归档录音会同步，其他设备在播放时下载。谱面及选定声部会随项目或条目同步，详细练习记录用于跨设备恢复日历进度。
+
+在「系统设置 → 录音」可选择本地格式。默认保存 WAV，也可选择 MP3（160 kbps）或 AAC（128 kbps，`.m4a`）。设置用于新归档的录音和手动保存。云端直接同步 MP3 或 AAC，本地 WAV 则先转为 AAC 再上传。已有的云端 WAV 可照常回放。
+
+录音转码使用包含 `libmp3lame` 和 `aac` 编码器的 FFmpeg。开发环境可从 `PATH` 加载 FFmpeg。Windows 发行版优先使用 `data/ffmpeg/ffmpeg.exe`，macOS 发行版优先使用 `Contents/Helpers/ffmpeg`。
 如果后端已经运行，升级后先停止旧后端再运行启动脚本。
 
 Windows CMake 构建会自动调用 Cargo 编译当前 Rust 源码，并把对应配置的 `audio_core.dll` 放到应用程序旁；无需提前手工复制 DLL。Debug 使用 Rust debug 配置，Profile/Release 使用 Rust release 配置。Rust 中使用的 CMake 由 Flutter/Visual Studio 构建传入，不要求另行添加到 `PATH`。
@@ -113,11 +142,39 @@ flutter build windows --release
 
 Rust 中间产物位于 `%TEMP%\rc-<构建目录哈希>`，每个 Windows 构建目录使用独立缓存。这个短路径用于避免 MSBuild 在编译原生音频依赖时触及路径长度限制。未设置 `TEMP` 时使用对应 Windows 构建目录下的 `r`。提交 `native/audio_core/Cargo.lock`，保证 Windows 构建使用 `cargo build --locked` 固定依赖。
 
+## 发行打包
+
+先部署支持云端排版的 API 和 [乐谱 worker](server/README.md#乐谱解析和排版-worker)。两个 Release 构建脚本默认启用 Dart 混淆和云端排版，符号文件保存在 `build/symbols`，用于内部崩溃分析。发行版使用正式 HTTPS 后端地址。
+
+```powershell
+pwsh -File tools/build-windows.ps1 -ApiBaseUrl 'https://你的后端域名'
+# 若需签署 Windows 程序，在打包前完成。
+pwsh -File tools/package-windows.ps1 -Architecture x64
+```
+
+Windows ZIP 随包附带对应架构的 VC++ CRT。ARM64 使用 ARM64 Flutter SDK 编译，打包时传入 `-Architecture arm64`。脚本通过 `vswhere` 查找 Visual Studio 的可再发行 DLL，也可用 `-VcRedistDirectory` 指定对应架构的 `Microsoft.VC*.CRT` 目录。发行构建使用默认的云端排版配置。
+
+可用 `-FfmpegDirectory` 指定随包发布的编码器目录，其中应包含对应架构的 `ffmpeg.exe` 及其发行文件。macOS 可在运行构建脚本前设置 `BEATPECK_FFMPEG_PATH`，指向支持目标架构的独立 FFmpeg 可执行文件。随应用发布 FFmpeg 时一并提供所选构建要求的许可和源代码材料。未随包提供编码器的构建需要系统安装 FFmpeg。
+
+```sh
+sh tools/build-macos.sh universal 'https://你的后端域名'
+# 如需公开分发，先签署 BeatPeck.app，再生成并公证 DMG。
+sh tools/package-macos.sh
+```
+
+ZIP 和 DMG 默认写入 `build/distribution`。发行用户可以直接使用云端谱面预览，无需安装 Node.js。
+
+### 应用更新
+
+在登录窗口右上角或工作区「系统设置」中点击「检查更新」。应用查询 [GitHub Releases](https://github.com/mzydtc/rhythm_cop/releases) 上标为 Latest 的正式发行版，并按系统和架构提供下载。下载由浏览器完成。Windows 用户解压新版 ZIP 到新目录，macOS 用户打开 DMG 并将新版拖入「应用程序」。安装前先关闭 BeatPeck。
+
+发布新版时，先更新 `pubspec.yaml` 的版本并重新构建。以 `v1.2.3` 形式创建与应用版本一致的正式 Release，上传打包脚本生成的 ZIP 和 DMG，保留 `BeatPeck-Windows-x64.zip`、`BeatPeck-Windows-arm64.zip` 和 `BeatPeck-macOS-Universal.dmg` 的文件名。仅递增构建号时可用 `v1.2.3+2`。附件上传完成后再将发行版设为 Latest。
+
 ## 验证
 
 默认 Flutter 测试使用可控的音频替身，不依赖本机声卡或录音权限；真实采集测试默认跳过。
 
-文件导入集成测试可通过 `RHYTHM_COP_FILE_DLL` 指定已构建的 `audio_core.dll`，执行 `flutter test --no-pub test/file_analysis_test.dart`；它生成测试录音，不使用麦克风。可选设置 `RHYTHM_COP_TEST_FFMPEG` 为测试机的 FFmpeg 路径，以生成并验证 MP3/FLAC/OGG/AAC/M4A 格式，应用本身不依赖 FFmpeg。
+文件导入集成测试可通过 `BEATPECK_FILE_DLL` 指定已构建的 `audio_core.dll`，执行 `flutter test --no-pub test/file_analysis_test.dart`；它生成测试录音，不使用麦克风。可选设置 `BEATPECK_TEST_FFMPEG` 为测试机的 FFmpeg 路径，以生成并验证 MP3/FLAC/OGG/AAC/M4A 格式，应用本身不依赖 FFmpeg。
 
 ```powershell
 flutter analyze --no-pub
@@ -128,12 +185,12 @@ cargo test --manifest-path native/audio_core/Cargo.toml --locked
 完成 Release 构建后，可显式启用 Dart 到包内 DLL 的真实采集测试。测试只短时检查音频帧和启停状态，不保存音频：
 
 ```powershell
-$env:RHYTHM_COP_AUDIO_DLL = (Resolve-Path 'build/windows/x64/runner/Release/audio_core.dll').Path
+$env:BEATPECK_AUDIO_DLL = (Resolve-Path 'build/windows/x64/runner/Release/audio_core.dll').Path
 flutter test --no-pub test/native_capture_integration_test.dart
-Remove-Item Env:RHYTHM_COP_AUDIO_DLL
+Remove-Item Env:BEATPECK_AUDIO_DLL
 ```
 
-同一集成测试文件也覆盖模拟声卡。可用 `--plain-name 'simulated input'` 单独运行，并用 `RHYTHM_COP_SIMULATED_OUTPUT` 指定系统输出设备的名称。
+同一集成测试文件也覆盖模拟声卡。可用 `--plain-name 'simulated input'` 单独运行，并用 `BEATPECK_SIMULATED_OUTPUT` 指定系统输出设备的名称。
 
 直接运行 Cargo 时，如果 CMake 不在 `PATH` 中，需要将 `CMAKE` 环境变量设为本机的 `cmake.exe`。例如 Visual Studio 2022 Community 的默认位置：
 

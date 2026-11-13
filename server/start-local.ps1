@@ -73,7 +73,7 @@ if ($localApi -and -not (Get-Response "$ApiProxyTarget/healthz")) {
     if ($javaInfo -notmatch '\s21(?:\.|\s|$)') { throw '请把 JAVA_HOME 指向 Java 21。' }
     if ($javaHome) { $env:JAVA_HOME = $javaHome }
 
-    $jar = Join-Path $logs 'rhythm-cop-server-0.1.0.jar'
+    $jar = Join-Path $logs 'beatpeck-server-0.1.0.jar'
     $needsBuild = -not (Test-Path $jar)
     if (-not $needsBuild) {
         $builtAt = (Get-Item $jar).LastWriteTimeUtc
@@ -95,8 +95,8 @@ if ($localApi -and -not (Get-Response "$ApiProxyTarget/healthz")) {
         & $mavenExe @mavenArgs
         if ($LASTEXITCODE -ne 0) { throw '后端构建失败。' }
     }
-    if (-not $env:RHYTHM_SCORE_WORKER_URL -and -not $env:RHYTHM_COP_NODE) {
-        $env:RHYTHM_COP_NODE = (Get-Command node -ErrorAction Stop).Source
+    if (-not $env:RHYTHM_SCORE_WORKER_URL -and -not $env:BEATPECK_NODE) {
+        $env:BEATPECK_NODE = (Get-Command node -ErrorAction Stop).Source
     }
     if (-not $env:RHYTHM_SCORE_WORKER_URL -and -not $env:RHYTHM_SCORE_PARSER) {
         $project = Split-Path -Parent $PSScriptRoot
@@ -134,7 +134,7 @@ if ($localApi -and -not (Get-Response "$ApiProxyTarget/healthz")) {
 
 $existing = Get-Response $uiUrl
 if ($existing) {
-    if ($existing.Content -notmatch 'Rhythm Cop 管理台') { throw '5173 端口正在运行其他网站。' }
+    if ($existing.Content -notmatch 'BeatPeck 管理台') { throw '5173 端口正在运行其他网站。' }
     Write-Host 'React 管理台已运行。更换 API 地址时，请先停止现有 Vite。'
 } else {
     Assert-PortFree 5173

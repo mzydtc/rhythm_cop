@@ -32,14 +32,40 @@ bool FlutterWindow::OnCreate() {
   SetChildContent(flutter_controller_->view()->GetNativeWindow());
   score_drop_channel_ =
       std::make_unique<flutter::MethodChannel<flutter::EncodableValue>>(
-          flutter_controller_->engine()->messenger(), "rhythm_cop/score_drop",
+          flutter_controller_->engine()->messenger(), "beatpeck/score_drop",
           &flutter::StandardMethodCodec::GetInstance());
   DragAcceptFiles(GetHandle(), TRUE);
+
+  app_updates_channel_ =
+      std::make_unique<flutter::MethodChannel<flutter::EncodableValue>>(
+          flutter_controller_->engine()->messenger(), "beatpeck/app_updates",
+          &flutter::StandardMethodCodec::GetInstance());
+  app_updates_channel_->SetMethodCallHandler(
+      [this](const auto& call, auto result) {
+        if (call.method_name() == "currentVersion") {
+          result->Success(flutter::EncodableValue(FLUTTER_VERSION));
+        } else if (call.method_name() == "openDownload") {
+          const auto* url = call.arguments()
+                                ? std::get_if<std::string>(call.arguments())
+                                : nullptr;
+          if (!url || url->rfind("https://", 0) != 0) {
+            result->Error("invalid_download_url");
+            return;
+          }
+          // The Dart client constructs an ASCII URL for the release asset.
+          const auto handle = ShellExecuteA(GetHandle(), "open", url->c_str(),
+                                            nullptr, nullptr, SW_SHOWNORMAL);
+          result->Success(flutter::EncodableValue(
+              reinterpret_cast<INT_PTR>(handle) > 32));
+        } else {
+          result->NotImplemented();
+        }
+      });
 
   simulated_input_channel_ =
       std::make_unique<flutter::MethodChannel<flutter::EncodableValue>>(
           flutter_controller_->engine()->messenger(),
-          "rhythm_cop/simulated_input_window",
+          "beatpeck/simulated_input_window",
           &flutter::StandardMethodCodec::GetInstance());
   simulated_input_channel_->SetMethodCallHandler(
       [this](const auto& call, auto result) {
@@ -61,21 +87,17 @@ bool FlutterWindow::OnCreate() {
         }
       });
 
-  flutter_controller_->engine()->SetNextFrameCallback([&]() {
-    this->Show();
-  });
-
-  // Flutter can complete the first frame before the "show window" callback is
-  // registered. The following call ensures a frame is pending to ensure the
-  // window is shown. It is a no-op if the first frame hasn't completed yet.
-  flutter_controller_->ForceRedraw();
-
+  // Dart shows the window after it resolves the saved session and sets its size.
   return true;
 }
 
 void FlutterWindow::OnDestroy() {
   DragAcceptFiles(GetHandle(), FALSE);
   score_drop_channel_.reset();
+  if (app_updates_channel_) {
+    app_updates_channel_->SetMethodCallHandler(nullptr);
+    app_updates_channel_.reset();
+  }
   if (simulated_input_window_) {
     DestroyWindow(simulated_input_window_);
   }
@@ -95,7 +117,7 @@ bool FlutterWindow::ShowSimulatedInputWindow() {
     return true;
   }
   const HINSTANCE instance = GetModuleHandle(nullptr);
-  static constexpr wchar_t kWindowClass[] = L"RhythmCopSimulatedInput";
+  static constexpr wchar_t kWindowClass[] = L"BeatPeckSimulatedInput";
   static const ATOM registered_class = [&]() {
     WNDCLASSW window_class = {};
     window_class.style = CS_HREDRAW | CS_VREDRAW;

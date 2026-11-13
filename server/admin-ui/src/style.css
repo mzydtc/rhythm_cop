@@ -4,6 +4,7 @@ body { margin: 0; }
 .shell { min-height: 100vh; display: grid; grid-template-columns: 220px 1fr; }
 aside { background: #132f28; color: #edf7f2; padding: 28px 16px; }
 aside strong { display: block; font-size: 22px; }
+.brand-logo { display: block; width: 64px; height: 64px; border-radius: 12px; margin-bottom: 12px; }
 aside small { color: #b7d3c6; }
 nav { display: grid; gap: 8px; margin-top: 32px; }
 nav button { text-align: left; background: transparent; border-color: transparent; color: #d4e9de; }

@@ -5,8 +5,8 @@
     <artifactId>spring-boot-starter-parent</artifactId>
     <version>4.1.2</version>
   </parent>
-  <groupId>com.rhythmcop</groupId>
-  <artifactId>rhythm-cop-server</artifactId>
+  <groupId>com.beatpeck</groupId>
+  <artifactId>beatpeck-server</artifactId>
   <version>0.1.0</version>
   <properties><java.version>21</java.version></properties>
   <dependencies>

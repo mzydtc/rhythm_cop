@@ -31,7 +31,7 @@
 
 本轮不操作桌面/浏览器验收，不启动应用，不启用真实声卡采集测试。声卡兼容性、实际监听延迟、听感和视觉验收由用户完成，概念图与自动测试不能代替实机验收。
 
-旧 Release 程序运行时 Windows 会锁定其 DLL。此次使用独立 CMake 构建目录 `build/windows/verified-x64`，完整 Release 包在 `build/windows/verified-x64/runner/Release`，保留原运行进程。可直接运行该目录的 `rhythm_cop.exe`，分发时须保留整个目录。
+旧 Release 程序运行时 Windows 会锁定其 DLL。此次使用独立 CMake 构建目录 `build/windows/verified-x64`，完整 Release 包在 `build/windows/verified-x64/runner/Release`，保留原运行进程。可直接运行该目录的 `beatpeck.exe`，分发时须保留整个目录。
 
 独立构建命令（Visual Studio CMake 可使用绝对路径）：
 

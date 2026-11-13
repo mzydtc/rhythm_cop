@@ -1,3 +1,4 @@
+import 'support/fake_cloud.dart';
 import 'dart:io';
 import 'dart:ui' show AppExitResponse;
 
@@ -6,25 +7,32 @@ import 'package:flutter/gestures.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shadcn_ui/shadcn_ui.dart';
-import 'package:rhythm_cop/src/models/metronome_settings.dart';
-import 'package:rhythm_cop/src/models/onset_event.dart';
-import 'package:rhythm_cop/src/models/rhythm_score.dart';
-import 'package:rhythm_cop/src/models/subdivision.dart';
-import 'package:rhythm_cop/src/services/audio_backend.dart';
-import 'package:rhythm_cop/src/services/audio_controller.dart';
-import 'package:rhythm_cop/src/services/practice_log.dart';
-import 'package:rhythm_cop/src/ui/home_page.dart';
-import 'package:rhythm_cop/src/ui/rhythm_theme.dart';
-import 'package:rhythm_cop/src/ui/rhythm_number_field.dart';
-import 'package:rhythm_cop/src/ui/session_score.dart';
+import 'package:beatpeck/src/models/metronome_settings.dart';
+import 'package:beatpeck/src/models/onset_event.dart';
+import 'package:beatpeck/src/models/rhythm_score.dart';
+import 'package:beatpeck/src/models/subdivision.dart';
+import 'package:beatpeck/src/services/audio_backend.dart';
+import 'package:beatpeck/src/services/audio_controller.dart';
+import 'package:beatpeck/src/services/practice_log.dart';
+import 'package:beatpeck/src/services/recording_audio.dart';
+import 'package:beatpeck/src/ui/home_page.dart';
+import 'package:beatpeck/src/ui/rhythm_theme.dart';
+import 'package:beatpeck/src/ui/rhythm_number_field.dart';
+import 'package:beatpeck/src/ui/session_score.dart';
 
 import 'support/fake_audio_backend.dart';
 
 class _TestImportController extends AudioController {
-  _TestImportController(FakeAudioBackend backend) : super(backend: backend);
+  _TestImportController(FakeAudioBackend backend)
+    : super(
+        cloudLibrary: fakeCloud(),
+        cloudScore: fakeScore(),
+        backend: backend,
+      );
 
+  final _log = _TestPracticeLog();
   @override
-  final practiceLog = _TestPracticeLog();
+  PracticeLog get practiceLog => _log;
 
   @override
   Future<void> pickAudioFile(
@@ -38,7 +46,7 @@ class _TestImportController extends AudioController {
 }
 
 class _TestPracticeLog extends PracticeLog {
-  _TestPracticeLog() : super(Directory.systemTemp);
+  _TestPracticeLog() : super(Directory.systemTemp, cloudLibrary: fakeCloud());
 
   @override
   Future<PracticeScoreSelection?> scoreSelection(
@@ -150,7 +158,7 @@ void main() {
     expect(find.byKey(const Key('wave-canvas')), findsOneWidget);
     expect(find.text('上传谱面'), findsNothing);
     expect(find.byKey(const ValueKey('workspace-logo')), findsOneWidget);
-    expect(find.text('Rhythm Cop'), findsNothing);
+    expect(find.text('BeatPeck'), findsNothing);
     expect(find.text('实时练习'), findsNothing);
     expect(find.text('导入录音'), findsNothing);
     expect(find.text('保存音频'), findsNothing);
@@ -411,6 +419,14 @@ void main() {
       expect(controller.metronome.value.toleranceMs, 100);
       expect(controller.metronome.value.calibrationMs, -15);
       expect(find.text('系统设置'), findsOneWidget);
+      await tester.tap(find.byKey(const ValueKey('recording-settings')));
+      await tester.pumpAndSettle();
+      expect(find.text('本地存储格式'), findsOneWidget);
+      await tester.tap(find.byKey(const ValueKey('recording-format')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text(RecordingFormat.aac.label));
+      await tester.pumpAndSettle();
+      expect(controller.recordingFormat, RecordingFormat.aac);
     },
   );
 

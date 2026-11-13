@@ -6,6 +6,7 @@ import 'package:flutter/material.dart';
 import '../models/metronome_settings.dart';
 import '../models/onset_event.dart';
 import '../models/rhythm_score.dart';
+import '../services/cloud_score.dart';
 import '../services/rhythm_analyzer.dart';
 import '../services/score_loader.dart';
 import '../services/score_renderer.dart';
@@ -27,10 +28,12 @@ class SessionScore extends StatefulWidget {
     this.displayedRepeats,
     this.scale,
     this.onSeek,
+    this.cloud,
   });
 
   final RhythmScore score;
   final PlaybackScoreSource? source;
+  final CloudScore? cloud;
   final ({List<double> targetsMs, double endMs}) timeline;
   final MetronomeSettings settings;
   final List<OnsetEvent> onsets;
@@ -47,6 +50,7 @@ class SessionScore extends StatefulWidget {
 
 class _SessionScoreState extends State<SessionScore> {
   static final _renderedScores = Expando<Future<_ScoreSheet>>();
+  late final _renderer = AlphaTabScoreRenderer(cloud: widget.cloud);
   late final _rhythmSheet = _ScoreSheet.rhythm(widget.score, widget.settings);
   late final _prepared = _preparedNotation();
   late final _notation = _notationForTake();
@@ -56,7 +60,7 @@ class _SessionScoreState extends State<SessionScore> {
   _ScoreSheet? _preparedNotation() {
     final source = widget.source;
     if (source == null) return null;
-    final rendered = const AlphaTabScoreRenderer().preparedPlayback(
+    final rendered = _renderer.preparedPlayback(
       source,
       widget.score,
     );
@@ -68,17 +72,18 @@ class _SessionScoreState extends State<SessionScore> {
   Future<_ScoreSheet>? _notationForTake() {
     final source = widget.source;
     if (source == null || _prepared != null) return null;
+    if (widget.cloud != null) return _renderNotation(source, widget.score);
     return _renderedScores[source.bytes] ??= _renderNotation(
       source,
       widget.score,
     );
   }
 
-  static Future<_ScoreSheet> _renderNotation(
+  Future<_ScoreSheet> _renderNotation(
     PlaybackScoreSource source,
     RhythmScore score,
   ) async {
-    final rendered = await const AlphaTabScoreRenderer().renderForPlayback(
+    final rendered = await _renderer.renderForPlayback(
       source,
       score,
       usePracticeTempo: true,

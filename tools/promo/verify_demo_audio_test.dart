@@ -4,20 +4,20 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
-import 'package:rhythm_cop/src/models/metronome_settings.dart';
-import 'package:rhythm_cop/src/models/subdivision.dart';
-import 'package:rhythm_cop/src/services/native_bridge.dart';
-import 'package:rhythm_cop/src/services/rhythm_analyzer.dart';
+import 'package:beatpeck/src/models/metronome_settings.dart';
+import 'package:beatpeck/src/models/subdivision.dart';
+import 'package:beatpeck/src/services/native_bridge.dart';
+import 'package:beatpeck/src/services/rhythm_analyzer.dart';
 
 void main() {
   test(
     'promo WAV files produce the advertised synthetic timing contrast',
     () async {
-      final dll = Platform.environment['RHYTHM_COP_FILE_DLL'];
+      final dll = Platform.environment['BEATPECK_FILE_DLL'];
       expect(
         dll,
         isNotNull,
-        reason: 'Point RHYTHM_COP_FILE_DLL at a built audio_core.dll',
+        reason: 'Point BEATPECK_FILE_DLL at a built audio_core.dll',
       );
       final report = <String, Object?>{
         'notice':

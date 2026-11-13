@@ -2,6 +2,7 @@
 !tools/score_import/package.json
 !tools/score_import/package-lock.json
 !tools/score_import/guitar_pro.mjs
+!tools/score_import/render_score.mjs
 !server/score-worker/worker.py
 !server/score-worker/parser_sandbox.py
 !server/score-worker/bin/parse-score

@@ -1,4 +1,4 @@
-Rhythm Cop 视频演示包制作与重现
+BeatPeck 视频演示包制作与重现
 
 目标平台：B站横屏功能演示；抖音 / 小红书竖屏趣味推广。
 主版本形式：屏幕画面 + 字幕 + 节奏音效，不含旁白。
@@ -82,9 +82,9 @@ Rhythm Cop 视频演示包制作与重现
 
 1. 使用当前构建的 DLL 验证实际 WAV 检测和评分。先设置已有 DLL 的路径，例如：
 
-   $env:RHYTHM_COP_FILE_DLL = (Resolve-Path 'build/windows/x64/runner/Release/audio_core.dll').Path
+   $env:BEATPECK_FILE_DLL = (Resolve-Path 'build/windows/x64/runner/Release/audio_core.dll').Path
    flutter test --no-pub tools/promo/verify_demo_audio_test.dart
-   Remove-Item Env:RHYTHM_COP_FILE_DLL
+   Remove-Item Env:BEATPECK_FILE_DLL
 
    路径应改成你实际要演示的构建。成功后写入 assets/audio/verification.json。
    当前已验证通过：before 24 次有效音头，12 准时、6 偏早、6 偏晚；after 24 次均准时。

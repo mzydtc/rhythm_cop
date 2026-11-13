@@ -2,10 +2,13 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
+import 'package:file/file.dart' as filesystem;
+
 import 'package:flutter/foundation.dart' show compute, listEquals;
 
 import '../models/rhythm_score.dart';
 import 'alpha_tab_process.dart';
+import 'cloud_score.dart';
 import 'prepared_guitar_pro_score.dart';
 import 'score_loader.dart';
 
@@ -120,17 +123,20 @@ final class AlphaTabScoreRenderer implements ScoreRenderer {
     this.nodeExecutable,
     this.helper,
     this.usePracticeTempo = false,
+    this.cloud,
   });
 
   final String? nodeExecutable;
   final File? helper;
   final bool usePracticeTempo;
+  final CloudScore? cloud;
   static _PracticeEngraving? _recentPractice;
-  bool get _canShare => nodeExecutable == null && helper == null;
+  bool get _canShare =>
+      cloud == null && nodeExecutable == null && helper == null;
 
   Future<RenderedScore> prepareGuitarPro(
     File source,
-    Directory directory, {
+    filesystem.Directory directory, {
     required ScoreNotation notation,
   }) async {
     final prepared = await PreparedGuitarProScore.prepare(
@@ -150,14 +156,23 @@ final class AlphaTabScoreRenderer implements ScoreRenderer {
   }) async {
     final prepared = await PreparedGuitarProScore.open(file);
     if (prepared != null) return _readPrepared(prepared, trackIndex, notation);
-    if (!usePracticeTempo) return _render(file, trackIndex, notation);
+
     final source = await readPlaybackScoreSource(
       file,
       trackIndex,
       notation: notation,
     );
     if (source == null) throw const FormatException('无法读取练习谱例。');
-    return _practiceEngraving(source);
+    if (cloud case final service?) {
+      return _renderCloud(
+        service,
+        source,
+        usePracticeTempo ? 'practice-preview' : 'preview',
+      );
+    }
+    return usePracticeTempo
+        ? _practiceEngraving(source)
+        : _render(source.bytes, trackIndex, notation);
   }
 
   RenderedScore? preparedPlayback(
@@ -209,22 +224,19 @@ final class AlphaTabScoreRenderer implements ScoreRenderer {
     PreparedGuitarProScore prepared,
     int trackIndex,
     ScoreNotation notation,
-  ) => compute(_decodeSavedEngraving, (
-    prepared
-        .engraving(trackIndex, notation, writtenTempo: !usePracticeTempo)
-        .path,
-    trackIndex,
-  ));
-
-  static Future<RenderedScore> _decodeSavedEngraving(
-    (String, int) input,
   ) async {
-    final (path, index) = input;
-    final file = File(path);
+    final file = prepared.engraving(
+      trackIndex,
+      notation,
+      writtenTempo: !usePracticeTempo,
+    );
     if (!await file.exists() || await file.length() > maxScoreEngravingBytes) {
       throw _missingEngraving;
     }
-    return _decodeEngraving((await file.readAsString(), index));
+    return compute(_decodeEngravingBytes, (
+      await file.readAsBytes(),
+      trackIndex,
+    ));
   }
 
   static const _missingEngraving = FormatException('找不到可用的谱面预览，请重新导入。');
@@ -235,28 +247,40 @@ final class AlphaTabScoreRenderer implements ScoreRenderer {
   Future<RenderedScore> _renderSnapshot(
     PlaybackScoreSource source, {
     bool usePracticeTempo = false,
-  }) async {
-    final directory = await Directory.systemTemp.createTemp('rhythm-score-');
-    final file = File.fromUri(
-      directory.uri.resolve('score.${source.extension}'),
-    );
-    try {
-      await file.writeAsBytes(source.bytes);
-      return await _render(
-        file,
-        source.trackIndex,
-        source.notation,
-        playback: true,
-        usePracticeTempo: usePracticeTempo,
+  }) {
+    if (cloud case final service?) {
+      return _renderCloud(
+        service,
+        source,
+        usePracticeTempo ? 'practice' : 'playback',
       );
-    } finally {
-      if (await file.exists()) await file.delete();
-      await directory.delete();
     }
+    return _render(
+      source.bytes,
+      source.trackIndex,
+      source.notation,
+      playback: true,
+      usePracticeTempo: usePracticeTempo,
+    );
+  }
+
+  Future<RenderedScore> _renderCloud(
+    CloudScore service,
+    PlaybackScoreSource source,
+    String mode,
+  ) async {
+    final bytes = await service.render(
+      source.extension,
+      source.bytes,
+      trackIndex: source.trackIndex,
+      notation: source.notation,
+      mode: mode,
+    );
+    return compute(_decodeEngravingBytes, (bytes, source.trackIndex));
   }
 
   Future<RenderedScore> _render(
-    File file,
+    Uint8List bytes,
     int trackIndex,
     ScoreNotation notation, {
     bool playback = false,
@@ -266,9 +290,9 @@ final class AlphaTabScoreRenderer implements ScoreRenderer {
       nodeExecutable: nodeExecutable,
       helper: helper,
     );
-    final output = await process.run(
+    final output = await process.runBytes(
       'render_score.mjs',
-      file,
+      bytes,
       action: '渲染谱例',
       arguments: [
         '$trackIndex',

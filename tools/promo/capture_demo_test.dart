@@ -11,21 +11,22 @@ import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shadcn_ui/shadcn_ui.dart';
-import 'package:rhythm_cop/src/models/generated_practice_plan.dart';
-import 'package:rhythm_cop/src/models/metronome_settings.dart';
-import 'package:rhythm_cop/src/models/onset_event.dart';
-import 'package:rhythm_cop/src/models/practice_plan.dart';
-import 'package:rhythm_cop/src/models/rhythm_draft.dart';
-import 'package:rhythm_cop/src/models/subdivision.dart';
-import 'package:rhythm_cop/src/services/audio_backend.dart';
-import 'package:rhythm_cop/src/services/audio_controller.dart';
-import 'package:rhythm_cop/src/services/practice_log.dart';
-import 'package:rhythm_cop/src/services/rhythm_analyzer.dart';
-import 'package:rhythm_cop/src/ui/home_page.dart';
-import 'package:rhythm_cop/src/ui/practice_tree.dart';
-import 'package:rhythm_cop/src/ui/rhythm_editor.dart';
-import 'package:rhythm_cop/src/ui/rhythm_theme.dart';
+import 'package:beatpeck/src/models/generated_practice_plan.dart';
+import 'package:beatpeck/src/models/metronome_settings.dart';
+import 'package:beatpeck/src/models/onset_event.dart';
+import 'package:beatpeck/src/models/practice_plan.dart';
+import 'package:beatpeck/src/models/rhythm_draft.dart';
+import 'package:beatpeck/src/models/subdivision.dart';
+import 'package:beatpeck/src/services/audio_backend.dart';
+import 'package:beatpeck/src/services/audio_controller.dart';
+import 'package:beatpeck/src/services/practice_log.dart';
+import 'package:beatpeck/src/services/rhythm_analyzer.dart';
+import 'package:beatpeck/src/ui/home_page.dart';
+import 'package:beatpeck/src/ui/practice_tree.dart';
+import 'package:beatpeck/src/ui/rhythm_editor.dart';
+import 'package:beatpeck/src/ui/rhythm_theme.dart';
 
+import '../../test/support/fake_cloud.dart';
 import '../../test/take_session_test.dart' show FakeDuplex;
 
 const _project = PracticeProject('demo-project', '右手节奏训练', 100, 120);
@@ -34,7 +35,7 @@ const _syncopation = PracticeItem('demo-syncopation', '切分节奏');
 const _triplets = PracticeItem('demo-triplets', '三连音转换');
 
 class _DemoLog extends PracticeLog {
-  _DemoLog(super.root);
+  _DemoLog(super.root) : super(cloudLibrary: fakeCloud());
   @override
   Future<List<PracticeProject>> projects() async => [
     quickStartProject,
@@ -104,7 +105,12 @@ class _DemoLog extends PracticeLog {
 class _DemoController extends AudioController {
   _DemoController(FakeDuplex backend, Directory root)
     : _demoLog = _DemoLog(Directory('${root.path}/practice')),
-      super(backend: backend, settingsFile: File('${root.path}/settings.json'));
+      super(
+        cloudLibrary: fakeCloud(),
+        cloudScore: fakeScore(),
+        backend: backend,
+        storageRoot: root,
+      );
   final _DemoLog _demoLog;
   @override
   PracticeLog get practiceLog => _demoLog;

@@ -1,4 +1,4 @@
-package com.rhythmcop.server;
+package com.beatpeck.server;
 
 import jakarta.servlet.http.HttpServletRequest;
 import java.io.IOException;
@@ -32,7 +32,10 @@ class CloudScoreApi {
     private static final String CAPABILITY = "score.parse";
     private static final int MAX_UPLOAD = 8 * 1024 * 1024;
     private static final int MAX_RESULT = 8 * 1024 * 1024;
+    private static final int MAX_RENDER_RESULT = 32 * 1024 * 1024;
     private static final Set<String> FORMATS = Set.of("xml", "musicxml", "mxl", "gp", "gpx", "gp3", "gp4", "gp5");
+    private static final Set<String> NOTATIONS = Set.of("standard", "tablature", "combined");
+    private static final Set<String> RENDER_MODES = Set.of("preview", "playback", "practice");
     private final Semaphore workers = new Semaphore(2);
     private final Semaphore uploads = new Semaphore(4);
     private final HttpClient http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(3)).build();
@@ -50,7 +53,7 @@ class CloudScoreApi {
                   @Value("${RHYTHM_SCORE_WORKER_URL:}") String worker,
                   @Value("${server.address:}") String bindAddress,
                   Environment environment,
-                  @Value("${RHYTHM_COP_NODE:}") String nodeExecutable) {
+                  @Value("${BEATPECK_NODE:}") String nodeExecutable) {
         this.accounts = accounts;
         this.transactions = transactions;
         this.executable = executable;
@@ -80,18 +83,11 @@ class CloudScoreApi {
         if (!FORMATS.contains(format)) throw Accounts.failure(HttpStatus.BAD_REQUEST, "UNSUPPORTED_SCORE");
         if (worker == null && (!localEnabled || executable.isBlank())) throw unavailable();
         accounts.limit("score:" + account, 20);
-        if (!uploads.tryAcquire()) throw Accounts.failure(HttpStatus.SERVICE_UNAVAILABLE, "SCORE_PARSER_BUSY");
-        byte[] score;
-        try {
-            score = BoundedUpload.read(request, MAX_UPLOAD, Duration.ofSeconds(15), "SCORE_TOO_LARGE");
-        } finally {
-            uploads.release();
-        }
-        if (score.length == 0) throw Accounts.failure(HttpStatus.BAD_REQUEST, "INVALID_SCORE");
+        byte[] score = readScore(request);
         if (!workers.tryAcquire()) throw Accounts.failure(HttpStatus.SERVICE_UNAVAILABLE, "SCORE_PARSER_BUSY");
         try {
             accounts.session(token);
-            byte[] result = worker == null ? runLocalParser(format, score) : runWorker(format, score);
+            byte[] result = worker == null ? runLocalParser(format, score) : runWorker("/parse/" + format, score, MAX_RESULT);
             transactions.executeWithoutResult(status -> {
                 accounts.session(token);
                 accounts.consumeQuota(account, CAPABILITY);
@@ -102,15 +98,55 @@ class CloudScoreApi {
         }
     }
 
-    private byte[] runWorker(String format, byte[] score) {
-        var request = HttpRequest.newBuilder(worker.resolve("/parse/" + format))
+    @PostMapping(path = "/v1/scores/render/{format}/{track}/{notation}/{mode}", consumes = MediaType.APPLICATION_OCTET_STREAM_VALUE)
+    ResponseEntity<byte[]> render(@PathVariable String format, @PathVariable int track,
+                                   @PathVariable String notation, @PathVariable String mode,
+                                   @RequestHeader(name = "Authorization", required = false) String authorization,
+                                   HttpServletRequest request) throws IOException {
+        String token = AccountApi.bearer(authorization);
+        String account = accounts.session(token).accountId();
+        if (!accounts.capabilities(account).get(CAPABILITY).enabled()) {
+            throw Accounts.failure(HttpStatus.FORBIDDEN, "FEATURE_FORBIDDEN");
+        }
+        if (!FORMATS.contains(format) || track < 0 || track > 9999
+                || !NOTATIONS.contains(notation) || !RENDER_MODES.contains(mode)) {
+            throw Accounts.failure(HttpStatus.BAD_REQUEST, "UNSUPPORTED_SCORE");
+        }
+        if (worker == null) throw unavailable();
+        accounts.limit("score-render:" + account, 30);
+        byte[] score = readScore(request);
+        if (!workers.tryAcquire()) throw Accounts.failure(HttpStatus.SERVICE_UNAVAILABLE, "SCORE_PARSER_BUSY");
+        try {
+            accounts.session(token);
+            String path = "/render/" + format + "/" + track + "/" + notation + "/" + mode;
+            byte[] result = runWorker(path, score, MAX_RENDER_RESULT);
+            accounts.session(token);
+            return ResponseEntity.ok().contentType(MediaType.APPLICATION_JSON).body(result);
+        } finally {
+            workers.release();
+        }
+    }
+
+    private byte[] readScore(HttpServletRequest request) throws IOException {
+        if (!uploads.tryAcquire()) throw Accounts.failure(HttpStatus.SERVICE_UNAVAILABLE, "SCORE_PARSER_BUSY");
+        try {
+            byte[] score = BoundedUpload.read(request, MAX_UPLOAD, Duration.ofSeconds(15), "SCORE_TOO_LARGE");
+            if (score.length == 0) throw Accounts.failure(HttpStatus.BAD_REQUEST, "INVALID_SCORE");
+            return score;
+        } finally {
+            uploads.release();
+        }
+    }
+
+    private byte[] runWorker(String path, byte[] score, int maxResult) {
+        var request = HttpRequest.newBuilder(worker.resolve(path))
                 .header("Content-Type", MediaType.APPLICATION_OCTET_STREAM_VALUE)
                 .timeout(Duration.ofSeconds(35)).POST(HttpRequest.BodyPublishers.ofByteArray(score)).build();
         var pending = http.sendAsync(request, info -> {
             var output = new ByteArrayOutputStream();
             return HttpResponse.BodySubscribers.mapping(
                     HttpResponse.BodySubscribers.ofByteArrayConsumer(bytes -> bytes.ifPresent(chunk -> {
-                        if (chunk.length > MAX_RESULT - output.size()) {
+                        if (chunk.length > maxResult - output.size()) {
                             throw new IllegalStateException("Score worker result too large");
                         }
                         output.writeBytes(chunk);
@@ -120,7 +156,7 @@ class CloudScoreApi {
             var response = pending.get(35, TimeUnit.SECONDS);
             if (response.statusCode() == 422) throw Accounts.failure(HttpStatus.UNPROCESSABLE_ENTITY, "INVALID_SCORE");
             if (response.statusCode() == 504) throw Accounts.failure(HttpStatus.GATEWAY_TIMEOUT, "SCORE_PARSE_TIMEOUT");
-            if (response.statusCode() != 200 || response.body().length == 0 || response.body().length > MAX_RESULT) {
+            if (response.statusCode() != 200 || response.body().length == 0 || response.body().length > maxResult) {
                 throw unavailable();
             }
             return response.body();
@@ -157,7 +193,7 @@ class CloudScoreApi {
             for (String key : Set.of("TEMP", "TMP", "TMPDIR", "HOME", "USERPROFILE")) {
                 environment.put(key, directory.toString());
             }
-            if (!nodeExecutable.isBlank()) environment.put("RHYTHM_COP_NODE", nodeExecutable);
+            if (!nodeExecutable.isBlank()) environment.put("BEATPECK_NODE", nodeExecutable);
             process = builder.start();
             if (!process.waitFor(35, TimeUnit.SECONDS)) {
                 throw Accounts.failure(HttpStatus.GATEWAY_TIMEOUT, "SCORE_PARSE_TIMEOUT");

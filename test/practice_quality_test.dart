@@ -1,10 +1,10 @@
 import 'package:fl_chart/fl_chart.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:rhythm_cop/src/services/global_practice_data.dart';
-import 'package:rhythm_cop/src/services/practice_log.dart';
-import 'package:rhythm_cop/src/services/practice_quality.dart';
-import 'package:rhythm_cop/src/ui/global_practice_statistics.dart';
+import 'package:beatpeck/src/services/global_practice_data.dart';
+import 'package:beatpeck/src/services/practice_log.dart';
+import 'package:beatpeck/src/services/practice_quality.dart';
+import 'package:beatpeck/src/ui/global_practice_statistics.dart';
 
 void main() {
   final today = DateUtils.dateOnly(DateTime.now());

@@ -1,24 +1,25 @@
+import 'support/fake_cloud.dart';
 import 'dart:io';
 
 import 'package:fl_chart/fl_chart.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:rhythm_cop/src/models/metronome_settings.dart';
-import 'package:rhythm_cop/src/models/onset_event.dart';
-import 'package:rhythm_cop/src/models/practice_plan.dart';
-import 'package:rhythm_cop/src/models/practice_scoring_trace.dart';
-import 'package:rhythm_cop/src/models/subdivision.dart';
-import 'package:rhythm_cop/src/services/global_practice_data.dart';
-import 'package:rhythm_cop/src/services/practice_comparison.dart';
-import 'package:rhythm_cop/src/services/practice_forecast.dart';
-import 'package:rhythm_cop/src/services/practice_log.dart';
-import 'package:rhythm_cop/src/ui/global_practice_statistics.dart';
-import 'package:rhythm_cop/src/services/practice_position_analysis.dart';
-import 'package:rhythm_cop/src/services/practice_quality.dart';
-import 'package:rhythm_cop/src/services/practice_speed_assessment.dart';
-import 'package:rhythm_cop/src/services/practice_weekly_achievement.dart';
-import 'package:rhythm_cop/src/services/rhythm_analyzer.dart';
-import 'package:rhythm_cop/src/services/silent_practice_analysis.dart';
+import 'package:beatpeck/src/models/metronome_settings.dart';
+import 'package:beatpeck/src/models/onset_event.dart';
+import 'package:beatpeck/src/models/practice_plan.dart';
+import 'package:beatpeck/src/models/practice_scoring_trace.dart';
+import 'package:beatpeck/src/models/subdivision.dart';
+import 'package:beatpeck/src/services/global_practice_data.dart';
+import 'package:beatpeck/src/services/practice_comparison.dart';
+import 'package:beatpeck/src/services/practice_forecast.dart';
+import 'package:beatpeck/src/services/practice_log.dart';
+import 'package:beatpeck/src/ui/global_practice_statistics.dart';
+import 'package:beatpeck/src/services/practice_position_analysis.dart';
+import 'package:beatpeck/src/services/practice_quality.dart';
+import 'package:beatpeck/src/services/practice_speed_assessment.dart';
+import 'package:beatpeck/src/services/practice_weekly_achievement.dart';
+import 'package:beatpeck/src/services/rhythm_analyzer.dart';
+import 'package:beatpeck/src/services/silent_practice_analysis.dart';
 
 const settings = MetronomeSettings(
   bpm: 120,
@@ -287,7 +288,7 @@ void main() {
   test('plan edits keep prior versions and skip state can be undone', () async {
     final root = await Directory.systemTemp.createTemp('rhythm-analytics-');
     addTearDown(() => root.delete(recursive: true));
-    final log = PracticeLog(root);
+    final log = cloudLog(root);
     final project = await log.saveProject(
       name: '测评',
       currentBpm: 90,

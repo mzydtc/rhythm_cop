@@ -10,8 +10,11 @@ import 'package:shadcn_ui/shadcn_ui.dart';
 import '../models/metronome_settings.dart';
 import '../models/metronome_training.dart';
 import '../models/subdivision.dart';
+import '../services/app_updates.dart';
 import '../services/audio_controller.dart';
+import '../services/recording_audio.dart';
 import '../services/vst3_library.dart';
+import 'app_update_dialog.dart';
 import 'rhythm_theme.dart';
 import 'rhythm_number_field.dart';
 import 'rhythm_select.dart';
@@ -86,9 +89,15 @@ class AudioStatusBar extends StatelessWidget {
     );
   }
 
-  Future<void> showSystemSettings(BuildContext context) async {
+  Future<void> showSystemSettings(
+    BuildContext context, {
+    WidgetBuilder? accountBuilder,
+    bool showAccount = false,
+  }) async {
     final c = controller;
-    var tab = 0;
+    const vst3Tab = 5;
+    final accountTab = controller.supportsVst3 ? vst3Tab + 1 : vst3Tab;
+    var tab = showAccount && accountBuilder != null ? accountTab : 0;
     var applying = false;
     var gateEnabled = c.detectionGateEnabled;
     var gateDb = c.detectionGateDb;
@@ -116,57 +125,78 @@ class AudioStatusBar extends StatelessWidget {
                 '时序',
                 '监听',
                 '检测门限',
+                '录音',
                 if (c.supportsVst3) 'VST3',
+                if (accountBuilder != null) '用户信息',
               ];
               final keys = [
                 'audio-device',
                 'timing-settings',
                 'audio-monitor',
                 'detection-gate-settings',
+                'recording-settings',
                 if (c.supportsVst3) 'vst3-settings',
+                if (accountBuilder != null) 'account-settings',
               ];
-              final fields = switch (tab) {
-                0 => _deviceControls(apply),
-                1 => timing,
-                2 => _monitorControls(apply),
-                4 => _vst3Controls(
-                  context,
-                  apply,
-                  systemPlugins!,
-                  () => update(
-                    () => systemPlugins = scanVst3Directories(
-                      systemVst3Directories(),
-                    ),
-                  ),
-                ),
-                _ => <Widget>[
-                  ShadSwitch(
-                    label: const Text('启用检测门限'),
-                    value: gateEnabled,
-                    onChanged: (value) => update(() => gateEnabled = value),
-                  ),
-                  const SizedBox(height: 12),
-                  Center(
-                    child: _GateKnob(
-                      db: gateDb,
-                      onAdjust: gateEnabled
-                          ? (delta) => update(() {
-                              gateDb = (gateDb + delta).clamp(
-                                AudioController.minDetectionGateDb,
-                                AudioController.maxDetectionGateDb,
-                              );
-                            })
-                          : null,
-                    ),
-                  ),
-                  const Text('开启后，只有达到门限的音头才会进入检测结果。'),
-                  ShadButton(
-                    onPressed: () =>
-                        c.updateDetectionGate(enabled: gateEnabled, db: gateDb),
-                    child: const Text('应用'),
-                  ),
-                ],
-              };
+              final fields = tab == accountTab && accountBuilder != null
+                  ? <Widget>[accountBuilder(context)]
+                  : switch (tab) {
+                      0 => _deviceControls(apply),
+                      1 => timing,
+                      2 => _monitorControls(apply),
+                      4 => [
+                        Text('本地存储格式', style: _labelStyle),
+                        RhythmSelect(
+                          key: const ValueKey('recording-format'),
+                          value: c.recordingFormat,
+                          options: RecordingFormat.values,
+                          label: (format) => format.label,
+                          onChanged: c.setRecordingFormat,
+                        ),
+                        const Text('适用于新归档的录音和手动保存。MP3 与 AAC 可减小文件大小。'),
+                        const Text('开启录音历史后，MP3 和 AAC 直接同步，WAV 转为 AAC 上传。'),
+                      ],
+                      vst3Tab => _vst3Controls(
+                        context,
+                        apply,
+                        systemPlugins!,
+                        () => update(
+                          () => systemPlugins = scanVst3Directories(
+                            systemVst3Directories(),
+                          ),
+                        ),
+                      ),
+                      _ => <Widget>[
+                        ShadSwitch(
+                          label: const Text('启用检测门限'),
+                          value: gateEnabled,
+                          onChanged: (value) =>
+                              update(() => gateEnabled = value),
+                        ),
+                        const SizedBox(height: 12),
+                        Center(
+                          child: _GateKnob(
+                            db: gateDb,
+                            onAdjust: gateEnabled
+                                ? (delta) => update(() {
+                                    gateDb = (gateDb + delta).clamp(
+                                      AudioController.minDetectionGateDb,
+                                      AudioController.maxDetectionGateDb,
+                                    );
+                                  })
+                                : null,
+                          ),
+                        ),
+                        const Text('开启后，只有达到门限的音头才会进入检测结果。'),
+                        ShadButton(
+                          onPressed: () => c.updateDetectionGate(
+                            enabled: gateEnabled,
+                            db: gateDb,
+                          ),
+                          child: const Text('应用'),
+                        ),
+                      ],
+                    };
               return ShadDialog(
                 title: Text(
                   '系统设置',
@@ -176,6 +206,13 @@ class AudioStatusBar extends StatelessWidget {
                   width: MediaQuery.sizeOf(context).width * .6,
                 ),
                 actions: [
+                  if (AppUpdates.isSupported)
+                    ShadButton.ghost(
+                      onPressed: applying
+                          ? null
+                          : () => showAppUpdateDialog(context),
+                      child: const Text('检查更新'),
+                    ),
                   ShadButton.ghost(
                     onPressed: applying ? null : () => Navigator.pop(context),
                     child: const Text('完成'),
@@ -210,7 +247,8 @@ class AudioStatusBar extends StatelessWidget {
                                         ? null
                                         : () => update(() {
                                             tab = i;
-                                            if (i == 4) {
+                                            if (i == vst3Tab &&
+                                                c.supportsVst3) {
                                               systemPlugins ??=
                                                   scanVst3Directories(
                                                     systemVst3Directories(),
@@ -228,9 +266,11 @@ class AudioStatusBar extends StatelessWidget {
                       Expanded(
                         child: AbsorbPointer(
                           absorbing:
-                              applying ||
-                              c.settingsLocked ||
-                              ((tab == 0 || tab == 4) && c.deviceLocked),
+                              tab != accountTab &&
+                              (applying ||
+                                  c.settingsLocked ||
+                                  ((tab == 0 || tab == vst3Tab) &&
+                                      c.deviceLocked)),
                           child: SingleChildScrollView(
                             key: ValueKey(tab),
                             child: DefaultTextStyle.merge(
@@ -239,7 +279,9 @@ class AudioStatusBar extends StatelessWidget {
                                 crossAxisAlignment: CrossAxisAlignment.stretch,
                                 children: [
                                   Text(
-                                    '${names[tab]}设置',
+                                    tab == accountTab
+                                        ? '用户信息'
+                                        : '${names[tab]}设置',
                                     style: Theme.of(
                                       context,
                                     ).textTheme.titleMedium,
@@ -367,7 +409,7 @@ class AudioStatusBar extends StatelessWidget {
         ],
       ),
       const SizedBox(height: 12),
-      const Text('关闭插件窗口后自动保存参数。启用后，监听、回放和保存的 WAV 使用这套参数。'),
+      const Text('关闭插件窗口后自动保存参数。启用后，监听、回放和手动保存的音频使用这套参数。'),
       if (c.vst3Error case final String error) ...[
         const SizedBox(height: 8),
         Text(

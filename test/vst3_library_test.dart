@@ -2,7 +2,7 @@ import 'dart:ffi';
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
-import 'package:rhythm_cop/src/services/vst3_library.dart';
+import 'package:beatpeck/src/services/vst3_library.dart';
 
 void main() {
   test(

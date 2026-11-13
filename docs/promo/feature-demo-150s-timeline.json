@@ -2,7 +2,7 @@
   {
     "start": 0,
     "end": 12,
-    "title": "Rhythm Cop 功能演示",
+    "title": "BeatPeck 功能演示",
     "detail": "Windows 吉他节奏训练工具\n配置 → 检测 → 回放 → 计划",
     "kind": "intro",
     "ui": "home"
@@ -75,7 +75,7 @@
     "start": 142,
     "end": 150,
     "title": "现在，听见并看见你的节奏",
-    "detail": "准备真实吉他实录，即可替换本预览的静态镜头\nRhythm Cop · Windows",
+    "detail": "准备真实吉他实录，即可替换本预览的静态镜头\nBeatPeck · Windows",
     "kind": "end",
     "ui": null
   }

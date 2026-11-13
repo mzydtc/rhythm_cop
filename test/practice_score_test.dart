@@ -1,3 +1,7 @@
+import 'support/fake_cloud.dart';
+import 'package:beatpeck/src/services/cloud_score.dart';
+import 'package:beatpeck/src/services/account_client.dart';
+import 'package:beatpeck/src/services/score_loader.dart';
 import 'dart:convert';
 import 'dart:io';
 
@@ -5,10 +9,20 @@ import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:rhythm_cop/src/services/musicxml_score_loader.dart';
-import 'package:rhythm_cop/src/services/practice_log.dart';
-import 'package:rhythm_cop/src/services/score_renderer.dart';
-import 'package:rhythm_cop/src/ui/practice_score.dart';
+import 'package:beatpeck/src/services/musicxml_score_loader.dart';
+import 'package:beatpeck/src/services/practice_log.dart';
+import 'package:beatpeck/src/services/score_renderer.dart';
+import 'package:beatpeck/src/ui/practice_score.dart';
+
+class _WidgetCloudScore extends CloudScore {
+  _WidgetCloudScore() : super(const AccountClient(), () => 'test-token');
+  @override
+  Future<RhythmScoreDocument> load(
+    File file,
+  ) async => const MusicXmlScoreCompiler().parse(
+    '<score-partwise><part-list><score-part id="P1"><part-name>Test</part-name></score-part></part-list><part id="P1"><measure number="1"><attributes><divisions>1</divisions><time><beats>4</beats><beat-type>4</beat-type></time></attributes><note><pitch><step>C</step><octave>4</octave></pitch><duration>4</duration></note></measure></part></score-partwise>',
+  );
+}
 
 class _StoredNotation implements File {
   _StoredNotation(this._file, this.musicXml);
@@ -33,7 +47,7 @@ class _StoredNotation implements File {
 }
 
 class _ScoreLog extends PracticeLog {
-  _ScoreLog() : super(Directory.systemTemp);
+  _ScoreLog() : super(Directory.systemTemp, cloudLibrary: fakeCloud());
 
   final files = <File>[];
   PracticeScoreSelection? selection;
@@ -162,6 +176,7 @@ Widget _scorePage(
 }) => MaterialApp(
   home: Scaffold(
     body: PracticeScore(
+      cloudScore: _WidgetCloudScore(),
       log: log,
       project: const PracticeProject('project', 'Project', 90, 120),
       item: const PracticeItem('item', 'Item'),
@@ -179,6 +194,7 @@ void main() {
       MaterialApp(
         home: Scaffold(
           body: PracticeScore(
+            cloudScore: _WidgetCloudScore(),
             log: log,
             project: quickStartProject,
             item: quickStartItem,
