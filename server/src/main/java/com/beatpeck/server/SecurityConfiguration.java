@@ -8,6 +8,7 @@ import jakarta.servlet.http.HttpServletResponse;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
+import org.springframework.http.HttpStatus;
 import org.springframework.security.config.annotation.web.builders.HttpSecurity;
 import org.springframework.security.core.userdetails.User;
 import org.springframework.security.crypto.bcrypt.BCryptPasswordEncoder;
@@ -23,6 +24,7 @@ import org.springframework.web.server.ResponseStatusException;
 import org.springframework.security.web.authentication.UsernamePasswordAuthenticationFilter;
 import java.util.Arrays;
 import java.util.List;
+import java.util.concurrent.Semaphore;
 
 @Configuration
 class SecurityConfiguration {
@@ -55,7 +57,8 @@ class SecurityConfiguration {
     }
 
     @Bean
-    SecurityFilterChain security(HttpSecurity http, Accounts accounts) throws Exception {
+    SecurityFilterChain security(HttpSecurity http, Accounts accounts,
+                                 @Value("${rhythm.mfa.enabled:true}") boolean mfaEnabled) throws Exception {
         return http.cors(org.springframework.security.config.Customizer.withDefaults()).authorizeHttpRequests(requests -> requests
                         .requestMatchers("/admin/mfa/**").hasRole("ADMIN")
                         .requestMatchers("/admin/api/**").access((authentication, context) -> {
@@ -63,7 +66,8 @@ class SecurityConfiguration {
                             return new AuthorizationDecision(session != null
                                     && authentication.get().getAuthorities().stream().anyMatch(
                                         role -> role.getAuthority().equals("ROLE_ADMIN"))
-                                    && authentication.get().getName().equals(session.getAttribute("MFA_ADMIN")));
+                                    && (!mfaEnabled || authentication.get().getName()
+                                        .equals(session.getAttribute("MFA_ADMIN"))));
                         })
                         .requestMatchers("/admin/csrf",
                                 "/v1/**", "/healthz", "/login", "/error").permitAll()
@@ -72,12 +76,15 @@ class SecurityConfiguration {
                         PathPatternRequestMatcher.withDefaults().matcher("/v1/**")))
                 .exceptionHandling(errors -> errors.defaultAuthenticationEntryPointFor(
                         new org.springframework.security.web.authentication.HttpStatusEntryPoint(
-                                org.springframework.http.HttpStatus.UNAUTHORIZED),
+                                HttpStatus.UNAUTHORIZED),
                         request -> request.getServletPath().startsWith("/admin/mfa/")
                                 || request.getServletPath().startsWith("/admin/api/")))
                 .addFilterBefore(new OncePerRequestFilter() {
                     private final org.springframework.security.web.util.matcher.RequestMatcher loginRequest =
                             PathPatternRequestMatcher.withDefaults().matcher(org.springframework.http.HttpMethod.POST, "/login");
+                    private final org.springframework.security.web.util.matcher.RequestMatcher releaseRequest =
+                            PathPatternRequestMatcher.withDefaults().matcher("/v1/releases/**");
+                    private final Semaphore releaseTransfers = new Semaphore(32);
                     @Override
                     protected void doFilterInternal(HttpServletRequest request, HttpServletResponse response,
                                                     FilterChain chain) throws ServletException, IOException {
@@ -90,7 +97,20 @@ class SecurityConfiguration {
                                 return;
                             }
                         }
-                        chain.doFilter(request, response);
+                        if (!releaseRequest.matches(request)) {
+                            chain.doFilter(request, response);
+                            return;
+                        }
+                        // Hold the permit through Spring MVC's synchronous resource write.
+                        if (!releaseTransfers.tryAcquire()) {
+                            response.setStatus(HttpStatus.TOO_MANY_REQUESTS.value());
+                            return;
+                        }
+                        try {
+                            chain.doFilter(request, response);
+                        } finally {
+                            releaseTransfers.release();
+                        }
                     }
                 }, UsernamePasswordAuthenticationFilter.class)
                 .formLogin(login -> login.loginPage("/admin/csrf").loginProcessingUrl("/login")

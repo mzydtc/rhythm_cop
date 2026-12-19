@@ -38,6 +38,11 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
     ::DispatchMessage(&msg);
   }
 
+  // System.exitApplication posts WM_QUIT without destroying the HWND. Release
+  // plugins and the Flutter controller while the window and COM are still live.
+  if (window.GetHandle()) {
+    ::DestroyWindow(window.GetHandle());
+  }
   ::CoUninitialize();
   return EXIT_SUCCESS;
 }

@@ -27,7 +27,7 @@ MusicXML 本身不含预备拍、不带反复标记；拍摄单遍时关闭界�
 
 注意：docs/promo/assets/audio/ 中的自由节拍 WAV 如存在，不一定与这份谱例匹配。
 不要把不匹配的自由节拍录音加载为本谱例的演奏证据。
-图形谱面预览需要项目现有的本地 Node.js / alphaTab / alphaSkia 环境；评分时间轴由 Dart 编译。
+图形谱面预览需要项目现有的本地 Node.js / alphaTab 环境；评分时间轴由 Dart 编译。
 
 核验命令（在仓库根目录执行）
 flutter test --no-pub tools/promo/verify_demo_score_test.dart

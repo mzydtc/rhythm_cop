@@ -18,6 +18,32 @@ export 'audio_backend.dart' show AudioChunk;
 
 typedef Vst3Configuration = ({String path, Uint8List? state});
 
+// WASAPI often exposes separate "Microphone (Card)" and "Speakers (Card)"
+// endpoints. Keep nested parentheses such as "Realtek(R) Audio" intact.
+String? matchingAudioOutput(String device, Iterable<String> outputs) {
+  final input = device.replaceFirst(RegExp(r'^\[[^\]]+\]\s*'), '').trim();
+  String card(String name) {
+    final normalized = name
+        .trim()
+        .toLowerCase()
+        .replaceAll('（', '(')
+        .replaceAll('）', ')');
+    final start = normalized.indexOf('(');
+    if (start > 0 && normalized.endsWith(')')) {
+      return normalized.substring(start + 1, normalized.length - 1).trim();
+    }
+    return normalized;
+  }
+
+  final exact = outputs
+      .where((name) => name.toLowerCase() == input.toLowerCase())
+      .firstOrNull;
+  if (exact != null) return exact;
+  final key = card(input);
+  if (key.isEmpty) return null;
+  return outputs.where((name) => card(name) == key).firstOrNull;
+}
+
 class NativeBridge
     implements
         AudioBackend,
@@ -296,6 +322,19 @@ class NativeBridge
         inputChannelCount = values[0];
         supportedRates = [for (int i = 2; i < n; i++) values[i]];
         if (inputChannel >= inputChannelCount) inputChannel = 0;
+        if (device.startsWith('[ASIO] ')) {
+          // The native default-output sentinel uses the input device itself
+          // for duplex streams, including cards with identical display names.
+          outputDeviceId = 0xffffffff;
+          outputChannels = values[1];
+          outputChannelCount = outputChannels < 2 ? 1 : 2;
+          outputRates = supportedRates;
+          outputDevices.clear();
+          if (outputChannels > 0) {
+            outputDevices[device.substring('[ASIO] '.length)] = outputDeviceId;
+          }
+          return;
+        }
       }
     } finally {
       calloc.free(values);
@@ -317,23 +356,21 @@ class NativeBridge
             )] =
             d.id;
       }
-      final matching = outputDevices.entries
-          .where((e) => device.endsWith(e.key))
-          .firstOrNull;
-      if (Platform.isMacOS || isSimulatedDevice(device)) {
-        outputDeviceId = outputDevices.values.firstOrNull ?? 0xffffffff;
-      } else if (matching != null) {
-        outputDeviceId = matching.value;
-      }
-      if (!outputDevices.values.contains(outputDeviceId)) {
-        outputDeviceId = outputDevices.values.firstOrNull ?? 0xffffffff;
-      }
+      final matching = isSimulatedDevice(device)
+          ? outputDevices.keys.firstOrNull
+          : matchingAudioOutput(device, outputDevices.keys);
+      outputDeviceId = outputDevices[matching] ?? 0xffffffff;
     } finally {
       calloc.free(output);
     }
   }
 
   void readOutputConfiguration(String inputDevice) {
+    if (inputDevice.startsWith('[ASIO] ')) return;
+    outputChannels = 0;
+    outputChannelCount = 1;
+    outputRates = [];
+    if (outputDeviceId == 0xffffffff) return;
     final id = _deviceIds[inputDevice];
     if (id == null) return;
     final caps = _lib!
@@ -375,7 +412,9 @@ class NativeBridge
     }
     _ensureAvailable();
     final id = _deviceIds[deviceName];
-    if (id == null) throw const AudioBackendException('所选输入设备已不可用，请刷新设备列表。');
+    if (id == null) {
+      throw const AudioBackendException('所选输入设备已不可用，请重新打开音频设备列表。');
+    }
     if (_engineOpen) return;
     if (_usesMacOSRunner) {
       final granted = await _audioPermissions.invokeMethod<bool>(

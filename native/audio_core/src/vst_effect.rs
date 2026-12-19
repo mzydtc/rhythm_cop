@@ -120,7 +120,8 @@ fn plugin_binary(path: &Path) -> Result<PathBuf, String> {
             "x86_64-win"
         };
         let bundle = path.canonicalize().map_err(|e| e.to_string())?;
-        bundle.join("Contents")
+        bundle
+            .join("Contents")
             .join(architecture)
             .join(bundle.file_name().ok_or("无效的 VST3 插件文件夹。")?)
     } else {

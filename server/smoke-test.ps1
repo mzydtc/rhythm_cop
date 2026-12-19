@@ -62,29 +62,37 @@ $null = Invoke-WebRequest "$BaseUrl/login" -Method Post -WebSession $browser -He
     password = $env:RHYTHM_ADMIN_PASSWORD
 }
 $preMfa = Invoke-WebRequest "$BaseUrl/admin/api/dashboard" -WebSession $browser -SkipHttpErrorCheck
-if ($preMfa.StatusCode -ne 403) { throw 'Dashboard accessible without MFA' }
 $mfaStatus = Invoke-RestMethod "$BaseUrl/admin/mfa/status" -WebSession $browser
-if (-not $mfaStatus.enrolled) {
-    if (-not $env:RHYTHM_MFA_BOOTSTRAP_TOKEN) { throw 'Set RHYTHM_MFA_BOOTSTRAP_TOKEN for initial MFA enrollment.' }
-    $csrf = Invoke-RestMethod "$BaseUrl/admin/csrf" -WebSession $browser
-    $blocked = Invoke-WebRequest "$BaseUrl/admin/mfa/enroll" -Method Post -WebSession $browser -Headers @{ $csrf.header = $csrf.token } -ContentType 'application/json' -Body '{}' -SkipHttpErrorCheck
-    if ($blocked.StatusCode -ne 403) { throw 'MFA could be enrolled with only the password' }
-    $MfaSecret = (Submit-Admin '/admin/mfa/enroll' @{ bootstrapToken = $env:RHYTHM_MFA_BOOTSTRAP_TOKEN }).secret
-} elseif (-not $MfaSecret) { throw 'Set RHYTHM_TEST_MFA_SECRET for an already enrolled test administrator.' }
-$null = Submit-Admin '/admin/mfa/verify' @{ code = (Get-Totp $MfaSecret) }
-$reg = Invoke-Json POST '/v1/registrations' @{ channel = $Channel; contact = $contact }
-$ticket = @{ Authorization = "Bearer $($reg.registrationToken)" }
-$regPath = "/v1/registrations/$($reg.id)"
-$null = Submit-Admin "/admin/api/registrations/$($reg.id)/review" @{ approve = $true; reason = 'Smoke test' }
-$state = Invoke-Json GET $regPath $null $ticket
-if ($state.state -ne 'APPROVED' -or $state.delivery -ne 'NOT_SENT') { throw 'Review must not send a code' }
-$null = Invoke-Json POST "$regPath/ready" $null $ticket
-$operation = [guid]::NewGuid().ToString()
-$sent = Submit-Admin "/admin/api/registrations/$($reg.id)/send-code" @{ operation = $operation }
-if ($sent.testCode -notmatch '^\d{6}$') { throw 'Simulated code missing from admin result' }
-$duplicate = Submit-Admin "/admin/api/registrations/$($reg.id)/send-code" @{ operation = $operation }
-if ($duplicate.testCode) { throw 'Duplicate send generated a new code' }
-$null = Invoke-Json POST "$regPath/activate" @{ code = $sent.testCode; password = $password } $ticket
+if ($mfaStatus.verified) {
+    if ($preMfa.StatusCode -ne 200) { throw 'Password login did not grant dashboard access' }
+    Write-Output 'PASS password-only administrator login'
+} else {
+    if ($preMfa.StatusCode -ne 403) { throw 'Dashboard accessible without MFA' }
+    if (-not $mfaStatus.enrolled) {
+        if (-not $env:RHYTHM_MFA_BOOTSTRAP_TOKEN) { throw 'Set RHYTHM_MFA_BOOTSTRAP_TOKEN for initial MFA enrollment.' }
+        $csrf = Invoke-RestMethod "$BaseUrl/admin/csrf" -WebSession $browser
+        $blocked = Invoke-WebRequest "$BaseUrl/admin/mfa/enroll" -Method Post -WebSession $browser -Headers @{ $csrf.header = $csrf.token } -ContentType 'application/json' -Body '{}' -SkipHttpErrorCheck
+        if ($blocked.StatusCode -ne 403) { throw 'MFA could be enrolled with only the password' }
+        $MfaSecret = (Submit-Admin '/admin/mfa/enroll' @{ bootstrapToken = $env:RHYTHM_MFA_BOOTSTRAP_TOKEN }).secret
+    } elseif (-not $MfaSecret) { throw 'Set RHYTHM_TEST_MFA_SECRET for an already enrolled test administrator.' }
+    $null = Submit-Admin '/admin/mfa/verify' @{ code = (Get-Totp $MfaSecret) }
+    Write-Output 'PASS administrator MFA'
+}
+$reg = Invoke-Json POST '/v1/registrations' @{ channel = $Channel; contact = $contact; password = $password }
+if ($reg.state -ne 'PENDING_REVIEW' -or $reg.registrationToken) { throw 'Expected a pending account without a ticket' }
+$loginBody = ConvertTo-Json @{ channel = $Channel; identifier = $contact; password = $password }
+function Assert-ReviewBlocked([string]$Expected) {
+    $blocked = Invoke-WebRequest "$BaseUrl/v1/sessions" -Method Post -ContentType 'application/json' -Body $loginBody -SkipHttpErrorCheck
+    if ($blocked.StatusCode -ne 403 -or ([Text.Encoding]::UTF8.GetString([byte[]]$blocked.Content) | ConvertFrom-Json).code -ne $Expected) { throw "Expected $Expected at login" }
+}
+Assert-ReviewBlocked 'PENDING_REVIEW'
+$dashboard = Invoke-RestMethod "$BaseUrl/admin/api/dashboard" -WebSession $browser
+$row = $dashboard.registrations | Where-Object { $_.id -eq $reg.id }
+if ($Channel -eq 'EMAIL' -and $row.contact -ne $contact) { throw 'Admin email incomplete' }
+$review = "/admin/api/registrations/$($reg.id)/review"
+$null = Submit-Admin $review @{ approve = $false }
+Assert-ReviewBlocked 'REGISTRATION_REJECTED'
+$null = Submit-Admin $review @{ approve = $true }
 $tokens = Invoke-Json POST '/v1/sessions' @{ channel = $Channel; identifier = $contact; password = $password }
 $oldAccess = @{ Authorization = "Bearer $($tokens.accessToken)" }
 $workspace = Invoke-Json GET '/v1/session' $null $oldAccess
@@ -195,4 +203,4 @@ if ($CheckSecurityLimits) {
     if ($attempt.StatusCode -ne 429) { throw 'Password login limit not enforced' }
     Write-Output 'PASS administrator password throttling'
 }
-Write-Output "PASS MFA, $Channel registration, review, delivery, groups, quota, entitlement, cloud library, calendar, assets, history, statistics, refresh and revocation"
+Write-Output "PASS $Channel registration, review, login, groups, quota, entitlement, cloud library, calendar, assets, history, statistics, refresh and revocation"

@@ -35,7 +35,7 @@ class CloudScoreApi {
     private static final int MAX_RENDER_RESULT = 32 * 1024 * 1024;
     private static final Set<String> FORMATS = Set.of("xml", "musicxml", "mxl", "gp", "gpx", "gp3", "gp4", "gp5");
     private static final Set<String> NOTATIONS = Set.of("standard", "tablature", "combined");
-    private static final Set<String> RENDER_MODES = Set.of("preview", "playback", "practice");
+    private static final Set<String> RENDER_MODES = Set.of("preview", "playback", "practice", "practice-preview");
     private final Semaphore workers = new Semaphore(2);
     private final Semaphore uploads = new Semaphore(4);
     private final HttpClient http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(3)).build();

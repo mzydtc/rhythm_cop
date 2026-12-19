@@ -26,6 +26,12 @@ pub struct Controls {
     click_pan: AtomicU32,
     click_divisions: AtomicU32,
     max_silent_beats: AtomicU32,
+    silence_probability: AtomicU32,
+    audible_beat_mask: AtomicU32,
+    allow_silent_bar: AtomicBool,
+    fixed_len: AtomicU32,
+    fixed_start: AtomicU64,
+    fixed_bits: [AtomicU64; 8],
     silent_beat_number: AtomicU64,
     take_beat_epoch: AtomicU64,
     take_beat_count: AtomicU32,
@@ -52,6 +58,12 @@ impl Default for Controls {
             click_pan: AtomicU32::new(0),
             click_divisions: AtomicU32::new(1),
             max_silent_beats: AtomicU32::new(0),
+            silence_probability: AtomicU32::new(25),
+            audible_beat_mask: AtomicU32::new(0),
+            allow_silent_bar: AtomicBool::new(false),
+            fixed_len: AtomicU32::new(0),
+            fixed_start: AtomicU64::new(0),
+            fixed_bits: std::array::from_fn(|_| AtomicU64::new(0)),
             silent_beat_number: AtomicU64::new(0),
             take_beat_epoch: AtomicU64::new(0),
             take_beat_count: AtomicU32::new(0),
@@ -418,6 +430,10 @@ impl Mixer {
             self.silence_beat = None;
             self.silent_streak = 0;
         }
+        let fixed_len = self.controls.fixed_len.load(Ordering::Acquire) as u64;
+        let fixed_start = self.controls.fixed_start.load(Ordering::Relaxed);
+        let fixed_bits: [u64; 8] =
+            std::array::from_fn(|i| self.controls.fixed_bits[i].load(Ordering::Relaxed));
         let mut peak = 0f32;
         let frames = input.len() / self.input_channels;
         for i in 0..frames {
@@ -437,8 +453,12 @@ impl Mixer {
                 } else {
                     click_position(time, beat)
                 };
-                let silent =
-                    silence_limit > 0 && !playing && self.skip_beat(beat_index, silence_limit);
+                let silent = if fixed_len > 0 && !playing && beat_index >= fixed_start {
+                    let index = (beat_index - fixed_start) % fixed_len;
+                    fixed_bits[(index / 52) as usize] & (1 << (index % 52)) != 0
+                } else {
+                    silence_limit > 0 && !playing && self.skip_beat(beat_index, silence_limit)
+                };
                 if click && cg > 0.0 && !playing && offset == 0 {
                     if let Some(epoch) = self.take_beat_epoch {
                         if let Some(slot) = self.controls.take_beats.get(beat_index as usize) {
@@ -601,7 +621,20 @@ impl Mixer {
             self.silence_rng ^= self.silence_rng << 13;
             self.silence_rng ^= self.silence_rng >> 7;
             self.silence_rng ^= self.silence_rng << 17;
-            if follows_previous && self.silent_streak < limit && self.silence_rng & 3 == 0 {
+            let bar = self.controls.beats_per_bar.load(Ordering::Relaxed).max(1) as u64;
+            let position = beat % bar;
+            let audible_mask = self.controls.audible_beat_mask.load(Ordering::Relaxed);
+            let fixed_audible = position < 32 && audible_mask & (1 << position) != 0;
+            let needs_audible = !self.controls.allow_silent_bar.load(Ordering::Relaxed)
+                && position == bar - 1
+                && self.silent_streak as u64 >= bar - 1;
+            let probability = self.controls.silence_probability.load(Ordering::Relaxed) as u64;
+            if follows_previous
+                && self.silent_streak < limit
+                && !fixed_audible
+                && !needs_audible
+                && self.silence_rng % 100 < probability
+            {
                 self.silent_streak += 1;
             } else {
                 self.silent_streak = 0;
@@ -830,6 +863,20 @@ pub extern "C" fn ac_control(key: u32, value: f64) {
         14 => c
             .click_divisions
             .store(value.round().clamp(1.0, 6.0) as u32, Ordering::Relaxed),
+        15 => c
+            .fixed_len
+            .store(value.clamp(0.0, 416.0) as u32, Ordering::Release),
+        16 => c
+            .fixed_start
+            .store(value.max(0.0) as u64, Ordering::Relaxed),
+        17..=24 => c.fixed_bits[(key - 17) as usize].store(value as u64, Ordering::Relaxed),
+        25 => c
+            .silence_probability
+            .store(value.round().clamp(0.0, 100.0) as u32, Ordering::Relaxed),
+        26 => c
+            .audible_beat_mask
+            .store(value.clamp(0.0, u32::MAX as f64) as u32, Ordering::Relaxed),
+        27 => c.allow_silent_bar.store(value != 0.0, Ordering::Relaxed),
         _ => (),
     }
 }
@@ -1057,6 +1104,40 @@ mod tests {
                 longest = longest.max(streak);
             }
             assert_eq!(longest, limit);
+        }
+    }
+
+    #[test]
+    fn random_silence_respects_probability_fixed_beats_and_whole_bars() {
+        let mut mixer = Mixer::new(48000, 1, 1, false);
+        mixer.controls = Arc::new(Controls::default());
+        for (probability, mask, allow_bar, expected) in [
+            (0, 0, true, [false; 4]),
+            (100, 0b0101, true, [false, true, false, true]),
+            (100, 0, false, [true, true, true, false]),
+            (100, 0, true, [true; 4]),
+        ] {
+            mixer
+                .controls
+                .silence_probability
+                .store(probability, Ordering::Relaxed);
+            mixer
+                .controls
+                .audible_beat_mask
+                .store(mask, Ordering::Relaxed);
+            mixer
+                .controls
+                .allow_silent_bar
+                .store(allow_bar, Ordering::Relaxed);
+            mixer.silence_beat = None;
+            mixer.silent_streak = 0;
+            for beat in 0..4 {
+                mixer.skip_beat(beat, 16);
+            }
+            for beat in 4..8 {
+                assert_eq!(mixer.skip_beat(beat, 16), expected[(beat - 4) as usize]);
+                assert_eq!(mixer.skip_beat(beat, 16), expected[(beat - 4) as usize]);
+            }
         }
     }
 

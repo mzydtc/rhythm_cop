@@ -133,7 +133,7 @@ void main() {
         notation: ScoreNotation.tablature,
       );
       expect(preview.notation, ScoreNotation.tablature);
-      expect(preview.pages, isNotEmpty);
+      expect(preview.pages.first.svg, isNotEmpty);
 
       controller.selectPracticeProject(project, item: item);
       await controller.start();
@@ -151,7 +151,7 @@ void main() {
       );
     },
     skip: !Directory.fromUri(
-      tools.uri.resolve('node_modules/@coderline/alphaskia/'),
+      tools.uri.resolve('node_modules/@coderline/alphatab/'),
     ).existsSync(),
   );
 }

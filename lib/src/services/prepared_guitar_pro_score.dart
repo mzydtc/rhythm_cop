@@ -13,7 +13,7 @@ import 'score_loader.dart';
 final class PreparedGuitarProScore {
   const PreparedGuitarProScore._(this._directory, this._tracks);
 
-  static const _version = 1;
+  static const _version = 2;
   final filesystem.Directory _directory;
   final List<({String id, String name, bool hasTab})> _tracks;
 

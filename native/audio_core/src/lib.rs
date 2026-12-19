@@ -1203,7 +1203,9 @@ pub unsafe extern "C" fn ac_edit_vst3_state(
 #[no_mangle]
 pub unsafe extern "C" fn ac_free_vst3_state(state: *mut u8, state_len: usize) {
     if !state.is_null() {
-        drop(Box::from_raw(std::ptr::slice_from_raw_parts_mut(state, state_len)));
+        drop(Box::from_raw(std::ptr::slice_from_raw_parts_mut(
+            state, state_len,
+        )));
     }
 }
 

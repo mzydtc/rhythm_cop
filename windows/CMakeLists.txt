@@ -155,28 +155,12 @@ if(EXISTS "${ALPHATAB_DIR}/dist/alphaTab.core.mjs")
     COMPONENT Runtime)
 endif()
 
-set(ALPHASKIA_DIR "${SCORE_IMPORT_DIR}/node_modules/@coderline/alphaskia")
-set(ALPHASKIA_WINDOWS_DIR "${SCORE_IMPORT_DIR}/node_modules/@coderline/alphaskia-windows")
-if(EXISTS "${ALPHATAB_DIR}/dist/font/Bravura.otf"
-    AND EXISTS "${ALPHASKIA_DIR}/dist/alphaskia.mjs"
-    AND EXISTS "${ALPHASKIA_WINDOWS_DIR}/lib")
-  install(FILES "${SCORE_IMPORT_DIR}/render_score.mjs" "${SCORE_IMPORT_DIR}/alphaSkia-LICENSE.txt"
+if(EXISTS "${ALPHATAB_DIR}/dist/font/Bravura.svg")
+  install(FILES "${SCORE_IMPORT_DIR}/render_score.mjs"
     DESTINATION "${SCORE_IMPORT_BUNDLE_DIR}" COMPONENT Runtime)
-  install(FILES "${ALPHATAB_DIR}/dist/font/Bravura.otf" "${ALPHATAB_DIR}/dist/font/Bravura-OFL.txt"
+  install(FILES "${ALPHATAB_DIR}/dist/font/Bravura.svg" "${ALPHATAB_DIR}/dist/font/Bravura-OFL.txt"
     DESTINATION "${SCORE_IMPORT_BUNDLE_DIR}/node_modules/@coderline/alphatab/dist/font"
     COMPONENT Runtime)
-  install(FILES "${ALPHASKIA_DIR}/package.json"
-    DESTINATION "${SCORE_IMPORT_BUNDLE_DIR}/node_modules/@coderline/alphaskia"
-    COMPONENT Runtime)
-  install(FILES "${ALPHASKIA_DIR}/dist/alphaskia.mjs"
-    DESTINATION "${SCORE_IMPORT_BUNDLE_DIR}/node_modules/@coderline/alphaskia/dist"
-    COMPONENT Runtime)
-  install(FILES "${ALPHASKIA_WINDOWS_DIR}/package.json"
-    DESTINATION "${SCORE_IMPORT_BUNDLE_DIR}/node_modules/@coderline/alphaskia-windows"
-    COMPONENT Runtime)
-  install(DIRECTORY "${ALPHASKIA_WINDOWS_DIR}/lib/"
-    DESTINATION "${SCORE_IMPORT_BUNDLE_DIR}/node_modules/@coderline/alphaskia-windows/lib"
-    COMPONENT Runtime FILES_MATCHING PATTERN "*.node")
 endif()
 
 if(PLUGIN_BUNDLED_LIBRARIES)

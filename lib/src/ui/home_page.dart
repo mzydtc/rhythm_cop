@@ -13,6 +13,7 @@ import '../models/metronome_settings.dart';
 import '../models/onset_event.dart';
 import '../models/subdivision.dart';
 import '../services/account_client.dart';
+import '../services/audio_backend.dart';
 import '../services/cloud_practice.dart';
 import '../services/cloud_score.dart';
 import '../services/cloud_library.dart';
@@ -24,6 +25,7 @@ import '../services/recording_history.dart';
 import '../services/rhythm_analyzer.dart';
 import '../services/score_renderer.dart';
 import 'audio_status_bar.dart';
+import 'app_update_dialog.dart';
 import 'combo_celebration.dart';
 import 'practice_page.dart';
 import 'practice_sidebar.dart';
@@ -60,6 +62,7 @@ class HomePage extends StatefulWidget {
     this.storage,
     this.storageRoot,
     this.customWindowFrame = false,
+    this.audioBackend,
     this.permissions = const {
       WorkspaceFeature.history,
       WorkspaceFeature.statistics,
@@ -71,11 +74,13 @@ class HomePage extends StatefulWidget {
     this.cloud,
     this.cloudScore,
     this.cloudLibrary,
+    this.offline = false,
   });
   final AudioController? controller;
   final LocalData? storage;
   final Directory? storageRoot;
   final bool customWindowFrame;
+  final AudioBackend? audioBackend;
   final Set<WorkspaceFeature> permissions;
   final VoidCallback? onLogout;
   final String? accountId;
@@ -83,6 +88,7 @@ class HomePage extends StatefulWidget {
   final CloudPractice? cloud;
   final CloudScore? cloudScore;
   final CloudLibrary? cloudLibrary;
+  final bool offline;
   @override
   State<HomePage> createState() => _HomePageState();
 }
@@ -104,11 +110,12 @@ class _HomePageState extends State<HomePage> {
   final _permissionChanges = ValueNotifier(0);
   bool _allows(WorkspaceFeature feature) =>
       widget.permissions.contains(feature);
-  bool _canOpen(_WorkspacePage page) => switch (page) {
-    _WorkspacePage.history => _allows(WorkspaceFeature.history),
-    _WorkspacePage.statistics => _allows(WorkspaceFeature.statistics),
-    _ => true,
-  };
+  bool _canOpen(_WorkspacePage page) => widget.offline
+      ? page == _WorkspacePage.live || page == _WorkspacePage.history
+      : switch (page) {
+          _WorkspacePage.statistics => _allows(WorkspaceFeature.statistics),
+          _ => true,
+        };
   late final _audioStatusBar = AudioStatusBar(
     controller: c,
     onCalibrate: _calibrate,
@@ -177,7 +184,10 @@ class _HomePageState extends State<HomePage> {
                   sizing: StackFit.expand,
                   children: [
                     _livePanel,
-                    _managementPanel,
+                    if (widget.offline)
+                      const SizedBox.shrink()
+                    else
+                      _managementPanel,
                     if (_page.value == _WorkspacePage.board)
                       _buildBoardPanel()
                     else
@@ -231,10 +241,12 @@ class _HomePageState extends State<HomePage> {
     c =
         widget.controller ??
         AudioController(
+          backend: widget.audioBackend,
           storage: widget.storage,
           storageRoot: widget.storageRoot,
           allows: (feature) => mounted && _allows(feature),
           cloud: widget.cloud,
+          offline: widget.offline,
           cloudScore:
               widget.cloudScore ??
               (throw const AccountApiException(401, 'SESSION_INVALID')),
@@ -242,7 +254,8 @@ class _HomePageState extends State<HomePage> {
               widget.cloudLibrary ??
               (throw const AccountApiException(401, 'SESSION_INVALID')),
         );
-    if (!c.settingsLocked &&
+    if (!widget.offline &&
+        !c.settingsLocked &&
         !c.hasTake &&
         (widget.controller == null || c.practiceProject == null)) {
       _previewPracticeScore = true;
@@ -253,6 +266,9 @@ class _HomePageState extends State<HomePage> {
       );
     }
     c.confirmReplacement = _confirmReplacement;
+    unawaited(
+      checkForUpdatesOnStartup(context, canRestart: () => !c.deviceLocked),
+    );
     c.historyRevision.addListener(_refreshHistory);
     c.isCapturing.addListener(_showTakeScore);
     _showTakeScore();
@@ -290,9 +306,9 @@ class _HomePageState extends State<HomePage> {
       _setPracticeDisplay(_PracticeDisplay.waveform);
     }
     if (!_allows(WorkspaceFeature.history)) {
-      _historyEntries.value = null;
-      if (c.takeFromHistory) c.pause();
+      _showPracticeRecords = false;
     }
+    if (_historyEntries.value != null) _historyEntries.value = c.listHistory();
     if (!widget.permissions.containsAll(oldWidget.permissions)) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (mounted) Navigator.of(context).popUntil((route) => route.isFirst);
@@ -523,7 +539,7 @@ class _HomePageState extends State<HomePage> {
 
   void _openPage(_WorkspacePage page) {
     if (!_canOpen(page)) return;
-    if (_wide && !_leftOpen) {
+    if (!widget.offline && _wide && !_leftOpen) {
       setState(() => _leftOpen = true);
       _syncPanes();
     }
@@ -879,7 +895,7 @@ class _HomePageState extends State<HomePage> {
       height: _headerHeight,
       child: IconButton(
         tooltip: expanded ? '收起项目栏' : '展开项目栏',
-        onPressed: c.settingsLocked ? null : _toggleLeft,
+        onPressed: widget.offline || c.settingsLocked ? null : _toggleLeft,
         padding: EdgeInsets.zero,
         icon: const AppLogo(key: ValueKey('workspace-logo'), size: 24),
       ),
@@ -892,7 +908,7 @@ class _HomePageState extends State<HomePage> {
     return Scaffold(
       key: _scaffoldKey,
       backgroundColor: RhythmColors.canvas,
-      drawer: wide
+      drawer: wide || widget.offline
           ? null
           : Drawer(
               backgroundColor: Colors.transparent,
@@ -973,6 +989,7 @@ class _HomePageState extends State<HomePage> {
     child: Row(
       children: [
         _sidebarLogo(expanded: _wide && _leftOpen),
+        if (widget.offline) const Text('离线模式'),
         Expanded(
           child: widget.customWindowFrame
               ? const DragToMoveArea(
@@ -984,19 +1001,20 @@ class _HomePageState extends State<HomePage> {
                 )
               : const SizedBox.shrink(),
         ),
-        IconButton(
-          tooltip: '刷新云端练习库',
-          onPressed: () {
-            _refreshLeft();
-            _refreshHistory();
-            if (_page.value == _WorkspacePage.calendar) {
-              _showSchedule(_practiceDate);
-            } else if (_page.value == _WorkspacePage.practice) {
-              _showPracticeOverview(_practiceLocation);
-            }
-          },
-          icon: const Icon(Icons.refresh),
-        ),
+        if (!widget.offline)
+          IconButton(
+            tooltip: '刷新云端练习库',
+            onPressed: () {
+              _refreshLeft();
+              _refreshHistory();
+              if (_page.value == _WorkspacePage.calendar) {
+                _showSchedule(_practiceDate);
+              } else if (_page.value == _WorkspacePage.practice) {
+                _showPracticeOverview(_practiceLocation);
+              }
+            },
+            icon: const Icon(Icons.refresh),
+          ),
         if (widget.customWindowFrame)
           const SizedBox(
             width: 158,
@@ -1034,14 +1052,15 @@ class _HomePageState extends State<HomePage> {
                 icon: Icons.bolt,
                 selected:
                     _page.value == _WorkspacePage.live &&
-                    c.practiceProject?.isQuickStart == true,
+                    (widget.offline || c.practiceProject?.isQuickStart == true),
                 onPressed: c.settingsLocked ? null : _quickStart,
               ),
-              _workspaceAction(
-                tooltip: '今日练习',
-                icon: Icons.today_outlined,
-                onPressed: c.settingsLocked ? null : _showToday,
-              ),
+              if (!widget.offline)
+                _workspaceAction(
+                  tooltip: '今日练习',
+                  icon: Icons.today_outlined,
+                  onPressed: c.settingsLocked ? null : _showToday,
+                ),
               if (_page.value == _WorkspacePage.live &&
                   c.practiceProject != null &&
                   !c.usesSimulatedInput)
@@ -1052,20 +1071,23 @@ class _HomePageState extends State<HomePage> {
                 ),
               const Divider(height: 16, indent: 6, endIndent: 6),
               for (final page in _WorkspacePage.values.skip(1))
-                _workspaceAction(
-                  tooltip: page.tooltip,
-                  icon: page.icon,
-                  selected: _page.value == page,
-                  onPressed: c.settingsLocked || !_canOpen(page)
-                      ? null
-                      : () => _openPage(page),
-                ),
+                if (!widget.offline || _canOpen(page))
+                  _workspaceAction(
+                    tooltip: page.tooltip,
+                    icon: page.icon,
+                    selected: _page.value == page,
+                    onPressed: c.settingsLocked || !_canOpen(page)
+                        ? null
+                        : () => _openPage(page),
+                  ),
             ],
           ),
         ),
         IconButton(
-          tooltip: '用户信息',
-          onPressed: () => _showSettings(showAccount: true),
+          tooltip: widget.offline ? '返回登录' : '用户信息',
+          onPressed: widget.offline
+              ? (c.settingsLocked ? null : _logout)
+              : () => _showSettings(showAccount: true),
           icon: const CircleAvatar(
             radius: 14,
             backgroundColor: RhythmColors.mint,
@@ -1105,7 +1127,13 @@ class _HomePageState extends State<HomePage> {
             Text('用户 ID', style: Theme.of(dialogContext).textTheme.bodySmall),
             SelectableText(widget.accountId ?? '未提供'),
             const SizedBox(height: 16),
-            Text(widget.accountId == null ? '尚未登录' : '当前状态：已登录'),
+            Text(
+              widget.offline
+                  ? '当前状态：离线模式'
+                  : widget.accountId == null
+                  ? '尚未登录'
+                  : '当前状态：已登录',
+            ),
             if (widget.onLogout != null) ...[
               const SizedBox(height: 24),
               Align(
@@ -1115,7 +1143,7 @@ class _HomePageState extends State<HomePage> {
                     Navigator.of(dialogContext).pop();
                     unawaited(_logout());
                   },
-                  child: const Text('退出登录'),
+                  child: Text(widget.offline ? '返回登录' : '退出登录'),
                 ),
               ),
             ],
@@ -1126,7 +1154,9 @@ class _HomePageState extends State<HomePage> {
   void _quickStart() {
     _previewPracticeScore = true;
     _setPracticeDisplay(_PracticeDisplay.waveform);
-    c.selectPracticeProject(quickStartProject, item: quickStartItem);
+    if (!widget.offline) {
+      c.selectPracticeProject(quickStartProject, item: quickStartItem);
+    }
     _queue = const [];
     _queueIndex = 0;
     _queueChanges.value++;
@@ -1178,79 +1208,64 @@ class _HomePageState extends State<HomePage> {
       _queueChanges,
       _permissionChanges,
     ]),
-    builder: (context, _) =>
-        c.takeFromHistory && !_allows(WorkspaceFeature.history)
-        ? Center(
-            child: OutlinedButton(
-              onPressed: c.settingsLocked ? null : c.discard,
-              child: const Text('关闭历史录音'),
-            ),
-          )
-        : ComboCelebration(
-            combo:
-                c.isCapturing.value &&
-                    c.inputSource.value == InputSource.liveCapture
-                ? c.combo
-                : 0,
-            child: Column(
-              children: [
-                Expanded(
-                  child: Padding(
-                    padding: const EdgeInsets.fromLTRB(16, 8, 16, 12),
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.stretch,
+    builder: (context, _) => ComboCelebration(
+      combo:
+          c.isCapturing.value && c.inputSource.value == InputSource.liveCapture
+          ? c.combo
+          : 0,
+      child: Column(
+        children: [
+          Expanded(
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(16, 8, 16, 12),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  _toolbar(),
+                  const SizedBox(height: 8),
+                  if (_queue.length > 1) ...[
+                    Row(
                       children: [
-                        _toolbar(),
-                        const SizedBox(height: 8),
-                        if (_queue.length > 1) ...[
-                          Row(
-                            children: [
-                              Expanded(
-                                child: Text(
-                                  '队列 ${_queueIndex + 1}/${_queue.length} · ${_queue[_queueIndex].item?.name ?? _queue[_queueIndex].project.name}',
-                                ),
-                              ),
-                              TextButton(
-                                onPressed: c.settingsLocked
-                                    ? null
-                                    : _advanceQueue,
-                                child: Text(
-                                  _queueIndex + 1 == _queue.length
-                                      ? '返回今日练习'
-                                      : '下一项',
-                                ),
-                              ),
-                            ],
-                          ),
-                        ],
-                        if (c.trainingStatus case final status?) ...[
-                          Text(
-                            status,
-                            key: const ValueKey('training-status'),
-                            style: const TextStyle(color: RhythmColors.accent),
-                          ),
-                          const SizedBox(height: 8),
-                        ],
-                        if (c.errorMessage.value case final error?) ...[
-                          ShadAlert.destructive(
-                            key: const Key('audio-error'),
-                            icon: const Icon(LucideIcons.circleAlert),
-                            description: Text(error),
-                          ),
-                          const SizedBox(height: 10),
-                        ],
                         Expanded(
-                          child: c.isFileAnalyzing
-                              ? _fileProgress()
-                              : _workspace(),
+                          child: Text(
+                            '队列 ${_queueIndex + 1}/${_queue.length} · ${_queue[_queueIndex].item?.name ?? _queue[_queueIndex].project.name}',
+                          ),
+                        ),
+                        TextButton(
+                          onPressed: c.settingsLocked ? null : _advanceQueue,
+                          child: Text(
+                            _queueIndex + 1 == _queue.length ? '返回今日练习' : '下一项',
+                          ),
                         ),
                       ],
                     ),
+                  ],
+                  if (c.trainingStatus case final status?) ...[
+                    Text(
+                      status,
+                      key: const ValueKey('training-status'),
+                      style: const TextStyle(color: RhythmColors.accent),
+                    ),
+                    const SizedBox(height: 8),
+                  ],
+                  if (c.errorMessage.value case final error?) ...[
+                    ShadAlert.destructive(
+                      key: const Key('audio-error'),
+                      icon: const Icon(LucideIcons.circleAlert),
+                      description: Text(error),
+                    ),
+                    const SizedBox(height: 10),
+                  ],
+                  Expanded(
+                    child: c.isFileAnalyzing ? _fileProgress() : _workspace(),
                   ),
-                ),
-              ],
+                ],
+              ),
             ),
           ),
+        ],
+      ),
+    ),
   );
 
   void _showCloud({required bool statistics}) {
@@ -1280,25 +1295,26 @@ class _HomePageState extends State<HomePage> {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          Align(
-            alignment: Alignment.centerLeft,
-            child: Padding(
-              padding: const EdgeInsets.fromLTRB(16, 12, 16, 4),
-              child: SegmentedButton<bool>(
-                showSelectedIcon: false,
-                segments: const [
-                  ButtonSegment(value: false, label: Text('录音历史')),
-                  ButtonSegment(value: true, label: Text('练习历史与打卡')),
-                ],
-                selected: {_showPracticeRecords},
-                onSelectionChanged: (selection) {
-                  _showPracticeRecords = selection.single;
-                  _leftChanges.value++;
-                },
+          if (_allows(WorkspaceFeature.history))
+            Align(
+              alignment: Alignment.centerLeft,
+              child: Padding(
+                padding: const EdgeInsets.fromLTRB(16, 12, 16, 4),
+                child: SegmentedButton<bool>(
+                  showSelectedIcon: false,
+                  segments: const [
+                    ButtonSegment(value: false, label: Text('录音历史')),
+                    ButtonSegment(value: true, label: Text('练习历史与打卡')),
+                  ],
+                  selected: {_showPracticeRecords},
+                  onSelectionChanged: (selection) {
+                    _showPracticeRecords = selection.single;
+                    _leftChanges.value++;
+                  },
+                ),
               ),
             ),
-          ),
-          if (widget.cloud != null)
+          if (widget.cloud != null && _allows(WorkspaceFeature.history))
             Align(
               alignment: Alignment.centerRight,
               child: TextButton(
@@ -2005,12 +2021,13 @@ class _HomePageState extends State<HomePage> {
                         LucideIcons.audioWaveform,
                         '波形',
                       ),
-                      _displayButton(
-                        _PracticeDisplay.score,
-                        display,
-                        Icons.music_note_outlined,
-                        '谱面',
-                      ),
+                      if (!widget.offline)
+                        _displayButton(
+                          _PracticeDisplay.score,
+                          display,
+                          Icons.music_note_outlined,
+                          '谱面',
+                        ),
                     ],
                   ),
                 ),

@@ -61,6 +61,7 @@ class AudioController extends ChangeNotifier {
     Directory? storageRoot,
     bool Function(WorkspaceFeature)? allows,
     this.cloud,
+    this.offline = false,
     required this.cloudScore,
     required this.cloudLibrary,
   }) : _bridge = backend ?? NativeBridge.instance,
@@ -83,15 +84,18 @@ class AudioController extends ChangeNotifier {
     }
     _listenOnsets();
     if (_persistPreferences) _loadPreferences();
+    monitorOn = transport != null;
     refreshDevices();
   }
 
   final AudioBackend _bridge;
   final CloudPractice? cloud;
+  final bool offline;
   final CloudScore cloudScore;
   final CloudLibrary cloudLibrary;
   final bool Function(WorkspaceFeature)? _allows;
-  bool _permitted(WorkspaceFeature feature) => _allows?.call(feature) ?? true;
+  bool _permitted(WorkspaceFeature feature) =>
+      !offline && (_allows?.call(feature) ?? true);
   final bool _persistPreferences;
   final LocalData _storage;
   final Directory? _storageRoot;
@@ -100,7 +104,9 @@ class AudioController extends ChangeNotifier {
       Directory(
         '${Directory.systemTemp.path}/beatpeck-session-${newLocalId()}',
       );
-  late final _preferences = _storage.bucket('settings');
+  late final _preferences = _storage.bucket(
+    offline ? 'offline-settings' : 'settings',
+  );
   SessionBackend? get transport =>
       _bridge is SessionBackend ? _bridge as SessionBackend : null;
   ValueListenable<double?>? get _analysisProgress => switch (_bridge) {
@@ -181,6 +187,47 @@ class AudioController extends ChangeNotifier {
   bool monitorOn = false, flashOn = true, playbackClickOn = true;
   static const maxAllowedSilentBeats = 16;
   bool randomSilenceOn = false;
+  int silenceProbability = 25;
+  int audibleBeatMask = 0;
+  bool allowSilentBar = false;
+  bool fixedSilenceOn = false;
+  static const maxFixedBars = 52;
+  List<List<bool>> _fixedBars = const [
+    [true, true, true, true],
+  ];
+  List<List<bool>> get fixedBars => [
+    for (final row in _fixedBars)
+      List.generate(
+        metronome.value.beatsPerBar,
+        (i) => i < row.length ? row[i] : true,
+      ),
+  ];
+  bool get silenceOn => randomSilenceOn || fixedSilenceOn;
+  int get _fixedStartBeat =>
+      _standaloneMetronome ? 0 : clockSettings.beatAt(practiceStartMs).round();
+  bool get _fixedSilenceActive =>
+      fixedSilenceOn &&
+      (_standaloneMetronome ||
+          (isCapturing.value &&
+              !takeImported &&
+              !isPlayback &&
+              state != SessionState.calibration));
+  int get fixedPatternPosition {
+    if (!_fixedSilenceActive) return -1;
+    final beat = clockSettings.beatAt(clockMs).floor() - _fixedStartBeat;
+    return beat < 0
+        ? -1
+        : beat % (fixedBars.length * clockSettings.beatsPerBar);
+  }
+
+  void setFixedPattern(List<List<bool>> bars) {
+    if (settingsLocked || bars.isEmpty) return;
+    _fixedBars = [
+      for (final row in bars.take(maxFixedBars)) List<bool>.unmodifiable(row),
+    ];
+    setClick(fixedSilence: true);
+  }
+
   int maxSilentBeats = 1;
   MetronomeTraining _training = const MetronomeTraining();
   MetronomeTraining get training => _training;
@@ -213,6 +260,7 @@ class AudioController extends ChangeNotifier {
   MetronomeSound clickSound = MetronomeSound.classic;
   double clickPan = 0;
   double monitorVolume = .7, clickVolume = .25, playbackVolume = .8;
+  static const bufferOptions = [64, 128, 256, 512, 1024, 2048, 4096];
   int sampleRate = 48000, bufferSize = defaultAudioBufferFrames;
   int? get activeBufferFrames {
     final bridge = _bridge;
@@ -327,8 +375,11 @@ class AudioController extends ChangeNotifier {
   bool _resultsScheduled = false;
   bool _disposed = false;
   bool _saving = false;
-  bool historyEnabled = false;
-  RecordingFormat _recordingFormat = RecordingFormat.wav;
+  bool historyEnabled = true;
+  bool _autoSyncRecordings = false;
+  bool get canSyncRecordings => _permitted(WorkspaceFeature.history);
+  bool get autoSyncRecordings => canSyncRecordings && _autoSyncRecordings;
+  RecordingFormat _recordingFormat = RecordingFormat.aac;
   RecordingFormat get recordingFormat => _recordingFormat;
   final historyRevision = ValueNotifier(0);
   static const minDetectionGateDb = -90.0;
@@ -343,6 +394,7 @@ class AudioController extends ChangeNotifier {
     assets: cloudLibrary.assets,
     storage: _storage,
     bucket: '$_accountBucket/history',
+    canUpload: () => !_disposed && autoSyncRecordings,
   );
   late final practiceLog = PracticeLog(
     Directory('${_localRoot.path}/$_accountBucket/practice'),
@@ -530,10 +582,11 @@ class AudioController extends ChangeNotifier {
 
   bool get _randomSilenceActive =>
       randomSilenceOn &&
-      isCapturing.value &&
-      !takeImported &&
-      !isPlayback &&
-      state != SessionState.calibration;
+      (_standaloneMetronome ||
+          (isCapturing.value &&
+              !takeImported &&
+              !isPlayback &&
+              state != SessionState.calibration));
 
   bool get _isSilentBeat {
     final bridge = _bridge;
@@ -569,16 +622,14 @@ class AudioController extends ChangeNotifier {
         final rate = saved['sampleRate'];
         final buffer = saved['bufferSize'];
         final input = saved['inputChannel'];
-        final output = saved['output'];
         final outputFirst = saved['outputChannel'];
         if (rate is int && rate > 0) sampleRate = rate;
-        if (buffer is int && buffer > 0) bufferSize = buffer;
+        if (buffer is int && bufferOptions.contains(buffer)) {
+          bufferSize = buffer;
+        }
         _applyAudioChannels(
           input: input is int && input >= 0 && input < inputChannelCount
               ? input
-              : null,
-          output: output is String && outputDevices.contains(output)
-              ? output
               : null,
           outputFirst: outputFirst is int && outputFirst >= 0
               ? outputFirst
@@ -586,8 +637,11 @@ class AudioController extends ChangeNotifier {
         );
       }
       _applyDeviceCalibration();
-      errorMessage.value = found.isEmpty ? '未找到音频输入设备，请连接声卡后刷新。' : null;
-      if (monitorOn) await _openEngine();
+      errorMessage.value = found.isEmpty ? '未找到音频输入设备，请连接声卡并重新打开设备类型列表。' : null;
+      if (monitorOn && found.isNotEmpty) {
+        await setMonitor(true);
+        return;
+      }
     } catch (error) {
       _deviceError = _messageFor(error);
       errorMessage.value = _deviceError;
@@ -626,7 +680,6 @@ class AudioController extends ChangeNotifier {
       if (selectedDevice.value != null) {
         _savedAudioConfiguration = {
           'device': selectedDevice.value,
-          'output': selectedOutput,
           'inputChannel': inputChannel,
           'outputChannel': outputChannel,
           'sampleRate': sampleRate,
@@ -686,7 +739,25 @@ class AudioController extends ChangeNotifier {
     t.control(4, s.beatDurationMs * activeSampleRate / 1000);
     t.control(5, s.beatsPerBar.toDouble());
     t.control(8, playbackVolume);
+    t.control(25, silenceProbability.toDouble());
+    t.control(26, audibleBeatMask.toDouble());
+    t.control(27, allowSilentBar ? 1 : 0);
     t.control(10, _randomSilenceActive ? maxSilentBeats.toDouble() : 0);
+    final pattern = _fixedSilenceActive
+        ? fixedBars.expand((row) => row).toList()
+        : const <bool>[];
+    t.control(15, 0);
+    if (pattern.isNotEmpty) {
+      t.control(16, _fixedStartBeat.toDouble());
+      for (var start = 0; start < pattern.length; start += 52) {
+        var mask = 0;
+        for (var i = start; i < math.min(start + 52, pattern.length); i++) {
+          if (!pattern[i]) mask |= 1 << (i - start);
+        }
+        t.control(17 + start ~/ 52, mask.toDouble());
+      }
+      t.control(15, pattern.length.toDouble());
+    }
     t.control(
       11,
       (state == SessionState.playback && s.tempoChanges.isNotEmpty) ||
@@ -848,7 +919,11 @@ class AudioController extends ChangeNotifier {
     double? pan,
     bool? playback,
     bool? randomSilence,
+    bool? fixedSilence,
     int? silentBeatLimit,
+    int? probability,
+    int? fixedAudibleBeats,
+    bool? wholeBarSilence,
   }) {
     if (sound != null) metronomeOn.value = sound;
     flashOn = flash ?? flashOn;
@@ -857,7 +932,17 @@ class AudioController extends ChangeNotifier {
     clickSound = tone ?? clickSound;
     if (pan != null && pan.isFinite) clickPan = pan.clamp(-1, 1);
     if (!settingsLocked) {
-      randomSilenceOn = randomSilence ?? randomSilenceOn;
+      silenceProbability = (probability ?? silenceProbability).clamp(0, 100);
+      audibleBeatMask = (fixedAudibleBeats ?? audibleBeatMask).clamp(0, 127);
+      allowSilentBar = wholeBarSilence ?? allowSilentBar;
+      if (randomSilence != null) {
+        randomSilenceOn = randomSilence;
+        fixedSilenceOn = false;
+      }
+      if (fixedSilence != null) {
+        fixedSilenceOn = fixedSilence;
+        if (fixedSilence) randomSilenceOn = false;
+      }
       maxSilentBeats = (silentBeatLimit ?? maxSilentBeats).clamp(
         1,
         maxAllowedSilentBeats,
@@ -1006,7 +1091,6 @@ class AudioController extends ChangeNotifier {
     required bool allowScoreLoop,
   }) async {
     if (_disposed || settingsLocked) return false;
-    if (history != null && !_permitted(WorkspaceFeature.history)) return false;
     if ((scorePath != null || score != null) &&
         !_permitted(WorkspaceFeature.score)) {
       return false;
@@ -1026,7 +1110,7 @@ class AudioController extends ChangeNotifier {
             _practiceProject == null ||
             usesSimulatedInput ||
             training.mode == TrainingMode.ramp ||
-            (metronomeOn.value && randomSilenceOn))) {
+            (metronomeOn.value && silenceOn))) {
       errorMessage.value = '标准测评需要关联练习条目，并使用真实输入和定速设置。';
       return false;
     }
@@ -1068,8 +1152,8 @@ class AudioController extends ChangeNotifier {
         throw const AudioBackendException('指定练习声部需要提供谱例文件。');
       }
       if (history != null) {
-        await _history.ensureAudio(history);
-        if (_disposed || !_permitted(WorkspaceFeature.history)) return false;
+        await _history.ensureAudio(history, allowDownload: canSyncRecordings);
+        if (_disposed) return false;
         final parameters = await _history.loadParameters(history);
         settings = parameters.settings;
         practiceStart = parameters.practiceStartMs;
@@ -1261,7 +1345,7 @@ class AudioController extends ChangeNotifier {
           ? null
           : plan?.rule.mode == TrainingMode.ramp
           ? PracticeMethod.ramp
-          : randomSilenceOn && metronomeOn.value
+          : silenceOn && metronomeOn.value
           ? PracticeMethod.silent
           : PracticeMethod.steady;
       takePath = newPath;
@@ -1454,8 +1538,7 @@ class AudioController extends ChangeNotifier {
         _syncControls();
         final endedAt = DateTime.now();
         RecordingEntry? archived;
-        if (historyEnabled &&
-            _permitted(WorkspaceFeature.history) &&
+        if ((historyEnabled || autoSyncRecordings) &&
             !takeImported &&
             !detectionIncomplete &&
             hasTakeAudio) {
@@ -1564,6 +1647,7 @@ class AudioController extends ChangeNotifier {
         practiceStartMs: practiceStartMs,
         statistics: originalStatistics,
         format: recordingFormat,
+        cloudOnly: !historyEnabled,
         score: takeScore,
         loopScore: takeLoopsScore,
         notation: _takeNotation,
@@ -1572,16 +1656,22 @@ class AudioController extends ChangeNotifier {
         practiceLabel: _takeProject?.scopeName(_takeItem),
       );
       if (_disposed) return entry;
+      if (!historyEnabled) {
+        historyRevision.value++;
+        return entry;
+      }
       takePath = entry.audio.path;
       savedPath = takePath;
       unsaved = false;
       _deleteTemporary(path);
       historyRevision.value++;
-      unawaited(
-        _history.sync(entry).catchError((Object _) {
-          if (!_disposed) errorMessage.value = '录音已保存在本机，刷新历史可重试同步。';
-        }),
-      );
+      if (autoSyncRecordings) {
+        unawaited(
+          _history.sync(entry).catchError((Object _) {
+            if (!_disposed) errorMessage.value = '录音已保存在本机，刷新历史可重试同步。';
+          }),
+        );
+      }
       return entry;
     } catch (error) {
       if (!_disposed) errorMessage.value = '历史记录保存失败，当前片段已保留：$error';
@@ -1589,16 +1679,26 @@ class AudioController extends ChangeNotifier {
     }
   }
 
-  Future<List<RecordingEntry>> listHistory() async =>
-      _permitted(WorkspaceFeature.history) ? _history.list() : [];
+  Future<List<RecordingEntry>> listHistory() =>
+      _history.list(includeCloud: canSyncRecordings, allowOffline: true);
 
   void setHistoryEnabled(bool enabled) {
-    if (!_permitted(WorkspaceFeature.history) ||
-        settingsLocked ||
-        historyEnabled == enabled) {
+    if (settingsLocked || historyEnabled == enabled) {
       return;
     }
     historyEnabled = enabled;
+    historyRevision.value++;
+    _queuePreferencesWrite();
+    _changed();
+  }
+
+  void setAutoSyncRecordings(bool enabled) {
+    if (settingsLocked ||
+        (enabled && !canSyncRecordings) ||
+        _autoSyncRecordings == enabled) {
+      return;
+    }
+    _autoSyncRecordings = enabled;
     historyRevision.value++;
     _queuePreferencesWrite();
     _changed();
@@ -1993,8 +2093,7 @@ class AudioController extends ChangeNotifier {
       path ??= chooseSavePath != null
           ? await chooseSavePath!()
           : (await getSaveLocation(
-              suggestedName:
-                  'BeatPeck-${DateTime.now().toIso8601String().replaceAll(':', '-')}.${format.extension}',
+              suggestedName: format.namedRecording(DateTime.now()),
               acceptedTypeGroups: [
                 XTypeGroup(
                   label: format.label,
@@ -2227,14 +2326,16 @@ class AudioController extends ChangeNotifier {
 
   void _loadPreferences() {
     try {
+      _autoSyncRecordings =
+          _preferences.text('$_accountBucket/autoSyncRecordings') == 'true';
       final preferences = _preferences.text('preferences');
       if (preferences == null) return;
       final data = jsonDecode(preferences) as Map<String, dynamic>;
-      historyEnabled = data['historyEnabled'] == true;
+      historyEnabled = data['autoSaveRecordings'] != false;
       _recordingFormat =
           RecordingFormat.fromName(data['recordingFormat']) ??
-          RecordingFormat.wav;
-      if (data['practiceProjectId'] case final String id) {
+          RecordingFormat.aac;
+      if (data['practiceProjectId'] case final String id when !offline) {
         _practiceSelectionLoad = _restorePracticeSelection(
           id,
           data['practiceItemId'] as String?,
@@ -2296,6 +2397,21 @@ class AudioController extends ChangeNotifier {
       metronomeOn.value = data['metronomeOn'] != false;
       flashOn = data['flashOn'] != false;
       randomSilenceOn = data['randomSilenceOn'] == true;
+      silenceProbability =
+          readNumber('silenceProbability', 0, 100)?.toInt() ?? 25;
+      audibleBeatMask = readNumber('audibleBeatMask', 0, 127)?.toInt() ?? 0;
+      allowSilentBar = data['allowSilentBar'] == true;
+      fixedSilenceOn = data['fixedSilenceOn'] == true;
+      if (fixedSilenceOn) randomSilenceOn = false;
+      final savedBars = data['fixedBars'];
+      if (savedBars is List) {
+        final valid = [
+          for (final row in savedBars.take(maxFixedBars))
+            if (row is List && row.isNotEmpty && row.every((v) => v is bool))
+              row.cast<bool>().take(7).toList(),
+        ];
+        if (valid.isNotEmpty) _fixedBars = valid;
+      }
       _scoreLoopEnabled = data['scoreLoopEnabled'] == true;
       maxSilentBeats =
           readNumber(
@@ -2352,7 +2468,7 @@ class AudioController extends ChangeNotifier {
       final settings = metronome.value;
       final data = jsonEncode({
         'calibrationByConfiguration': _calibrationByConfiguration,
-        'historyEnabled': historyEnabled,
+        'autoSaveRecordings': historyEnabled,
         'recordingFormat': recordingFormat.name,
         'practiceProjectId': _practiceProject?.id,
         'practiceItemId': _practiceItem?.id,
@@ -2372,6 +2488,11 @@ class AudioController extends ChangeNotifier {
         'metronomeOn': metronomeOn.value,
         'flashOn': flashOn,
         'randomSilenceOn': randomSilenceOn,
+        'silenceProbability': silenceProbability,
+        'audibleBeatMask': audibleBeatMask,
+        'allowSilentBar': allowSilentBar,
+        'fixedSilenceOn': fixedSilenceOn,
+        'fixedBars': _fixedBars,
         'scoreLoopEnabled': _scoreLoopEnabled,
         'maxSilentBeats': maxSilentBeats,
         'trainingMode': _training.mode.name,
@@ -2388,6 +2509,10 @@ class AudioController extends ChangeNotifier {
         'playbackVolume': playbackVolume,
       });
       _preferences.writeText('preferences', data);
+      _preferences.writeText(
+        '$_accountBucket/autoSyncRecordings',
+        _autoSyncRecordings.toString(),
+      );
     } catch (e) {
       if (!_disposed) errorMessage.value = '设置未能保存：$e';
     }

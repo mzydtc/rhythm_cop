@@ -92,7 +92,7 @@ void main() {
         final entry = (await other.list()).single;
         await other.ensureAudio(entry);
         final encoded = entry.audio;
-        expect(encoded.path, endsWith(format.fileName));
+        expect(encoded.path, endsWith(format.namedRecording(saved.recordedAt)));
         expect(await encoded.length(), lessThan((await source.length()) ~/ 3));
         final decoded = await transcodeRecording(
           encoded,

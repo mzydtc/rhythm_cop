@@ -24,7 +24,7 @@ BeatPeck 视频演示包制作与重现
 - Microsoft YaHei UI 字体，用于 PowerShell/System.Drawing 渲染中文字幕。
 - Windows 已安装 Microsoft Huihui Desktop 中文语音：仅生成可选旁白素材时需要；缺失时合成脚本会报错。
 - 当前构建的 audio_core.dll，仅“原生音频验证”步骤需要。
-- 节奏谱面渲染使用仓库已有 Node.js/alphaTab/alphaSkia 依赖。
+- 节奏谱面渲染使用仓库已有的 Node.js 和 alphaTab。
 
 所有命令在仓库根目录 F:\code\rhythm_cop 执行。
 脚本会覆盖 docs/promo 中同名生成素材；手工修改镜头标题与时间时，先修改 generate_assets.py 中的 PROMO / DEMO 定义，或备份 JSON/SRT。

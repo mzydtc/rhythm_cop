@@ -1,3 +1,5 @@
+import '../models/onset_event.dart';
+import '../models/practice_scoring_trace.dart';
 import 'dart:math' as math;
 
 import 'package:fl_chart/fl_chart.dart';
@@ -110,12 +112,7 @@ class PracticePositionChart extends StatelessWidget {
                             if (event is! FlTapUpEvent || index == null) return;
                             final cell = cells[index];
                             final row = rows[cell.row];
-                            _showBar(
-                              context,
-                              row.entry.label,
-                              cell.bar,
-                              row.result,
-                            );
+                            _showBar(context, row.entry, cell.bar, row.result);
                           },
                         ),
                       ),
@@ -134,7 +131,7 @@ class PracticePositionChart extends StatelessWidget {
                     ? null
                     : () => _showBar(
                         context,
-                        row.entry.label,
+                        row.entry,
                         _weakest(row.result)!,
                         row.result,
                       ),
@@ -241,7 +238,7 @@ class PracticePositionChart extends StatelessWidget {
 
   void _showBar(
     BuildContext context,
-    String label,
+    GlobalPracticeEntry entry,
     int bar,
     PracticePositionAnalysis result,
   ) {
@@ -256,12 +253,13 @@ class PracticePositionChart extends StatelessWidget {
     showDialog<void>(
       context: context,
       builder: (context) => AlertDialog(
-        title: Text('$label · 第 $bar 小节'),
+        title: Text('${entry.label} · 第 $bar 小节'),
         content: SizedBox(
           width: 460,
           child: ListView(
             shrinkWrap: true,
             children: [
+              _RoundCharts(sessions: entries[entry]!, bar: bar),
               for (final MapEntry(:key, :value) in beats)
                 ListTile(
                   title: Text(
@@ -318,5 +316,166 @@ class PracticePositionChart extends StatelessWidget {
         ],
       ),
     );
+  }
+}
+
+class _RoundCharts extends StatefulWidget {
+  const _RoundCharts({required this.sessions, required this.bar});
+  final List<PracticeSession> sessions;
+  final int bar;
+  @override
+  State<_RoundCharts> createState() => _RoundChartsState();
+}
+
+class _RoundChartsState extends State<_RoundCharts> {
+  int selected = 0;
+
+  @override
+  Widget build(BuildContext context) {
+    final rounds = <List<(double, PracticeScoringEvent)>>[];
+    final beats = <double>{};
+    final sessions = widget.sessions.toList()
+      ..sort((a, b) => a.endedAt.compareTo(b.endedAt));
+    for (final session in sessions) {
+      var row = <(double, PracticeScoringEvent)>[];
+      for (final event
+          in session.scoringTrace?.events ?? const <PracticeScoringEvent>[]) {
+        if (event.kind == OnsetKind.extra) continue;
+        final pos = event.position(session.settings);
+        if (pos.bar != widget.bar) {
+          row = [];
+          continue;
+        }
+        if (row.isNotEmpty && pos.beat < row.last.$1) row = [];
+        if (row.isEmpty) rounds.add(row);
+        row.add((pos.beat, event));
+        beats.add(pos.beat);
+      }
+    }
+    if (rounds.isEmpty) return const SizedBox.shrink();
+    final columns = beats.toList()..sort();
+    final points = [
+      for (final (beat, event) in rounds[selected])
+        event.offsetMs == null
+            ? FlSpot.nullSpot
+            : FlSpot(beat, event.offsetMs!),
+    ];
+    final extent = rounds
+        .expand((row) => row)
+        .fold(10.0, (m, p) => math.max(m, p.$2.offsetMs?.abs() ?? 0));
+    String beatLabel(double beat) => double.parse(
+      beat.toStringAsFixed(3),
+    ).toString().replaceFirst(RegExp(r'\.0$'), '');
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        const Text('逐音偏差折线图 · 毫秒'),
+        DropdownButton<int>(
+          value: selected,
+          items: [
+            for (var i = 0; i < rounds.length; i++)
+              DropdownMenuItem(value: i, child: Text('第 ${i + 1} 遍')),
+          ],
+          onChanged: (i) {
+            if (i != null) setState(() => selected = i);
+          },
+        ),
+        if (points.any((p) => p != FlSpot.nullSpot))
+          SizedBox(
+            height: 170,
+            child: LineChart(
+              LineChartData(
+                minX: columns.first,
+                maxX: math.max(columns.first + 1, columns.last),
+                minY: -extent,
+                maxY: extent,
+                extraLinesData: ExtraLinesData(
+                  horizontalLines: [
+                    HorizontalLine(
+                      y: 0,
+                      color: Theme.of(context).colorScheme.outline,
+                      strokeWidth: 1,
+                    ),
+                  ],
+                ),
+                titlesData: const FlTitlesData(
+                  topTitles: AxisTitles(),
+                  rightTitles: AxisTitles(),
+                  bottomTitles: AxisTitles(
+                    sideTitles: SideTitles(showTitles: true, interval: 1),
+                  ),
+                ),
+                lineBarsData: [
+                  LineChartBarData(spots: points, barWidth: 2, isCurved: false),
+                ],
+              ),
+              duration: Duration.zero,
+            ),
+          )
+        else
+          const Text('本遍没有匹配的起音'),
+        const Text('多轮拍位热力图 · 负值偏早，正值偏晚（ms）'),
+        SingleChildScrollView(
+          scrollDirection: Axis.horizontal,
+          child: Table(
+            defaultColumnWidth: const FixedColumnWidth(62),
+            children: [
+              TableRow(
+                children: [
+                  const Text('遍 / 拍'),
+                  for (final beat in columns)
+                    Center(child: Text(beatLabel(beat))),
+                ],
+              ),
+              for (final (i, row) in rounds.indexed)
+                TableRow(
+                  children: [
+                    Text('第 ${i + 1} 遍'),
+                    ..._cells(row, columns, extent),
+                  ],
+                ),
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+
+  Iterable<Widget> _cells(
+    List<(double, PracticeScoringEvent)> row,
+    List<double> columns,
+    double extent,
+  ) sync* {
+    final groups = <double, List<PracticeScoringEvent>>{};
+    for (final (beat, event) in row) {
+      (groups[beat] ??= []).add(event);
+    }
+    for (final beat in columns) {
+      final events = groups[beat] ?? [];
+      final offsets = events
+          .map((e) => e.offsetMs)
+          .whereType<double>()
+          .toList();
+      final mean = offsets.isEmpty
+          ? null
+          : offsets.reduce((a, b) => a + b) / offsets.length;
+      final missed = events.where((e) => e.kind == OnsetKind.missed).length;
+      yield Container(
+        alignment: Alignment.center,
+        color: mean == null
+            ? null
+            : (mean < 0 ? Colors.blue : Colors.orange).withValues(
+                alpha: 0.45 * mean.abs() / extent,
+              ),
+        child: Text(
+          [
+            if (mean != null)
+              '${mean > 0 ? '+' : ''}${mean.toStringAsFixed(1)}',
+            if (missed > 0) '漏×$missed',
+            if (events.isEmpty) '—',
+          ].join(' '),
+        ),
+      );
+    }
   }
 }

@@ -1,5 +1,5 @@
+import 'dart:convert';
 import 'dart:math' as math;
-import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
 
@@ -11,6 +11,7 @@ import '../services/rhythm_analyzer.dart';
 import '../services/score_loader.dart';
 import '../services/score_renderer.dart';
 import 'rhythm_theme.dart';
+import 'score_page_view.dart';
 import 'timing_mark_color.dart';
 
 class SessionScore extends StatefulWidget {
@@ -60,10 +61,7 @@ class _SessionScoreState extends State<SessionScore> {
   _ScoreSheet? _preparedNotation() {
     final source = widget.source;
     if (source == null) return null;
-    final rendered = _renderer.preparedPlayback(
-      source,
-      widget.score,
-    );
+    final rendered = _renderer.preparedPlayback(source, widget.score);
     return rendered == null
         ? null
         : _ScoreSheet.engraved(rendered, widget.score.attacks.length);
@@ -417,16 +415,7 @@ class _ScoreViewportState extends State<_ScoreViewport> {
                       child: Stack(
                         fit: StackFit.expand,
                         children: [
-                          if (page.image case final bytes?)
-                            Image.memory(
-                              bytes,
-                              fit: BoxFit.contain,
-                              filterQuality: FilterQuality.medium,
-                            )
-                          else
-                            CustomPaint(
-                              painter: _RhythmStaffPainter(page, scale),
-                            ),
+                          ScorePageView(svg: page.svg),
                           if (cursorItem == index)
                             Positioned(
                               key: ValueKey('score-cursor-$active'),
@@ -601,7 +590,7 @@ class _ScoreSheet {
             _ScorePage(
               page.width,
               page.height,
-              image: page.bytes,
+              engraving: page,
               systems: page.systems,
             ),
         ],
@@ -690,15 +679,21 @@ class _ScoreSheet {
 }
 
 class _ScorePage {
-  _ScorePage(this.width, this.height, {this.image, this.systems = const []});
+  _ScorePage(
+    this.width,
+    this.height, {
+    this.engraving,
+    this.systems = const [],
+  });
 
   final double width;
   double height;
-  final Uint8List? image;
+  final ScoreRenderPage? engraving;
   final List<({double top, double bottom})> systems;
   final rows = <String>[];
   final notes = <ScoreRenderAnchor, List<int>>{};
   final noteWidths = <ScoreRenderAnchor, double>{};
+  late final String svg = engraving?.svg ?? _rhythmSvg();
 
   double systemTop(ScoreRenderAnchor anchor) {
     for (final system in systems) {
@@ -708,49 +703,33 @@ class _ScorePage {
     }
     return math.max(0, anchor.top - 12);
   }
-}
 
-class _RhythmStaffPainter extends CustomPainter {
-  const _RhythmStaffPainter(this.page, this.scale);
-
-  final _ScorePage page;
-  final double scale;
-
-  @override
-  void paint(Canvas canvas, Size size) {
-    canvas.save();
-    canvas.scale(scale);
-    final ink = Paint()..color = RhythmColors.ink;
-    for (final (index, number) in page.rows.indexed) {
-      final y = index * 110.0 + 56;
-      canvas.drawLine(Offset(28, y), Offset(page.width - 24, y), ink);
-      canvas.drawLine(Offset(28, y - 10), Offset(28, y + 10), ink);
-      canvas.drawLine(
-        Offset(page.width - 24, y - 10),
-        Offset(page.width - 24, y + 10),
-        ink,
-      );
-      final label = TextPainter(
-        text: TextSpan(
-          text: number,
-          style: const TextStyle(fontSize: 16, color: RhythmColors.muted),
-        ),
-        textDirection: TextDirection.ltr,
-      )..layout();
-      label.paint(canvas, Offset(28, y - 38));
-      label.dispose();
-    }
-    for (final anchor in page.notes.keys) {
-      final y = anchor.top + 28;
-      canvas.drawOval(
-        Rect.fromCenter(center: Offset(anchor.x, y), width: 16, height: 11),
-        ink,
+  String _rhythmSvg() {
+    String color(Color value) =>
+        '#${(value.toARGB32() & 0xffffff).toRadixString(16).padLeft(6, '0')}';
+    final ink = color(RhythmColors.ink);
+    final muted = color(RhythmColors.muted);
+    const escape = HtmlEscape(HtmlEscapeMode.element);
+    final page = StringBuffer(
+      '<svg xmlns="http://www.w3.org/2000/svg" width="$width" height="$height" '
+      'viewBox="0 0 $width $height">',
+    );
+    for (final (index, number) in rows.indexed) {
+      final y = index * 110 + 56;
+      final end = width - 24;
+      page.write(
+        '<path fill="none" stroke="$ink" d="M28 $y H$end '
+        'M28 ${y - 10} v20 M$end ${y - 10} v20"/>'
+        '<text x="28" y="${y - 24}" fill="$muted" font-size="16">'
+        '${escape.convert(number)}</text>',
       );
     }
-    canvas.restore();
+    for (final anchor in notes.keys) {
+      page.write(
+        '<ellipse cx="${anchor.x}" cy="${anchor.top + 28}" '
+        'rx="8" ry="5.5" fill="$ink"/>',
+      );
+    }
+    return (page..write('</svg>')).toString();
   }
-
-  @override
-  bool shouldRepaint(covariant _RhythmStaffPainter oldDelegate) =>
-      oldDelegate.page != page || oldDelegate.scale != scale;
 }

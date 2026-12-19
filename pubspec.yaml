@@ -39,6 +39,7 @@ dependencies:
   shadcn_ui: 0.58.0
   table_calendar: ^3.2.1
   flutter_fancy_tree_view2: ^1.6.3
+  flutter_svg: ^2.3.2
   grouped_list: ^6.0.0
   glass_kit: ^4.0.2
   window_manager: ^0.5.2

@@ -58,6 +58,23 @@ $localApi = $env:API_PROXY_TARGET -eq 'http://127.0.0.1:8080'
 
 if ($localApi -and -not (Get-Response "$ApiProxyTarget/healthz")) {
     Assert-PortFree 8080
+    if ($null -ne $env:RHYTHM_MFA_KEY -and $env:RHYTHM_MFA_KEY.Length -lt 12) {
+        throw 'RHYTHM_MFA_KEY 至少需要 12 个字符。已绑定 MFA 时请使用原加密密钥。'
+    }
+    $passwordRule = '管理员密码至少需要 12 个字符，UTF-8 编码后最多 72 字节。'
+    $promptForPassword = -not $env:RHYTHM_ADMIN_PASSWORD
+    do {
+        $password = if ($promptForPassword) {
+            Read-Host "$passwordRule 请输入本地管理员密码（已绑定 MFA 时请使用原密码）" -MaskInput
+        } else { $env:RHYTHM_ADMIN_PASSWORD }
+        $valid = $password.Length -ge 12 -and [Text.Encoding]::UTF8.GetByteCount($password) -le 72
+        if (-not $valid) {
+            if (-not $promptForPassword) { throw "RHYTHM_ADMIN_PASSWORD 配置无效。$passwordRule" }
+            Write-Warning $passwordRule
+        }
+    } until ($valid)
+    $env:RHYTHM_ADMIN_PASSWORD = $password
+
     $javaHome = $env:JAVA_HOME
     $bundledJava = 'C:\Program Files\JetBrains\RustRover 2025.2.3\jbr'
     if (-not $javaHome -and (Test-Path (Join-Path $bundledJava 'bin/java.exe'))) {
@@ -124,9 +141,6 @@ if ($localApi -and -not (Get-Response "$ApiProxyTarget/healthz")) {
         }
         $env:RHYTHM_SCORE_PARSER = $parser
         $env:RHYTHM_SCORE_TOOLS = $scoreTools
-    }
-    if (-not $env:RHYTHM_ADMIN_PASSWORD) {
-        $env:RHYTHM_ADMIN_PASSWORD = Read-Host '输入本地管理员密码（已绑定 MFA 时请使用原密码）' -MaskInput
     }
     $api = Start-ServiceProcess 'local-server' $java @('-jar', ('"' + $jar + '"'), '--spring.profiles.active=local', '--server.port=8080') $PSScriptRoot
     Wait-Service "$ApiProxyTarget/healthz" $api 'local-server'

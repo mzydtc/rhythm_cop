@@ -8,6 +8,7 @@ import 'dart:io';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:flutter_svg/flutter_svg.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:beatpeck/src/services/musicxml_score_loader.dart';
 import 'package:beatpeck/src/services/practice_log.dart';
@@ -146,9 +147,6 @@ class _Renderer implements ScoreRenderer {
   }) async {
     if (file.path.contains('invalid')) throw const FormatException('文件已损坏');
     calls.add((trackIndex, notation));
-    final png = base64Decode(
-      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jJr8AAAAASUVORK5CYII=',
-    );
     final height = switch (notation) {
       ScoreNotation.standard => 1.2,
       ScoreNotation.tablature => 2.0,
@@ -162,7 +160,13 @@ class _Renderer implements ScoreRenderer {
       ],
       pages: List.filled(
         2,
-        ScoreRenderPage(bytes: png, width: 1, height: height),
+        ScoreRenderPage(
+          svg:
+              '<svg xmlns="http://www.w3.org/2000/svg" width="1" height="$height">'
+              '<rect width="1" height="$height" fill="#ffffff"/></svg>',
+          width: 1,
+          height: height,
+        ),
       ),
       notation: notation,
     );
@@ -266,7 +270,7 @@ void main() {
 
       final preview = find.byType(ListView);
       final firstPage = find.byWidgetPredicate(
-        (widget) => widget is Image && widget.semanticLabel == '练习 第 1 页',
+        (widget) => widget is SvgPicture && widget.semanticsLabel == '练习 第 1 页',
       );
       final viewport = tester.getSize(preview);
       expect(tester.getSize(firstPage).height, viewport.height);
@@ -278,7 +282,7 @@ void main() {
       );
       await tester.pumpAndSettle();
       final secondPage = find.byWidgetPredicate(
-        (widget) => widget is Image && widget.semanticLabel == '练习 第 2 页',
+        (widget) => widget is SvgPicture && widget.semanticsLabel == '练习 第 2 页',
       );
       expect(tester.getTopLeft(secondPage).dy, tester.getTopLeft(preview).dy);
 

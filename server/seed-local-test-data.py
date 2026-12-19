@@ -75,6 +75,8 @@ class Api:
 def main():
     credentials = json.loads(CREDENTIALS.read_text(encoding='utf-8-sig'))
     if '--totp' in sys.argv:
+        if not credentials.get('mfaSecret'):
+            raise SystemExit('No test MFA secret enrolled. Password-only login is the local default.')
         print(totp(credentials['mfaSecret']))
         return
     api = Api()
@@ -85,31 +87,23 @@ def main():
     }).encode(), headers={csrf['header']: csrf['token'],
                           'Content-Type': 'application/x-www-form-urlencoded'})
     status = api.call('GET', '/admin/mfa/status')
-    if not status['enrolled']:
-        credentials['mfaSecret'] = api.admin('/admin/mfa/enroll', {
-            'bootstrapToken': credentials['bootstrapToken'],
-        })['secret']
-        CREDENTIALS.write_text(json.dumps(credentials, indent=2), encoding='utf-8')
-    api.admin('/admin/mfa/verify', {'code': totp(credentials['mfaSecret'])})
+    if not status['verified']:
+        if not status['enrolled']:
+            credentials['mfaSecret'] = api.admin('/admin/mfa/enroll', {
+                'bootstrapToken': credentials['bootstrapToken'],
+            })['secret']
+            CREDENTIALS.write_text(json.dumps(credentials, indent=2), encoding='utf-8')
+        api.admin('/admin/mfa/verify', {'code': totp(credentials['mfaSecret'])})
     dashboard = api.call('GET', '/admin/api/dashboard')
     if not dashboard['simulated']:
         raise RuntimeError('Refusing to seed a server with real verification delivery.')
     user = next((u for u in dashboard['users'] if u['contact'] == credentials['testEmail']), None)
     if user is None:
         registration = api.call('POST', '/v1/registrations', {
+            'password': credentials['testPassword'],
             'channel': 'EMAIL', 'contact': credentials['testEmail'],
         })
-        path = '/v1/registrations/' + registration['id']
-        api.admin('/admin/api/registrations/' + registration['id'] + '/review', {
-            'approve': True, 'reason': 'Local development test fixture',
-        })
-        api.call('POST', path + '/ready', token=registration['registrationToken'])
-        sent = api.admin('/admin/api/registrations/' + registration['id'] + '/send-code', {
-            'operation': str(uuid.uuid4()),
-        })
-        api.call('POST', path + '/activate', {
-            'code': sent['testCode'], 'password': credentials['testPassword'],
-        }, token=registration['registrationToken'])
+        api.admin('/admin/api/registrations/' + registration['id'] + '/review', {'approve': True})
     login = {'channel': 'EMAIL', 'identifier': credentials['testEmail'],
              'password': credentials['testPassword']}
     session = api.call('POST', '/v1/sessions', login)

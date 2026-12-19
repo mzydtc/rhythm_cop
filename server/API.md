@@ -1,13 +1,12 @@
 # 后端接口清单
 
-本地 API 地址为 `http://127.0.0.1:8080`。以下列出当前实现的 39 个 HTTP 方法和路径组合。请求体默认使用 JSON，登录表单和文件上传使用各自指定的类型。表格中的状态码为成功响应。
+本地 API 地址为 `http://127.0.0.1:8080`。以下列出当前实现的 44 个 HTTP 方法和路径组合。请求体默认使用 JSON，登录表单和文件上传使用各自指定的类型。表格中的状态码为成功响应。
 
 ## 功能状态
 
 | 功能 | 当前实现 |
 | --- | --- |
-| 注册审核 | 提交邮箱或手机号申请，管理员人工批准或拒绝。批准后，申请人标记准备接收，管理员手动发送验证码，申请人验证并设置密码。 |
-| 验证码投递 | 本地模拟邮箱和短信投递。生产支持配置 SMTP，真实短信供应商尚未接入，生产环境的短信注册返回 `503 SMS_UNAVAILABLE`。 |
+| 用户注册 | 用户提交联系方式和密码后创建待审核账号。管理员通过后即可登录，功能按权限开放。 |
 | 用户会话 | 密码登录、轮换令牌、续验并读取权限、退出。管理员可停用账号及撤销其所有设备会话。 |
 | React 管理台 | 管理员密码登录和 TOTP 二次验证，管理申请、用户、分组、功能授权、配额，并查看审计记录。当前使用一个配置式 `admin` 账号。 |
 | 功能授权与配额 | 全局默认权限、分组规则、用户权限与配额覆盖，以及服务端配额扣减逻辑。 |
@@ -16,16 +15,13 @@
 
 ## 健康检查和客户端
 
-申请票据和访问令牌均通过 `Authorization: Bearer <token>` 发送。刷新令牌放在请求体。注册和设备接口无需浏览器 Cookie 或 CSRF。
+访问令牌通过 `Authorization: Bearer <token>` 发送。刷新令牌放在请求体。注册和设备接口无需浏览器 Cookie 或 CSRF。
 
 | 方法和路径 | 凭据 | 请求体 | 成功响应 |
 | --- | --- | --- | --- |
 | `GET /healthz` | 公开 | — | 200，`{"status":"UP"}` |
-| `POST /v1/registrations` | 公开 | `channel`（`EMAIL` 或 `SMS`）、`contact` | 202，`id`、`registrationToken`、`state` |
-| `GET /v1/registrations/{id}` | 申请票据 | — | 200，`id`、`state`、脱敏的 `contact`、`delivery`、`codeExpiresAt`（Unix 秒） |
-| `POST /v1/registrations/{id}/ready` | 申请票据 | — | 204，标记已批准的申请准备接收验证码 |
-| `POST /v1/registrations/{id}/activate` | 申请票据 | `code`、`password` | 204，验证验证码并激活账号 |
-| `POST /v1/sessions` | 密码 | `channel`、`identifier`、`password` | 200，`accessToken`、`refreshToken`、`accessExpiresIn`（秒）、`workspace` |
+| `POST /v1/registrations` | 公开 | `channel`（`EMAIL` 或 `SMS`）、`contact`、`password`（至少 12 字符，最多 72 字节，重复账号返回 409 ACCOUNT_EXISTS） | 202，`id`、`state=PENDING_REVIEW`。密码必填，未提交密码不会创建申请 |
+| `POST /v1/sessions` | 密码 | `channel`、`identifier`、`password` | 审核前或拒绝后返回 403 `PENDING_REVIEW` 或 `REGISTRATION_REJECTED`，通过后返回 200，`accessToken`、`refreshToken`、`accessExpiresIn`（秒）、`workspace` |
 | `POST /v1/sessions/refresh` | 刷新令牌 | `refreshToken` | 200，返回与登录相同的字段并轮换令牌 |
 | `GET /v1/session` | 访问令牌 | — | 200，返回 `workspace` 对象 |
 | `DELETE /v1/session` | 访问令牌 | — | 204，撤销当前设备会话 |
@@ -49,7 +45,7 @@
 | 方法和路径 | 权限 | 请求 | 成功响应 |
 | --- | --- | --- | --- |
 | `POST /v1/scores/parse/{format}` | 设备访问令牌、`score.parse` | `application/octet-stream` 原始文件，最多 8 MiB。格式为 `musicxml`、`xml`、`mxl`、`gp`、`gpx`、`gp3`、`gp4`、`gp5` | 200，`title`（可为空）和 `tracks`。每个声部含 `id`、`name`、从 0 开始的 `notationTrackIndex` 和与桌面端 `RhythmScore` 兼容的 `score` |
-| `POST /v1/scores/render/{format}/{track}/{notation}/{mode}` | 设备访问令牌、`score.parse` | 与解析接口相同的文件上传。`track` 为从 0 开始的声部索引，`notation` 为 `standard`、`tablature` 或 `combined`，`mode` 为 `preview`、`playback` 或 `practice` | 200，排版 JSON，最多 32 MiB。包含标题、轨道、PNG 页面、显示模式和回放定位数据 |
+| `POST /v1/scores/render/{format}/{track}/{notation}/{mode}` | 设备访问令牌、`score.parse` | 与解析接口相同的文件上传。`track` 为从 0 开始的声部索引，`notation` 为 `standard`、`tablature` 或 `combined`，`mode` 为 `preview`、`playback`、`practice` 或 `practice-preview` | 200，排版 JSON，最多 32 MiB。包含标题、轨道、显示模式及谱页宽高和谱行边界。每页含 `svg`（SVG 字符串）。回放模式同时返回定位数据 |
 
 成功返回解析结果扣一次 `score.parse` 日配额。失败不扣额。客户端在当前登录会话内缓存最近四份解析结果，按内容和格式复用。服务端每次成功请求单独计费。上传文件仅用于本次解析，服务端不建立乐谱库。
 
@@ -88,7 +84,7 @@
 
 ## 管理员认证
 
-管理台先调用 `GET /admin/csrf`，保留会话 Cookie，并按返回的 `header` 名在写请求中发送 `token`。登录后重新读取 CSRF。通过密码验证可访问 MFA 接口，通过 MFA 后可访问管理业务接口。
+管理台先调用 `GET /admin/csrf`，保留会话 Cookie，并按返回的 `header` 名在写请求中发送 `token`。登录后重新读取 CSRF。通过密码验证可访问 MFA 接口；`rhythm.mfa.enabled=true` 时还需通过 MFA 才能访问管理业务接口，关闭时密码验证后即可访问。
 
 | 方法和路径 | 条件 | 请求体 | 成功响应 |
 | --- | --- | --- | --- |
@@ -103,13 +99,12 @@
 
 ## 管理业务
 
-所有 `/admin/api/**` 接口需要已完成 MFA 的管理员会话。写请求还需 CSRF。
+所有 `/admin/api/**` 接口需要管理员会话。本地和仓库自带的 Docker Compose 默认关闭 MFA，直接运行 `production` 配置时默认开启。可用 `RHYTHM_ADMIN_MFA_ENABLED` 切换，启用时会话还需完成 MFA。写请求还需 CSRF。
 
 | 方法和路径 | 请求体 | 成功响应 |
 | --- | --- | --- |
-| `GET /admin/api/dashboard` | — | 200，`registrations`、`users`、`audit`、`defaults`、`simulated`、`groups`、`groupRules` |
-| `POST /admin/api/registrations/{id}/review` | `approve`、`reason` | 200 空，批准或拒绝申请 |
-| `POST /admin/api/registrations/{id}/send-code` | `operation`（UUID，标识一次发送操作） | 200，`state`、`testCode`（仅模拟投递时有验证码） |
+| `GET /admin/api/dashboard` | — | 200，`registrations`（管理员可见完整邮箱，优先显示待审核账号，旧版无密码申请需重新注册）、`users`、`audit`、`defaults`、`simulated`、`groups`、`groupRules` |
+| `POST /admin/api/registrations/{id}/review` | `approve`、可选 `reason` | 200 空，通过后立即启用账号，拒绝后仍可改为通过 |
 | `POST /admin/api/users/{id}/status` | `enabled` | 200 空，启用或停用账号 |
 | `DELETE /admin/api/users/{id}/sessions` | — | 200 空，撤销该用户所有设备会话 |
 | `POST /admin/api/users/{id}/entitlements` | `capability`、`enabled`、`days`（0–365，0 表示长期） | 200 空，设置用户权限覆盖 |
@@ -128,3 +123,23 @@
 ## 错误响应
 
 控制器处理的业务异常使用 `application/problem+json`，扩展字段 `code` 提供机器可读错误码。常见组合有 `401 INVALID_CREDENTIALS`、`403 ACCOUNT_DISABLED`、`409 STATE_CONFLICT`、`429 RATE_LIMITED`。Spring Security 拦截的认证和 CSRF 请求可能只有 HTTP 状态码。
+
+## 程序包发布与下载
+
+支持平台 `windows-x64`、`windows-arm64`（ZIP），以及 `macos-universal`（DMG）。版本采用三段数字版本号，例如 `1.2.3`。每个平台及版本组合唯一。
+
+| 方法和路径 | 凭据 | 请求 | 成功响应 |
+| --- | --- | --- | --- |
+| `GET /admin/api/releases` | 管理员会话及 MFA（如启用） | — | 200，发布记录数组 |
+| `POST /admin/api/releases/{platform}/{version}/draft`（原路径去掉 `/draft` 也只保存草稿） | 管理员会话及 MFA（如启用）、CSRF | `application/octet-stream` 原始程序包，最大 512 MiB，可选查询参数 `notes`（最多 500 字符） | 201，草稿记录，`published=false`、`publishedAt=0` |
+| `PUT /admin/api/releases/{platform}/{version}` | 管理员会话及 MFA（如启用）、CSRF | JSON `{"published":false}` 下架，`true` 显式发布草稿或重新发布 | 204 |
+| `GET /v1/releases/{platform}/latest` | 公开 | — | 200，该平台最高已发布数字版本 |
+| `GET /v1/releases/{platform}/{version}/download` | 公开 | 可选单段 `Range` | 200 全量或 206 部分内容，附件文件名与 SHA-256 ETag |
+
+发布记录含 `platform`、`version`、`filename`、`size`（字节）、`sha256`、`notes`、`publishedAt`（Unix 秒）、`published`、`downloadPath`（相对 API 根地址）。上传后仅管理员可见。草稿不参与版本检查，直链返回 404。管理员显式发布时复核文件与摘要，设置发布时间并公开更新说明。下架保留最后发布时间和文件。程序包保存在 `RHYTHM_RELEASE_DIRECTORY`（默认工作目录下 `release-packages`），数据库记录元数据和发布审计。
+
+发布记录的 `filename` 与下载响应的 `Content-Disposition` 附件名一致，按平台和发布版本生成，已有版本也适用。例如 `BeatPeck-Windows-x64-0.1.3.zip`、`BeatPeck-Windows-arm64-0.1.3.zip`、`BeatPeck-macOS-Universal-0.1.3.dmg`。下载路径和包内容不变。
+
+- Windows 检查 ZIP 目录、条目路径及非空内容。带 `BeatPeck/1` 注释的更新包还会比对平台、三段版本号和更新器文件，标记不匹配返回 `400 RELEASE_MISMATCH`。客户端在安装前用内置发布公钥验证签名。旧 ZIP 仍可供手动下载。macOS 检查 UDIF 镜像尾部标识、版本和头长度。首次发布及重新发布时额外比对上传时的 SHA-256。格式或摘要不符返回 `400 INVALID_PACKAGE`。
+- 空文件、缺少发布状态或参数无效返回 400，版本重复返回 409，超出大小返回 413。单实例同时接受一次上传，超限返回 429。读入预算 15 分钟，连接空闲上限 5 秒，超时返回 408。写入前按文件大小加 512 MiB 预留空间检查可用磁盘，长度未知时按最大文件大小计算，不足返回 `507 RELEASE_STORAGE_LOW`。
+- 公开查询与下载每实例合计最多 32 个并发，超限返回 429。多段或不可满足的字节范围返回 416。下架、找不到版本、文件缺失或大小不符返回 404。下架保留文件，后续可重新发布。

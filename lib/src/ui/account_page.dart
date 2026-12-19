@@ -1,13 +1,10 @@
 import 'dart:async';
-import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
 import 'package:window_manager/window_manager.dart';
 
 import '../services/account_client.dart';
-import '../services/app_updates.dart';
 import '../app_brand.dart';
 import 'app_logo.dart';
 import 'app_update_dialog.dart';
@@ -22,14 +19,11 @@ String accountError(Object error) {
       'INVALID_API_URL' => '服务地址无效，远程服务需要使用 HTTPS。',
       'INVALID_CONTACT' => '请输入有效的邮箱或带国家区号的手机号。',
       'INVALID_CREDENTIALS' => '账号或密码错误。',
+      'ACCOUNT_EXISTS' => '该账号已注册，请直接登录。',
       'ACCOUNT_DISABLED' => '账号已被停用，请联系管理员。',
       'INVALID_PASSWORD' => '密码至少需要 12 个字符，UTF-8 编码后最多 72 字节。',
-      'INVALID_CODE' => '验证码有误，请检查后重试。',
-      'CODE_UNAVAILABLE' => '验证码暂不可用或已过期，请联系管理员重新发送。',
-      'REGISTRATION_EXPIRED' => '注册申请已过期，请重新申请。',
-      'REGISTRATION_NOT_FOUND' => '无法找到申请，请核对申请凭据。',
-      'STATE_CONFLICT' => '申请状态已变化，请刷新后重试。',
-      'SMS_UNAVAILABLE' => '当前服务暂未开通短信注册，请使用邮箱。',
+      'PENDING_REVIEW' => '账号已注册，请等待管理员审核。',
+      'REGISTRATION_REJECTED' => '审核未通过，请联系管理员。',
       'RATE_LIMITED' => '操作过于频繁，请稍后重试。',
       'FEATURE_FORBIDDEN' => '当前账号未开通此功能。',
       'QUOTA_EXHAUSTED' => '今日配额已用完。',
@@ -71,8 +65,6 @@ class AccountPage extends StatefulWidget {
 class _AccountPageState extends State<AccountPage> {
   final _contact = TextEditingController();
   final _password = TextEditingController();
-  final _code = TextEditingController();
-  final _resume = TextEditingController();
   RegistrationChannel get _channel => _contact.text.contains('@')
       ? RegistrationChannel.email
       : RegistrationChannel.sms;
@@ -81,23 +73,25 @@ class _AccountPageState extends State<AccountPage> {
     return RegExp(r'^1\d{10}$').hasMatch(value) ? '+86$value' : value;
   }
 
-  RegistrationTicket? _ticket;
-  RegistrationStatus? _status;
-  Timer? _poll;
   bool _registering = false;
-  bool _restoring = false;
   bool _busy = false;
-  bool _polling = false;
-  bool _ready = false;
   String? _message;
 
   @override
+  void initState() {
+    super.initState();
+    unawaited(
+      checkForUpdatesOnStartup(
+        context,
+        canRestart: () => !_busy && !_registering,
+      ),
+    );
+  }
+
+  @override
   void dispose() {
-    _poll?.cancel();
     _contact.dispose();
     _password.dispose();
-    _code.dispose();
-    _resume.dispose();
     super.dispose();
   }
 
@@ -117,121 +111,27 @@ class _AccountPageState extends State<AccountPage> {
   }
 
   void _switchMode(bool registering) {
-    _poll?.cancel();
     _password.clear();
-    _code.clear();
-    _resume.clear();
     setState(() {
       _registering = registering;
-      _restoring = false;
-      _ticket = null;
-      _status = null;
-      _ready = false;
       _message = null;
     });
   }
 
-  Future<void> _track(RegistrationTicket ticket) async {
-    final status = await widget.client.registration(ticket);
-    if (!mounted) return;
-    _ticket = ticket;
-    _status = status;
-    _schedulePolling();
-  }
-
-  void _schedulePolling() {
-    _poll?.cancel();
-    _poll = Timer.periodic(
-      const Duration(seconds: 5),
-      (_) => unawaited(_pollStatus()),
-    );
-  }
-
-  Future<void> _pollStatus() async {
-    final ticket = _ticket;
-    if (ticket == null ||
-        _busy ||
-        _polling ||
-        _status?.state == 'REJECTED' ||
-        _status?.state == 'ACTIVATED') {
-      return;
-    }
-    _polling = true;
-    try {
-      final status = await widget.client.registration(ticket);
-      if (mounted && !_busy && identical(_ticket, ticket)) {
-        setState(() => _status = status);
-      }
-    } catch (_) {
-      // Manual refresh reports errors without interrupting form input.
-    } finally {
-      _polling = false;
-    }
-  }
-
-  Future<void> _refresh() async {
-    final status = await widget.client.registration(_ticket!);
-    if (mounted) _status = status;
-  }
-
   Future<void> _submit() => _run(() async {
     final contact = _identifier;
-    if (contact.isEmpty || (!_registering && _password.text.isEmpty)) {
+    if (contact.isEmpty || _password.text.isEmpty) {
       _message = '请填写账号信息。';
       return;
     }
     if (_registering) {
-      final ticket = await widget.client.register(_channel, contact);
+      await widget.client.register(_channel, contact, _password.text);
       if (!mounted) return;
-      _ticket = ticket;
-      _schedulePolling();
-      await _refresh();
+      _switchMode(false);
+      _message = '注册成功，请等待管理员审核。';
     } else {
       await widget.onLogin(_channel, contact, _password.text);
     }
-  });
-
-  Future<void> _restore() => _run(() async {
-    try {
-      final data =
-          jsonDecode(utf8.decode(base64Url.decode(_resume.text.trim())))
-              as Json;
-      final ticket = RegistrationTicket.fromJson(data);
-      await _track(ticket);
-      if (mounted) {
-        _resume.clear();
-        _restoring = false;
-      }
-    } on FormatException {
-      _message = '申请凭据格式有误。';
-    } on TypeError {
-      _message = '申请凭据格式有误。';
-    }
-  });
-
-  Future<void> _copyTicket() => _run(() async {
-    final ticket = _ticket!;
-    await Clipboard.setData(
-      ClipboardData(
-        text: base64Url.encode(
-          utf8.encode(
-            jsonEncode({'id': ticket.id, 'registrationToken': ticket.token}),
-          ),
-        ),
-      ),
-    );
-    if (mounted) _message = '已复制申请凭据，请妥善保管。';
-  });
-
-  Future<void> _activate() => _run(() async {
-    if (!RegExp(r'^\d{6}$').hasMatch(_code.text.trim())) {
-      _message = '请输入六位验证码。';
-      return;
-    }
-    await widget.client.activate(_ticket!, _code.text.trim(), _password.text);
-    if (!mounted) return;
-    _switchMode(false);
-    _message = '账号已激活，请登录。';
   });
 
   InputDecoration _decoration(String hint) => InputDecoration(hintText: hint);
@@ -260,16 +160,6 @@ class _AccountPageState extends State<AccountPage> {
                       ? const DragToMoveArea(child: SizedBox.expand())
                       : const SizedBox.expand(),
                 ),
-                if (AppUpdates.isSupported)
-                  IconButton(
-                    tooltip: '检查更新',
-                    onPressed: () => showAppUpdateDialog(context),
-                    icon: const Icon(
-                      Icons.system_update_alt,
-                      size: 20,
-                      color: RhythmColors.muted,
-                    ),
-                  ),
                 if (widget.customWindowFrame)
                   IconButton(
                     tooltip: '关闭',
@@ -309,85 +199,57 @@ class _AccountPageState extends State<AccountPage> {
                           onPressed: _busy ? null : widget.onRetrySession,
                           child: const Text('重试恢复登录'),
                         ),
-                      if (_ticket != null)
-                        ..._application().expand(
-                          (child) => [child, const SizedBox(height: 12)],
-                        )
-                      else if (_restoring) ...[
-                        TextField(
-                          controller: _resume,
-                          enabled: !_busy,
-                          obscureText: true,
-                          decoration: _decoration('申请凭据'),
-                        ),
-                        const SizedBox(height: 16),
-                        FilledButton(
-                          onPressed: _busy ? null : _restore,
-                          child: const Text('查询申请'),
-                        ),
-                      ] else ...[
-                        TextField(
-                          controller: _contact,
-                          enabled: !_busy,
-                          key: const Key('account-contact'),
-                          autofocus: true,
-                          keyboardType: TextInputType.emailAddress,
-                          decoration: _decoration('手机号/邮箱'),
-                          onChanged: (_) => setState(() {}),
-                          textInputAction: TextInputAction.next,
+                      TextField(
+                        controller: _contact,
+                        enabled: !_busy,
+                        key: const Key('account-contact'),
+                        autofocus: true,
+                        keyboardType: TextInputType.emailAddress,
+                        decoration: _decoration('手机号/邮箱'),
+                        onChanged: (_) => setState(() {}),
+                        textInputAction: TextInputAction.next,
+                      ),
+                      const SizedBox(height: 15),
+                      _passwordField(
+                        '密码',
+                        onSubmitted: (_) {
+                          _submit();
+                        },
+                      ),
+                      const SizedBox(height: 15),
+                      if (_registering) ...[
+                        const Text(
+                          '密码至少 12 个字符。管理员审核通过后即可登录。',
+                          style: TextStyle(
+                            color: RhythmColors.muted,
+                            fontSize: 13,
+                            height: 1.6,
+                          ),
                         ),
                         const SizedBox(height: 15),
-                        _passwordField(
-                          '密码',
-                          onSubmitted: (_) {
-                            if (!_registering) _submit();
-                          },
-                        ),
-                        const SizedBox(height: 15),
-                        if (_registering) ...[
-                          const Text(
-                            '注册需管理员审核，审核通过后发送验证码。',
-                            style: TextStyle(
-                              color: RhythmColors.muted,
-                              fontSize: 13,
-                              height: 1.6,
-                            ),
-                          ),
-                          const SizedBox(height: 15),
-                        ],
-                        FilledButton(
-                          key: const Key('account-submit'),
-                          onPressed:
-                              _busy ||
-                                  _contact.text.trim().isEmpty ||
-                                  _password.text.isEmpty
-                              ? null
-                              : _submit,
-                          child: Text(_registering ? '注册' : '登录'),
-                        ),
-                        if (!_registering)
-                          TextButton(
-                            onPressed: _busy
-                                ? null
-                                : () => setState(() {
-                                    _message = '请联系管理员协助重置密码。';
-                                  }),
-                            style: TextButton.styleFrom(
-                              foregroundColor: RhythmColors.muted,
-                            ),
-                            child: const Text('忘记密码'),
-                          )
-                        else
-                          TextButton(
-                            onPressed: _busy
-                                ? null
-                                : () => setState(() {
-                                    _restoring = true;
-                                    _message = null;
-                                  }),
-                            child: const Text('恢复已有申请'),
-                          ),
                       ],
+                      FilledButton(
+                        key: const Key('account-submit'),
+                        onPressed:
+                            _busy ||
+                                _contact.text.trim().isEmpty ||
+                                _password.text.isEmpty
+                            ? null
+                            : _submit,
+                        child: Text(_registering ? '注册' : '登录'),
+                      ),
+                      if (!_registering)
+                        TextButton(
+                          onPressed: _busy
+                              ? null
+                              : () => setState(() {
+                                  _message = '请联系管理员协助重置密码。';
+                                }),
+                          style: TextButton.styleFrom(
+                            foregroundColor: RhythmColors.muted,
+                          ),
+                          child: const Text('忘记密码'),
+                        ),
                       if (_busy) const LinearProgressIndicator(),
                       if (_message != null) ...[
                         const SizedBox(height: 12),
@@ -439,53 +301,4 @@ class _AccountPageState extends State<AccountPage> {
         onChanged: (_) => setState(() {}),
         onSubmitted: onSubmitted,
       );
-
-  List<Widget> _application() {
-    final status = _status;
-    final approved = status?.state == 'APPROVED';
-    final canActivate = status?.canActivate ?? false;
-    return [
-      Text(switch (status?.state) {
-        'PENDING_REVIEW' => '申请已提交，等待管理员审核。',
-        'REJECTED' => '申请未通过审核，请联系管理员。',
-        'ACTIVATED' => '账号已激活，可以返回登录。',
-        'APPROVED' when canActivate => '验证码已由管理员发送，请输入收到的验证码。',
-        'APPROVED' when _ready => '已标记准备接收，请联系管理员手动发送验证码。',
-        'APPROVED' => '申请已通过，请标记准备接收，再联系管理员发送验证码。',
-        _ => '正在查询申请状态。',
-      }),
-      if (approved && !canActivate)
-        FilledButton(
-          onPressed: _busy
-              ? null
-              : () => _run(() async {
-                  await widget.client.ready(_ticket!);
-                  if (mounted) _ready = true;
-                }),
-          child: const Text('我已准备接收'),
-        ),
-      if (canActivate) ...[
-        TextField(
-          controller: _code,
-          enabled: !_busy,
-          key: const Key('registration-code'),
-          keyboardType: TextInputType.number,
-          decoration: _decoration('手机/邮箱验证码'),
-        ),
-        _passwordField('设置密码'),
-        FilledButton(
-          onPressed: _busy ? null : _activate,
-          child: const Text('激活账号'),
-        ),
-      ],
-      OutlinedButton(
-        onPressed: _busy ? null : () => _run(_refresh),
-        child: const Text('刷新申请状态'),
-      ),
-      TextButton(
-        onPressed: _busy ? null : _copyTicket,
-        child: const Text('复制申请凭据'),
-      ),
-    ];
-  }
 }

@@ -13,7 +13,7 @@ MAX_BYTES = 8 * 1024 * 1024
 FORMAT = r"(musicxml|xml|mxl|gp|gpx|gp3|gp4|gp5)"
 PARSE = re.compile(r"/parse/" + FORMAT)
 RENDER = re.compile(
-    r"/render/" + FORMAT + r"/([0-9]{1,4})/(standard|tablature|combined)/(preview|playback|practice)"
+    r"/render/" + FORMAT + r"/([0-9]{1,4})/(standard|tablature|combined)/(preview|playback|practice|practice-preview)"
 )
 MAX_RENDER_BYTES = 32 * 1024 * 1024
 REQUESTS = BoundedSemaphore(1)
@@ -76,7 +76,8 @@ class ParseRequest(BaseHTTPRequestHandler):
                             return
                         target.write(chunk)
                         size -= len(chunk)
-                status, body = run_score_tool(score, directory, render.groups()[1:] if render else ())
+                render_args = render.groups()[1:] if render else ()
+                status, body = run_score_tool(score, directory, render_args)
                 self.reply(status, body)
         except TimeoutError:
             self.reply(408)

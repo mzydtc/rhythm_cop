@@ -28,13 +28,13 @@ final class ScoreRenderTrack {
 
 final class ScoreRenderPage {
   const ScoreRenderPage({
-    required this.bytes,
+    required this.svg,
     required this.width,
     required this.height,
     this.systems = const [],
   });
 
-  final Uint8List bytes;
+  final String svg;
   final double width;
   final double height;
   final List<ScoreRenderSystem> systems;
@@ -387,13 +387,19 @@ final class AlphaTabScoreRenderer implements ScoreRenderer {
   }
 
   static ScoreRenderPage _readPage(Object? value) {
-    if (value case {
-      'width': final num width,
-      'height': final num height,
-      'png': final String png,
-    } when width.isFinite && height.isFinite && width > 0 && height > 0) {
+    if (value
+        case {
+          'width': final num width,
+          'height': final num height,
+          'svg': final String svg,
+        }
+        when width.isFinite &&
+            height.isFinite &&
+            width > 0 &&
+            height > 0 &&
+            svg.isNotEmpty) {
       return ScoreRenderPage(
-        bytes: base64Decode(png),
+        svg: svg,
         width: width.toDouble(),
         height: height.toDouble(),
         systems: _readSystems((value as Map)['systems'], height),

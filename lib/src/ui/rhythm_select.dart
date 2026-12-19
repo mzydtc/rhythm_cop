@@ -10,12 +10,16 @@ class RhythmSelect<T extends Object> extends StatefulWidget {
     required this.options,
     required this.label,
     required this.onChanged,
+    this.wheelEnabled = true,
+    this.beforeOpen,
   });
 
   final T? value;
   final List<T> options;
   final String Function(T) label;
   final ValueChanged<T>? onChanged;
+  final bool wheelEnabled;
+  final Future<void> Function()? beforeOpen;
 
   @override
   State<RhythmSelect<T>> createState() => _RhythmSelectState<T>();
@@ -46,7 +50,19 @@ class _RhythmSelectState<T extends Object> extends State<RhythmSelect<T>> {
     super.dispose();
   }
 
-  bool get _enabled => widget.onChanged != null && widget.options.isNotEmpty;
+  bool get _enabled =>
+      widget.onChanged != null &&
+      (widget.options.isNotEmpty || widget.beforeOpen != null);
+
+  Future<void> _refreshAndOpen() async {
+    if (_popover.isOpen) {
+      _popover.hide();
+      return;
+    }
+    await widget.beforeOpen!();
+    await WidgetsBinding.instance.endOfFrame;
+    if (mounted && widget.options.isNotEmpty) _popover.show();
+  }
 
   void _scroll(PointerSignalEvent event) {
     if (!_enabled ||
@@ -72,8 +88,9 @@ class _RhythmSelectState<T extends Object> extends State<RhythmSelect<T>> {
   @override
   Widget build(BuildContext context) => Listener(
     behavior: HitTestBehavior.translucent,
-    onPointerSignal: _scroll,
+    onPointerSignal: widget.wheelEnabled ? _scroll : null,
     child: ShadSelect<T>(
+      onPressed: widget.beforeOpen == null ? null : _refreshAndOpen,
       controller: _selection,
       popoverController: _popover,
       enabled: _enabled,

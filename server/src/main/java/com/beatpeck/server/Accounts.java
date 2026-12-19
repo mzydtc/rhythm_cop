@@ -10,18 +10,11 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.UUID;
-import javax.crypto.Mac;
-import javax.crypto.spec.SecretKeySpec;
-import org.springframework.beans.factory.ObjectProvider;
-import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.HttpStatus;
 import org.springframework.jdbc.core.simple.JdbcClient;
-import org.springframework.mail.SimpleMailMessage;
-import org.springframework.mail.javamail.JavaMailSender;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
-import org.springframework.transaction.support.TransactionTemplate;
 import org.springframework.web.server.ResponseStatusException;
 
 @Service
@@ -29,30 +22,14 @@ class Accounts {
     private static final SecureRandom RANDOM = new SecureRandom();
     static final List<String> CAPABILITIES = List.of("history.sync", "statistics.advanced", "score.parse");
     private final JdbcClient db;
-    private final TransactionTemplate transactions;
     private final PasswordEncoder passwords;
-    private final ObjectProvider<JavaMailSender> mail;
-    private final boolean simulated;
-    private final String sender;
-    private final String codeSecret;
 
-    Accounts(JdbcClient db, TransactionTemplate transactions, PasswordEncoder passwords,
-             ObjectProvider<JavaMailSender> mail,
-             @Value("${rhythm.simulated-delivery}") boolean simulated,
-             @Value("${RHYTHM_EMAIL_FROM:}") String sender,
-             @Value("${RHYTHM_CODE_SECRET:${RHYTHM_ADMIN_PASSWORD}}") String codeSecret) {
+    Accounts(JdbcClient db, PasswordEncoder passwords) {
         this.db = db;
-        this.transactions = transactions;
         this.passwords = passwords;
-        this.mail = mail;
-        this.simulated = simulated;
-        this.sender = sender;
-        this.codeSecret = codeSecret;
     }
 
-    record Registration(String id, String channel, String contact, String state, String delivery,
-                        long codeExpires, long readyUntil, String ticketHash, String codeHash,
-                        long createdAt) {
+    record Registration(String id, String channel, String contact, String state, long createdAt) {
         public String displayContact() {
             int visible = Math.min(3, contact.length());
             return contact.substring(0, visible) + "***";
@@ -68,153 +45,56 @@ class Accounts {
     }
     record Workspace(String accountId, String accountStatus, int renewAfterSeconds,
                      int workspaceValidForSeconds, Map<String, Capability> capabilities) {}
-    record Delivery(String state, String testCode) {}
 
-    Map<String, String> register(String channel, String contact) {
+    @Transactional
+    public Map<String, String> register(String channel, String contact, String password) {
         contact = normalize(channel, contact);
-        if (!simulated && "SMS".equals(channel)) {
-            throw failure(HttpStatus.SERVICE_UNAVAILABLE, "SMS_UNAVAILABLE");
-        }
+        validatePassword(password);
+        // New registrations share their account ID. Legacy tickets had no password.
         String id = id();
-        String ticket = token();
+        int inserted = db.sql("""
+                INSERT INTO accounts(id,channel,contact,password_hash,enabled) VALUES (?,?,?,?,0)
+                ON CONFLICT (channel,contact) DO NOTHING
+                """).params(id, channel, contact, passwords.encode(password)).update();
+        if (inserted != 1) {
+            throw failure(HttpStatus.CONFLICT, "ACCOUNT_EXISTS");
+        }
         db.sql("""
                 INSERT INTO registrations(id,channel,contact,ticket_hash,state,delivery,created_at)
-                VALUES (?,?,?,?,'PENDING_REVIEW','NOT_SENT',?)
-                """).params(id, channel, contact, hash(ticket), now()).update();
-        return Map.of("id", id, "registrationToken", ticket, "state", "PENDING_REVIEW");
+                VALUES (?,?,?,'','PENDING_REVIEW','NONE',?)
+                """).params(id, channel, contact, now()).update();
+        return Map.of("id", id, "state", "PENDING_REVIEW");
     }
 
     List<Registration> registrations() {
-        return db.sql("SELECT * FROM registrations ORDER BY created_at DESC, id LIMIT 100")
-                .query(Registration.class).list();
-    }
-
-    Registration registration(String id) {
-        return db.sql("SELECT * FROM registrations WHERE id=?").param(id).query(Registration.class)
-                .optional().orElseThrow(() -> failure(HttpStatus.NOT_FOUND, "REGISTRATION_NOT_FOUND"));
-    }
-
-    Registration registration(String id, String ticket) {
-        Registration row = registration(id);
-        if (!matches(row.ticketHash(), hash(ticket))) {
-            throw failure(HttpStatus.NOT_FOUND, "REGISTRATION_NOT_FOUND");
-        }
-        if (row.createdAt() + 7 * 86400 < now()) {
-            throw failure(HttpStatus.GONE, "REGISTRATION_EXPIRED");
-        }
-        return row;
-    }
-
-    void ready(String id, String ticket) {
-        registration(id, ticket);
-        changed(db.sql("UPDATE registrations SET ready_until=? WHERE id=? AND state='APPROVED'")
-                .params(now() + 600, id).update());
+        return db.sql("""
+                SELECT id,channel,contact,state,created_at FROM registrations r
+                WHERE state='ACTIVATED' OR EXISTS (SELECT 1 FROM accounts a WHERE a.id=r.id)
+                ORDER BY CASE WHEN state='PENDING_REVIEW' THEN 0 ELSE 1 END, created_at DESC, id LIMIT 100
+                """).query(Registration.class).list();
     }
 
     @Transactional
     public void review(String id, boolean approve, String reason, String actor) {
-        if (reason == null || reason.length() > 500) {
+        if (reason != null && reason.length() > 500) {
             throw failure(HttpStatus.BAD_REQUEST, "INVALID_REVIEW_REASON");
         }
         changed(db.sql("""
                 UPDATE registrations SET state=?,review_reason=?
-                WHERE id=? AND state='PENDING_REVIEW' AND created_at>=?
-                """).params(approve ? "APPROVED" : "REJECTED", reason, id, now() - 7 * 86400).update());
+                WHERE id=? AND (state='PENDING_REVIEW' OR (state='REJECTED' AND ?=1))
+                """).params(approve ? "APPROVED" : "REJECTED", reason == null ? "" : reason,
+                        id, approve ? 1 : 0).update());
+        changed(db.sql("UPDATE accounts SET enabled=? WHERE id=? AND enabled=0")
+                .params(approve ? 1 : 0, id).update());
         audit(actor, approve ? "APPROVE" : "REJECT", id);
     }
 
-    Delivery send(String id, String operation, String actor) {
-        Registration row = registration(id);
-        JavaMailSender provider = simulated ? null : mail.getIfAvailable();
-        if (!simulated && (!"EMAIL".equals(row.channel()) || provider == null || sender.isBlank())) {
-            throw failure(HttpStatus.SERVICE_UNAVAILABLE, "DELIVERY_UNCONFIGURED");
-        }
-        String code = String.format(Locale.ROOT, "%06d", RANDOM.nextInt(1000000));
-        long started = now();
-        Boolean reserved = transactions.execute(status -> {
-            int inserted = db.sql("""
-                    INSERT INTO send_operations(operation_id,registration_id,state)
-                    VALUES (?,?,'SENDING') ON CONFLICT (operation_id) DO NOTHING
-                    """).params(operation, id).update();
-            if (inserted == 0) {
-                return false;
-            }
-            int updated = db.sql("""
-                    UPDATE registrations SET delivery='SENDING',delivery_operation=?,code_hash=?,
-                        code_expires=?,last_send=?,attempts=0
-                    WHERE id=? AND state='APPROVED' AND created_at>=?
-                      AND (delivery_operation IS NULL OR delivery_operation<>?)
-                      AND (delivery NOT IN ('SENDING','UNKNOWN') OR code_expires<=?)
-                      AND last_send<=?
-                    """).params(operation, codeHash(id, code), started + 300, started, id,
-                            started - 7 * 86400, operation, started, started - 60).update();
-            if (updated == 1) {
-                audit(actor, "SEND_CODE", id);
-            } else {
-                status.setRollbackOnly();
-            }
-            return updated == 1;
-        });
-        if (!Boolean.TRUE.equals(reserved)) {
-            String previous = db.sql("SELECT state FROM send_operations WHERE operation_id=? AND registration_id=?")
-                    .params(operation, id).query(String.class).optional().orElseGet(() -> registration(id).delivery());
-            return new Delivery(previous, null);
-        }
-        String state = "SENT";
-        try {
-            if (provider != null) {
-                SimpleMailMessage message = new SimpleMailMessage();
-                message.setFrom(sender);
-                message.setTo(row.contact());
-                message.setSubject("BeatPeck registration code");
-                message.setText("Your verification code is " + code + ". It expires in 5 minutes.");
-                provider.send(message);
-            }
-        } catch (RuntimeException error) {
-            state = "UNKNOWN";
-        }
-        String deliveryState = state;
-        transactions.executeWithoutResult(status -> {
-            db.sql("UPDATE registrations SET delivery=? WHERE id=? AND delivery_operation=?")
-                    .params(deliveryState, id, operation).update();
-            db.sql("UPDATE send_operations SET state=? WHERE operation_id=?")
-                    .params(deliveryState, operation).update();
-        });
-        return new Delivery(deliveryState, simulated ? code : null);
-    }
-
-    @Transactional(noRollbackFor = ResponseStatusException.class)
-    public void activate(String id, String ticket, String code, String password) {
-        validatePassword(password);
-        if (code == null || !code.matches("[0-9]{6}")) {
-            throw failure(HttpStatus.BAD_REQUEST, "INVALID_CODE");
-        }
-        int attempt = db.sql("""
-                UPDATE registrations SET attempts=attempts+1 WHERE id=? AND ticket_hash=?
-                AND state='APPROVED' AND delivery IN ('SENT','UNKNOWN') AND code_expires>?
-                AND attempts<5 AND created_at>=?
-                """).params(id, hash(ticket), now(), now() - 7 * 86400).update();
-        if (attempt != 1) {
-            Registration row = registration(id, ticket);
-            if ("ACTIVATED".equals(row.state())) {
-                return;
-            }
-            throw failure(HttpStatus.CONFLICT, "CODE_UNAVAILABLE");
-        }
-        Registration row = registration(id, ticket);
-        if (!matches(row.codeHash(), codeHash(id, code))) {
-            throw failure(HttpStatus.UNPROCESSABLE_ENTITY, "INVALID_CODE");
-        }
-        int inserted = db.sql("""
-                INSERT INTO accounts(id,channel,contact,password_hash) VALUES (?,?,?,?)
-                ON CONFLICT (channel,contact) DO NOTHING
-                """).params(id(), row.channel(), row.contact(), passwords.encode(password)).update();
-        changed(inserted);
-        db.sql("UPDATE registrations SET state='ACTIVATED',code_hash=NULL WHERE id=?").param(id).update();
-    }
-
     List<User> users() {
-        return db.sql("SELECT * FROM accounts ORDER BY contact LIMIT 100").query(User.class).list();
+        return db.sql("""
+                SELECT * FROM accounts a WHERE NOT EXISTS (
+                    SELECT 1 FROM registrations r WHERE r.id=a.id AND r.state IN ('PENDING_REVIEW','REJECTED')
+                ) ORDER BY contact LIMIT 100
+                """).query(User.class).list();
     }
 
     List<Map<String, Object>> auditLog() {
@@ -224,7 +104,11 @@ class Accounts {
 
     @Transactional
     public void accountStatus(String id, boolean enabled, String actor) {
-        changed(db.sql("UPDATE accounts SET enabled=? WHERE id=?").params(enabled ? 1 : 0, id).update());
+        changed(db.sql("""
+                UPDATE accounts SET enabled=? WHERE id=? AND NOT EXISTS (
+                    SELECT 1 FROM registrations r WHERE r.id=accounts.id AND r.state IN ('PENDING_REVIEW','REJECTED')
+                )
+                """).params(enabled ? 1 : 0, id).update());
         if (!enabled) {
             db.sql("DELETE FROM device_sessions WHERE account_id=?").param(id).update();
         }
@@ -254,7 +138,13 @@ class Accounts {
             throw failure(HttpStatus.UNAUTHORIZED, "INVALID_CREDENTIALS");
         }
         if (!user.enabled()) {
-            throw failure(HttpStatus.FORBIDDEN, "ACCOUNT_DISABLED");
+            String state = db.sql("SELECT state FROM registrations WHERE id=?")
+                    .param(user.id()).query(String.class).optional().orElse("");
+            throw failure(HttpStatus.FORBIDDEN, switch (state) {
+                case "PENDING_REVIEW" -> "PENDING_REVIEW";
+                case "REJECTED" -> "REGISTRATION_REJECTED";
+                default -> "ACCOUNT_DISABLED";
+            });
         }
         String access = token();
         String refresh = token();
@@ -439,21 +329,6 @@ class Accounts {
         } catch (java.security.GeneralSecurityException error) {
             throw new IllegalStateException(error);
         }
-    }
-
-    private String codeHash(String id, String code) {
-        try {
-            Mac mac = Mac.getInstance("HmacSHA256");
-            mac.init(new SecretKeySpec(codeSecret.getBytes(StandardCharsets.UTF_8), "HmacSHA256"));
-            return HexFormat.of().formatHex(mac.doFinal((id + ":" + code).getBytes(StandardCharsets.UTF_8)));
-        } catch (java.security.GeneralSecurityException error) {
-            throw new IllegalStateException(error);
-        }
-    }
-
-    private static boolean matches(String a, String b) {
-        return a != null && MessageDigest.isEqual(a.getBytes(StandardCharsets.US_ASCII),
-                b.getBytes(StandardCharsets.US_ASCII));
     }
 
     private static void changed(int count) {

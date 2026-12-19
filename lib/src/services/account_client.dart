@@ -82,30 +82,6 @@ class AccountTokens {
   final WorkspaceAccess workspace;
 }
 
-class RegistrationTicket {
-  RegistrationTicket.fromJson(Json json)
-    : id = json['id'] as String,
-      token = json['registrationToken'] as String;
-
-  final String id, token;
-  String get path => '/v1/registrations/${Uri.encodeComponent(id)}';
-}
-
-class RegistrationStatus {
-  RegistrationStatus.fromJson(Json json)
-    : state = json['state'] as String,
-      delivery = json['delivery'] as String,
-      codeExpiresAt = json['codeExpiresAt'] as int;
-
-  final String state, delivery;
-  final int codeExpiresAt;
-
-  bool get canActivate =>
-      state == 'APPROVED' &&
-      (delivery == 'SENT' || delivery == 'UNKNOWN') &&
-      codeExpiresAt * 1000 > DateTime.now().millisecondsSinceEpoch;
-}
-
 class AccountClient {
   const AccountClient({
     this.baseUrl = const String.fromEnvironment(
@@ -116,37 +92,43 @@ class AccountClient {
 
   final String baseUrl;
 
-  Future<RegistrationTicket> register(
+  Uri endpoint(String path, {Map<String, String>? query}) {
+    final base = Uri.parse(baseUrl);
+    final loopback = const {
+      '127.0.0.1',
+      'localhost',
+      '::1',
+    }.contains(base.host);
+    if (!base.hasAuthority ||
+        base.host.isEmpty ||
+        base.userInfo.isNotEmpty ||
+        base.hasQuery ||
+        base.hasFragment ||
+        !(base.scheme == 'https' || base.scheme == 'http' && loopback)) {
+      throw const AccountApiException(0, 'INVALID_API_URL');
+    }
+    return base.replace(
+      path: '${base.path.replaceFirst(RegExp(r'/+$'), '')}$path',
+      queryParameters: query,
+    );
+  }
+
+  Future<void> register(
     RegistrationChannel channel,
     String contact,
-  ) async => RegistrationTicket.fromJson(
+    String password,
+  ) async {
     await _request(
       'POST',
       '/v1/registrations',
       202,
-      body: {'channel': channel.value, 'contact': contact},
-    ),
-  );
-
-  Future<RegistrationStatus> registration(RegistrationTicket ticket) async =>
-      RegistrationStatus.fromJson(
-        await _request('GET', ticket.path, 200, bearer: ticket.token),
-      );
-
-  Future<void> ready(RegistrationTicket ticket) =>
-      _request('POST', '${ticket.path}/ready', 204, bearer: ticket.token);
-
-  Future<void> activate(
-    RegistrationTicket ticket,
-    String code,
-    String password,
-  ) => _request(
-    'POST',
-    '${ticket.path}/activate',
-    204,
-    bearer: ticket.token,
-    body: {'code': code, 'password': password},
-  );
+      body: {
+        'channel': channel.value,
+        'contact': contact,
+        'password': password,
+      },
+    );
+  }
 
   Future<AccountTokens> login(
     RegistrationChannel channel,
@@ -320,24 +302,7 @@ class AccountClient {
     Map<String, String>? query,
     Map<String, String> headers = const {},
   }) async {
-    final base = Uri.parse(baseUrl);
-    final loopback = const {
-      '127.0.0.1',
-      'localhost',
-      '::1',
-    }.contains(base.host);
-    if (!base.hasAuthority ||
-        base.host.isEmpty ||
-        base.userInfo.isNotEmpty ||
-        base.hasQuery ||
-        base.hasFragment ||
-        !(base.scheme == 'https' || base.scheme == 'http' && loopback)) {
-      throw const AccountApiException(0, 'INVALID_API_URL');
-    }
-    final uri = base.replace(
-      path: '${base.path.replaceFirst(RegExp(r'/+$'), '')}$path',
-      queryParameters: query,
-    );
+    final uri = endpoint(path, query: query);
     final client = HttpClient();
     try {
       return await (() async {

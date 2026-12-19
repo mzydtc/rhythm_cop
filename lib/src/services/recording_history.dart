@@ -34,7 +34,7 @@ class RecordingEntry {
   String get id =>
       directory.uri.pathSegments.where((part) => part.isNotEmpty).last;
   File _audioFile(RecordingFormat format) =>
-      File.fromUri(directory.uri.resolve(format.fileName));
+      File.fromUri(directory.uri.resolve(format.namedRecording(recordedAt)));
 
   File get audio {
     final preferred = _audioFile(_format);
@@ -43,6 +43,10 @@ class RecordingEntry {
       if (format == _format) continue;
       final cached = _audioFile(format);
       if (cached.existsSync()) return cached;
+    }
+    for (final format in RecordingFormat.values) {
+      final legacy = File.fromUri(directory.uri.resolve(format.fileName));
+      if (legacy.existsSync()) return legacy;
     }
     return preferred;
   }
@@ -55,6 +59,7 @@ class RecordingHistory {
     LocalData? storage,
     String? bucket,
     RecordingTranscoder transcode = transcodeRecording,
+    this.canUpload,
   }) : _storage = (storage ?? LocalData.memory()).bucket(
          bucket ?? root.absolute.path,
        ),
@@ -66,12 +71,25 @@ class RecordingHistory {
   final CloudAssets assets;
   final LocalDataBucket _storage;
   final RecordingTranscoder _transcode;
+  final bool Function()? canUpload;
   final _downloads = <String, Future<void>>{};
   final _uploads = <String, Future<void>>{};
   final _remote = <String, CloudAsset>{};
 
-  Future<List<RecordingEntry>> list() async {
-    final remote = await assets.list('recording', 'all');
+  Future<List<RecordingEntry>> list({
+    bool includeCloud = true,
+    bool allowOffline = false,
+  }) async {
+    var remote = <CloudAsset>[];
+    var listedCloud = false;
+    if (includeCloud) {
+      try {
+        remote = await assets.list('recording', 'all');
+        listedCloud = true;
+      } on Exception {
+        if (!allowOffline) rethrow;
+      }
+    }
     _remote
       ..clear()
       ..addEntries(remote.map((entry) => MapEntry(entry.id, entry)));
@@ -127,7 +145,9 @@ class RecordingHistory {
         );
         if (_recoverAudio(entry)) {
           entries.add(entry);
-          if (!_remote.containsKey(entry.id)) {
+          if (listedCloud &&
+              (canUpload?.call() ?? true) &&
+              !_remote.containsKey(entry.id)) {
             try {
               await sync(entry);
             } on Exception {
@@ -161,19 +181,28 @@ class RecordingHistory {
 
   Future<void> _sync(RecordingEntry entry) async {
     if (_remote.containsKey(entry.id)) return;
-    final audio = entry.audio;
+    await _upload(entry, entry.audio, _storage.readAll('${entry.id}/'));
+  }
+
+  Future<void> _upload(
+    RecordingEntry entry,
+    File audio,
+    Map<String, List<int>> files, {
+    RecordingFormat? format,
+  }) async {
+    if (canUpload?.call() == false) return;
     final localFormat = RecordingFormat.fromPath(audio.path)!;
-    final cloudFormat = localFormat.cloudFormat;
-    final files = _storage.readAll('${entry.id}/');
+    final cloudFormat = (format ?? localFormat).cloudFormat;
     final summary = jsonEncode({
-      ..._read(entry.id, 'summary'),
+      ...(jsonDecode(utf8.decode(files['summary.json']!))
+          as Map<String, dynamic>),
       'audioFormat': cloudFormat.name,
     });
     Directory? staging;
     try {
       var uploadAudio = audio;
       if (cloudFormat != localFormat) {
-        staging = await entry.directory.createTemp('.sync-');
+        staging = await Directory.systemTemp.createTemp('beatpeck-sync-');
         uploadAudio = await _transcode(
           audio,
           File.fromUri(staging.uri.resolve(cloudFormat.fileName)),
@@ -185,6 +214,7 @@ class RecordingHistory {
       }
       files['summary.json'] = utf8.encode(summary);
       files[cloudFormat.fileName] = await uploadAudio.readAsBytes();
+      if (canUpload?.call() == false) return;
       _remote[entry.id] = await assets.upload(
         'recording',
         'all',
@@ -197,7 +227,12 @@ class RecordingHistory {
     }
   }
 
-  Future<void> ensureAudio(RecordingEntry entry) async {
+  Future<void> ensureAudio(
+    RecordingEntry entry, {
+    bool allowDownload = true,
+  }) async {
+    if (_recoverAudio(entry)) return;
+    if (!allowDownload) throw const FileSystemException('没有下载云端录音的权限。');
     final existing = _downloads[entry.id];
     if (existing != null) return existing;
     final pending = _downloadAudio(entry);
@@ -285,6 +320,7 @@ class RecordingHistory {
     required double practiceStartMs,
     required TimingStatistics statistics,
     RecordingFormat format = RecordingFormat.wav,
+    bool cloudOnly = false,
     RhythmScore? score,
     bool loopScore = false,
     PlaybackScoreSource? notation,
@@ -354,18 +390,26 @@ class RecordingHistory {
       practiceItemId: practiceItemId,
       practiceLabel: practiceLabel,
     );
+    final files = <String, List<int>>{
+      'summary.json': utf8.encode(jsonEncode(summary)),
+      'snapshot.json': utf8.encode(jsonEncode(snapshot)),
+      if (notation != null) 'score.${notation.extension}': notation.bytes,
+      if (notation?.engraving case final engraving?
+          when engraving.isNotEmpty &&
+              engraving.length <= maxScoreEngravingBytes)
+        _engravingFileName: engraving,
+    };
+    if (cloudOnly) {
+      await _upload(entry, audio, files, format: format);
+      if (!_remote.containsKey(entry.id)) {
+        throw const FileSystemException('录音同步已关闭。');
+      }
+      return entry;
+    }
     await _commit(
       entry,
       format,
-      {
-        'summary.json': utf8.encode(jsonEncode(summary)),
-        'snapshot.json': utf8.encode(jsonEncode(snapshot)),
-        if (notation != null) 'score.${notation.extension}': notation.bytes,
-        if (notation?.engraving case final engraving?
-            when engraving.isNotEmpty &&
-                engraving.length <= maxScoreEngravingBytes)
-          _engravingFileName: engraving,
-      },
+      files,
       (pending) => RecordingFormat.fromPath(audio.path) == format
           ? audio.copy(pending.path)
           : _transcode(audio, pending, format),

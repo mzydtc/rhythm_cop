@@ -12,6 +12,8 @@ enum RecordingFormat {
 
   bool get compressed => this != wav;
   String get fileName => 'recording.$extension';
+  String namedRecording(DateTime recordedAt) =>
+      'BeatPeck-${recordedAt.toUtc().toIso8601String().substring(0, 23).replaceFirst('T', '_').replaceAll(RegExp(r'[:.]'), '-')}Z.$extension';
   RecordingFormat get cloudFormat => compressed ? this : aac;
   String get uniformTypeIdentifier => switch (this) {
     wav => 'com.microsoft.waveform-audio',

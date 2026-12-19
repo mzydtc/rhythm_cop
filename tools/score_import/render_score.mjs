@@ -13,20 +13,66 @@ const maxEncodedBytes = 40 * 1024 * 1024;
 const maxPreparedBytes = 512 * 1024 * 1024;
 const modes = new Set(['standard', 'tablature', 'combined']);
 
-let skiaSetup;
+let musicGlyphs;
 
-function skia() {
-  skiaSetup ??= (async () => {
-    const backend = await import('@coderline/alphaskia');
-    const musicFont = await readFile(new URL(
-      './node_modules/@coderline/alphatab/dist/font/Bravura.otf',
-      import.meta.url,
-    ));
-    const fontData = musicFont.buffer.slice(musicFont.byteOffset, musicFont.byteOffset + musicFont.byteLength);
-    alphaTab.Environment.enableAlphaSkia(fontData, backend);
-    return backend;
-  })();
-  return skiaSetup;
+function loadMusicGlyphs() {
+  return musicGlyphs ??= readFile(new URL(
+    './node_modules/@coderline/alphatab/dist/font/Bravura.svg',
+    import.meta.url,
+  ), 'utf8').then(font => {
+    const units = Number(font.match(/units-per-em="(\d+)"/)?.[1]);
+    const defaultAdvance = Number(font.match(/<font\b[^>]*horiz-adv-x="(\d+)"/)?.[1]);
+    const glyphs = new Map();
+    for (const [tag, unicode] of font.matchAll(/<glyph\b[^>]*unicode="([^"]+)"[^>]*>/g)) {
+      const hex = /^&#x([\da-f]+);$/i.exec(unicode);
+      const code = hex ? parseInt(hex[1], 16) : unicode.codePointAt(0);
+      if (!hex && unicode.length !== 1) continue;
+      glyphs.set(code, {
+        advance: Number(tag.match(/\bhoriz-adv-x="([^"]+)"/)?.[1] ?? defaultAdvance),
+        path: tag.match(/\bd="([^"]*)"/)?.[1].replace(/\s+/g, ' '),
+      });
+    }
+    if (!units || !defaultAdvance || !glyphs.size) throw new Error('无法读取 Bravura 乐谱字形。');
+    return { units, glyphs };
+  });
+}
+
+function svgChunk(source, { units, glyphs }, fontSize, definitions) {
+  // alphaTab's SVG backend emits music glyphs as font-dependent private-use
+  // characters. Embed their outlines so the same page works in Flutter and browsers.
+  return source.slice(source.indexOf('>') + 1, -'</svg>'.length).replace(
+    /<g transform="(translate\([^"]+\))" class="at" ><text([^>]*)>([^<]*)<\/text><\/g>/g,
+    (_, transform, attributes, text) => {
+      const scale = fontSize * Number(attributes.match(/font-size: ([\d.e+-]+)%/)?.[1] ?? 100) / (100 * units);
+      const fill = attributes.match(/ fill="([^"]+)"/)?.[1] ?? '#000000';
+      const symbols = Array.from(text.matchAll(/&#(\d+);/g), ([, code]) => {
+        const glyph = glyphs.get(Number(code));
+        if (!glyph) throw new Error(`找不到乐谱字形 ${code}。`);
+        return { code, ...glyph };
+      });
+      let x = attributes.includes('text-anchor="middle"')
+        ? -symbols.reduce((width, glyph) => width + glyph.advance, 0) / 2
+        : 0;
+      const paths = [];
+      for (const { code, path, advance } of symbols) {
+        if (path) {
+          definitions.set(code, path);
+          paths.push(`<use href="#glyph-${code}" x="${x}"/>`);
+        }
+        x += advance;
+      }
+      return `<g transform="${transform} scale(${scale} ${-scale})" fill="${fill}">${paths.join('')}</g>`;
+    },
+  ).replace(
+    / style='stroke: none; font:(?:(bold) )?(?:(italic) )?([\d.]+)px ([\s\S]*?); (?:dominant-baseline: (\w+))?'/g,
+    (_, weight, style, size, family, baseline) => {
+      const fonts = family.replace(/["']/g, '').replace(/&/g, '&amp;').replace(/</g, '&lt;');
+      return ` font-size="${size}" font-family="${fonts}"` +
+        (weight ? ` font-weight="${weight}"` : '') +
+        (style ? ` font-style="${style}"` : '') +
+        (baseline ? ` dominant-baseline="${baseline}"` : '');
+    },
+  );
 }
 
 function hasTab(staff) {
@@ -87,26 +133,24 @@ function playbackAnchors(renderer, barPages, projection, trackIndex) {
   return anchors;
 }
 
-function renderPages(score, trackIndex, settings, backend, playback, projection) {
+function renderPages(score, trackIndex, settings, font, playback, projection) {
   const renderer = new alphaTab.rendering.ScoreRenderer(settings);
   renderer.width = pageWidth;
   const layouts = [];
   let width;
   let error;
-  let currentCanvas;
   let currentTop;
+  let currentSvg;
+  let currentGlyphs;
   renderer.error.on(failure => { error = failure; });
   renderer.partialLayoutFinished.on(layout => {
     if (layout.width > 0 && layout.height > 0) layouts.push(layout);
   });
   renderer.renderFinished.on(layout => { width = Math.ceil(layout.totalWidth); });
+  const fontSize = settings.display.resources.engravingSettings.musicFontSize;
   renderer.partialRenderFinished.on(chunk => {
-    const image = chunk.renderResult;
-    try {
-      currentCanvas.drawImage(image, chunk.x, chunk.y - currentTop, chunk.width, chunk.height);
-    } finally {
-      image[Symbol.dispose]();
-    }
+    const content = svgChunk(chunk.renderResult, font, fontSize, currentGlyphs);
+    currentSvg.push(`<g transform="translate(${chunk.x} ${chunk.y - currentTop})">${content}</g>`);
   });
 
   try {
@@ -130,30 +174,18 @@ function renderPages(score, trackIndex, settings, backend, playback, projection)
           barPages.set(bar, pageLocation);
         }
       }
-      const canvas = new backend.AlphaSkiaCanvas();
-      currentCanvas = canvas;
       currentTop = page.top;
-      try {
-        canvas.beginRender(width, height);
-        canvas.color = backend.AlphaSkiaCanvas.rgbaToColor(255, 255, 255, 255);
-        canvas.fillRect(0, 0, width, height);
-        for (const layout of page.layouts) renderer.renderResult(layout.id);
-        if (error) throw error;
-        const image = canvas.endRender();
-        try {
-          const encoded = image.toPng();
-          if (!encoded) throw new Error('无法编码谱面预览。');
-          const png = Buffer.from(encoded).toString('base64');
-          bytes += png.length;
-          if (bytes > maxEncodedBytes) throw new Error('谱面预览过大，请选择较短的谱例。');
-          return { width, height, png, systems };
-        } finally {
-          image[Symbol.dispose]();
-        }
-      } finally {
-        currentCanvas = undefined;
-        canvas[Symbol.dispose]();
-      }
+      currentSvg = [];
+      currentGlyphs = new Map();
+      for (const layout of page.layouts) renderer.renderResult(layout.id);
+      if (error) throw error;
+      const defs = Array.from(currentGlyphs, ([code, path]) =>
+        `<path id="glyph-${code}" d="${path}"/>`).join('');
+      const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}">` +
+        `<defs>${defs}</defs><rect width="${width}" height="${height}" fill="#ffffff"/>${currentSvg.join('')}</svg>`;
+      bytes += Buffer.byteLength(svg);
+      if (bytes > maxEncodedBytes) throw new Error('谱面预览过大，请选择较短的谱例。');
+      return { width, height, svg, systems };
     });
     let anchors;
     if (playback) {
@@ -215,7 +247,7 @@ async function renderTrack({ score, tracks, settings }, trackIndex, mode, playba
     staff.showNumbered = false;
   }
 
-  settings.core.engine = 'skia';
+  settings.core.engine = 'svg';
   if (usePracticeTempo) {
     settings.notation.elements.set(alphaTab.NotationElement.EffectTempo, false);
   } else {
@@ -223,8 +255,8 @@ async function renderTrack({ score, tracks, settings }, trackIndex, mode, playba
   }
   settings.core.enableLazyLoading = true;
   settings.display.scale = 1.6;
-  const backend = await skia();
-  const { pages, anchors } = renderPages(score, trackIndex, settings, backend, playback, projection);
+  const font = await loadMusicGlyphs();
+  const { pages, anchors } = renderPages(score, trackIndex, settings, font, playback, projection);
   return { title: score.title ?? '', tracks, pages, actualMode, anchors };
 }
 

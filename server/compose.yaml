@@ -1,0 +1,50 @@
+services:
+  api:
+    image: beatpeck-server:deployed
+    pull_policy: never
+    entrypoint: ["java", "-cp", "/app/release", "org.springframework.boot.loader.launch.JarLauncher"]
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:18083:8080"
+    environment:
+      SPRING_PROFILES_ACTIVE: production
+      SERVER_ADDRESS: "0.0.0.0"
+      SERVER_FORWARD_HEADERS_STRATEGY: native
+      JDBC_DATABASE_URL: jdbc:sqlite:/data/beatpeck.db
+      JDBC_DATABASE_USER: ""
+      JDBC_DATABASE_PASSWORD: ""
+      SPRING_DATASOURCE_DRIVER_CLASS_NAME: org.sqlite.JDBC
+      SPRING_DATASOURCE_HIKARI_CONNECTIONINITSQL: PRAGMA foreign_keys=ON
+      DATABASE_POOL_SIZE: "1"
+      RHYTHM_ADMIN_MFA_ENABLED: "${RHYTHM_ADMIN_MFA_ENABLED:-false}"
+      RHYTHM_EMAIL_FROM: "${RHYTHM_EMAIL_FROM:-}"
+      SPRING_MAIL_HOST: "${SPRING_MAIL_HOST:-}"
+      SPRING_MAIL_PORT: "${SPRING_MAIL_PORT:-587}"
+      SPRING_MAIL_USERNAME: "${SPRING_MAIL_USERNAME:-}"
+      SPRING_MAIL_PASSWORD: "${SPRING_MAIL_PASSWORD:-}"
+      SPRING_MAIL_PROPERTIES_MAIL_SMTP_AUTH: "true"
+      SPRING_MAIL_PROPERTIES_MAIL_SMTP_STARTTLS_ENABLE: "true"
+      SPRING_MAIL_PROPERTIES_MAIL_SMTP_STARTTLS_REQUIRED: "true"
+      SPRING_MAIL_PROPERTIES_MAIL_SMTP_SSL_CHECKSERVERIDENTITY: "true"
+      SPRING_SERVLET_MULTIPART_LOCATION: /uploads
+      RHYTHM_RELEASE_DIRECTORY: /uploads/releases
+      LOGGING_FILE_NAME: /logs/beatpeck.log
+      RHYTHM_ADMIN_PASSWORD: "${RHYTHM_ADMIN_PASSWORD:?Set RHYTHM_ADMIN_PASSWORD in .env}"
+      RHYTHM_MFA_KEY: "${RHYTHM_MFA_KEY:?Set RHYTHM_MFA_KEY in .env}"
+      RHYTHM_MFA_BOOTSTRAP_TOKEN: "${RHYTHM_MFA_BOOTSTRAP_TOKEN:-}"
+    volumes:
+      - /srv/beatpeck/data:/data
+      - /srv/beatpeck/uploads:/uploads
+      - /srv/beatpeck/logs:/logs
+      - type: bind
+        source: /srv/beatpeck/current
+        target: /app/release
+        read_only: true
+        bind:
+          create_host_path: false
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "--max-time", "2", "http://127.0.0.1:8080/healthz"]
+      interval: 10s
+      timeout: 3s
+      retries: 6
+      start_period: 30s

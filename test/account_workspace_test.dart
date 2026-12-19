@@ -1,5 +1,6 @@
 import 'dart:io';
 import 'support/fake_cloud.dart';
+import 'support/fake_audio_backend.dart';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
@@ -16,6 +17,17 @@ class _LocalAccountApi extends FakeCloudApi {
   _LocalAccountApi() {
     offline = true;
   }
+  (RegistrationChannel, String, String)? submitted;
+
+  @override
+  Future<void> register(
+    RegistrationChannel channel,
+    String contact,
+    String password,
+  ) async {
+    submitted = (channel, contact, password);
+  }
+
   String? revoked;
   int renewals = 0;
 
@@ -81,7 +93,11 @@ void main() {
     FlutterSecureStorage.setMockInitialValues({});
     const storage = FlutterSecureStorage();
     final api = _LocalAccountApi()..offline = false;
-    Widget app() => BeatPeckApp(accountClient: api, sessionStorage: storage);
+    Widget app() => BeatPeckApp(
+      audioBackend: FakeAudioBackend(),
+      accountClient: api,
+      sessionStorage: storage,
+    );
 
     await tester.pumpWidget(app());
     await tester.pumpAndSettle();
@@ -109,6 +125,7 @@ void main() {
 
     await tester.tap(find.byTooltip('用户信息'));
     await tester.pumpAndSettle();
+    expect(find.text('检查更新'), findsNothing);
     await tester.tap(find.text('退出登录'));
     await tester.pumpAndSettle();
     expect(await storage.readAll(), isEmpty);
@@ -123,6 +140,7 @@ void main() {
   ) async {
     await tester.binding.setSurfaceSize(AccountWindow.accountSize);
     addTearDown(() => tester.binding.setSurfaceSize(null));
+    final api = _LocalAccountApi();
     RegistrationChannel? channel;
     String? contact;
     await tester.pumpWidget(
@@ -132,7 +150,7 @@ void main() {
           child: child!,
         ),
         home: AccountPage(
-          client: const AccountClient(),
+          client: api,
           customWindowFrame: false,
           onLogin: (value, identifier, password) async {
             channel = value;
@@ -142,6 +160,8 @@ void main() {
       ),
     );
     expect(find.text('登录账号'), findsOneWidget);
+    expect(find.text('暂不登录'), findsNothing);
+    expect(find.byTooltip('检查更新'), findsNothing);
     expect(
       tester
           .widget<FilledButton>(find.byKey(const Key('account-submit')))
@@ -164,10 +184,27 @@ void main() {
     await tester.tap(find.text('注册'));
     await tester.pumpAndSettle();
     expect(find.text('注册账号'), findsOneWidget);
-    expect(find.text('恢复已有申请'), findsOneWidget);
+    expect(find.text('恢复已有申请'), findsNothing);
     expect(find.text('返回'), findsNothing);
     expect(find.text('登录').hitTestable(), findsOneWidget);
     expect(tester.getBottomRight(find.text('登录')).dy, lessThan(480));
+    await tester.enterText(
+      find.byKey(const Key('account-password')),
+      'test-password!',
+    );
+    await tester.pump();
+    await tester.tap(find.byKey(const Key('account-submit')));
+    await tester.pumpAndSettle();
+    expect(api.submitted, (
+      RegistrationChannel.sms,
+      '+8613894930303',
+      'test-password!',
+    ));
+    expect(find.text('注册成功，请等待管理员审核。'), findsOneWidget);
+    expect(find.textContaining('验证码'), findsNothing);
+    expect(find.text('登录账号'), findsOneWidget);
+    await tester.tap(find.text('注册'));
+    await tester.pumpAndSettle();
     await tester.tap(find.text('登录'));
     await tester.pumpAndSettle();
     expect(find.text('登录账号'), findsOneWidget);
@@ -178,7 +215,9 @@ void main() {
     tester,
   ) async {
     final api = _LocalAccountApi();
-    await tester.pumpWidget(BeatPeckApp(accountClient: api));
+    await tester.pumpWidget(
+      BeatPeckApp(audioBackend: FakeAudioBackend(), accountClient: api),
+    );
     expect(find.byType(HomePage), findsNothing);
     await tester.enterText(
       find.byKey(const Key('account-contact')),
@@ -206,7 +245,7 @@ void main() {
         (widget) => widget is IconButton && widget.tooltip == label,
       ),
     );
-    expect(action('历史').onPressed, isNull);
+    expect(action('历史').onPressed, isNotNull);
     expect(action('统计分析').onPressed, isNull);
 
     api.allowed = WorkspaceFeature.values.toSet();
@@ -222,9 +261,9 @@ void main() {
     await tester.pump(const Duration(seconds: 2));
     await tester.pump();
     expect(workspace().permissions, api.allowed);
-    expect(action('历史').onPressed, isNull);
+    expect(action('历史').onPressed, isNotNull);
     expect(action('统计分析').onPressed, isNotNull);
-    expect(find.byKey(const ValueKey('waveform-panel')), findsOneWidget);
+    expect(find.text('全部录音'), findsOneWidget);
 
     api.offline = true;
     await tester.pump(const Duration(seconds: 2));
@@ -256,6 +295,7 @@ void main() {
     expect(find.text('退出登录'), findsNothing);
     await tester.tap(find.byKey(const ValueKey('account-settings')));
     await tester.pumpAndSettle();
+    expect(find.text('检查更新'), findsNothing);
     await tester.tap(find.text('退出登录'));
     await tester.pump();
     expect(api.revoked, 'local-access');

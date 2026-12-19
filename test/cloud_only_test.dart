@@ -182,7 +182,10 @@ void main() {
     expect(files.containsKey('recording.wav'), isFalse);
     expect(jsonDecode(uploaded.summary!)['audioFormat'], 'aac');
     final remote = (await other.list()).single;
-    expect(remote.audio.path, endsWith('recording.m4a'));
+    expect(
+      remote.audio.path,
+      endsWith(RecordingFormat.aac.namedRecording(saved.recordedAt)),
+    );
     expect(await remote.audio.exists(), isFalse);
     await other.ensureAudio(remote);
     expect(await remote.audio.readAsBytes(), [5, 6]);
@@ -231,9 +234,58 @@ void main() {
       (e) => e.id == 'take-legacy',
     );
     await other.ensureAudio(entry);
-    expect(entry.audio.path, endsWith('recording.wav'));
+    expect(
+      entry.audio.path,
+      endsWith(RecordingFormat.wav.namedRecording(saved.recordedAt)),
+    );
     expect(await entry.audio.readAsBytes(), [3, 4]);
   });
+
+  test(
+    'local archives remain available while cloud upload is disabled',
+    () async {
+      var canUpload = false;
+      final history = RecordingHistory(
+        root,
+        assets: cloud.assets,
+        canUpload: () => canUpload,
+      );
+      final source = await File('${root.path}/source.m4a').writeAsBytes([1, 2]);
+      final entry = await history.save(
+        audio: source,
+        format: RecordingFormat.aac,
+        recordedAt: DateTime.utc(2026, 11, 18, 6, 30, 15, 42),
+        durationMs: 1000,
+        settings: _settings,
+        practiceStartMs: 0,
+        statistics: const TimingStatistics.empty(),
+      );
+      expect(
+        entry.audio.path,
+        endsWith('BeatPeck-2026-11-18_06-30-15-042Z.m4a'),
+      );
+      await history.sync(entry);
+      expect(await history.list(), hasLength(1));
+      expect(await cloud.assets.list('recording', 'all'), isEmpty);
+      api.offline = true;
+      expect(await history.list(allowOffline: true), hasLength(1));
+      api.offline = false;
+      canUpload = true;
+      final cloudOnly = await history.save(
+        audio: source,
+        format: RecordingFormat.aac,
+        cloudOnly: true,
+        recordedAt: DateTime.now(),
+        durationMs: 1000,
+        settings: _settings,
+        practiceStartMs: 0,
+        statistics: const TimingStatistics.empty(),
+      );
+      expect(await cloudOnly.directory.exists(), isFalse);
+      expect(await history.list(includeCloud: false), hasLength(1));
+      expect(await history.list(), hasLength(2));
+    },
+  );
 
   test(
     'cloud score errors do not invoke a local parser and failures are retryable',

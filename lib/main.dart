@@ -10,17 +10,24 @@ import 'package:window_manager/window_manager.dart';
 
 import 'src/app_brand.dart';
 import 'src/services/account_client.dart';
+import 'src/services/audio_backend.dart';
 import 'src/services/account_window.dart';
 import 'src/services/cloud_practice.dart';
 import 'src/services/cloud_score.dart';
 import 'src/services/cloud_library.dart';
 import 'src/services/local_data.dart';
+import 'src/services/windows_update.dart';
 import 'src/ui/account_page.dart';
 import 'src/ui/home_page.dart';
 import 'src/ui/rhythm_theme.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
+  if (Platform.isWindows) {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      unawaited(WindowsUpdate.instance.startupResult);
+    });
+  }
   var customWindowFrame = false;
   if (!kIsWeb && defaultTargetPlatform == TargetPlatform.windows) {
     try {
@@ -49,6 +56,7 @@ class BeatPeckApp extends StatefulWidget {
   const BeatPeckApp({
     super.key,
     this.customWindowFrame = false,
+    this.audioBackend,
     this.openStorage,
     this.sessionStorage,
     this.storageRoot,
@@ -56,6 +64,7 @@ class BeatPeckApp extends StatefulWidget {
   });
 
   final bool customWindowFrame;
+  final AudioBackend? audioBackend;
   final AccountClient accountClient;
   final FlutterSecureStorage? sessionStorage;
   final Future<LocalData> Function()? openStorage;
@@ -351,6 +360,7 @@ class _BeatPeckAppState extends State<BeatPeckApp> {
               customWindowFrame: widget.customWindowFrame,
             )
           : HomePage(
+              audioBackend: widget.audioBackend,
               storage: _storage,
               storageRoot: widget.storageRoot,
               customWindowFrame: widget.customWindowFrame,

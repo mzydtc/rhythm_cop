@@ -199,18 +199,18 @@ void main() {
 
     await tester.tap(find.byTooltip('设置'));
     await tester.pumpAndSettle();
-    await tester.tap(find.byKey(const ValueKey('detection-gate-settings')));
-    await tester.pumpAndSettle();
+    expect(find.text('声卡设置'), findsOneWidget);
+    expect(find.text('应用'), findsNothing);
+    expect(find.text('输出电平'), findsNothing);
+    expect(find.text('输出设备'), findsNothing);
     await tester.tap(find.text('启用检测门限'));
     await tester.pumpAndSettle();
+    expect(controller.detectionGateEnabled, isTrue);
     await tester.drag(
       find.byKey(const ValueKey('detection-gate-knob')),
       const Offset(0, -35),
     );
     await tester.pumpAndSettle();
-    await tester.tap(find.text('应用'));
-    await tester.pumpAndSettle();
-    expect(controller.detectionGateEnabled, isTrue);
     expect(controller.detectionGateDb, greaterThan(-40));
   });
 
@@ -275,15 +275,90 @@ void main() {
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 300));
       expect(find.text('历史筛选'), findsNothing);
-      expect(controller.historyEnabled, isFalse);
+      expect(controller.historyEnabled, isTrue);
       await tester.tap(find.text('自动保存录音历史'));
       await tester.pump();
-      expect(controller.historyEnabled, isTrue);
+      expect(controller.historyEnabled, isFalse);
       await tester.tap(find.byTooltip('快速开始'));
       await tester.pump();
       expect(find.text('自动保存录音历史'), findsNothing);
     },
   );
+
+  testWidgets('device menus refresh, filter drivers and ignore wheel changes', (
+    tester,
+  ) async {
+    await openHome(tester, devices: ['[WASAPI] Input A']);
+    await tester.tap(find.byTooltip('设置'));
+    await tester.pumpAndSettle();
+    expect(find.text('刷新设备列表'), findsNothing);
+    backend.deviceNames = ['[WASAPI] Input A', '[ASIO] Studio'];
+    Future<void> click(Finder target) async {
+      await tester.tap(target);
+      await tester.pumpAndSettle();
+    }
+
+    await click(find.byKey(const ValueKey('音频设备类型')));
+    await click(find.text('ASIO').last);
+    expect(find.text('输入通道'), findsNothing);
+    backend.deviceNames = [
+      '[WASAPI] Input A',
+      '[ASIO] Studio',
+      '[ASIO] Guitar',
+    ];
+    await click(find.byKey(const ValueKey('音频设备')));
+    expect(find.text('Input A'), findsNothing);
+    await click(find.text('Guitar').last);
+    expect(controller.selectedDevice.value, '[ASIO] Guitar');
+    expect(find.text('输入通道'), findsOneWidget);
+    expect(find.text('输出设备'), findsNothing);
+    final buffer = find.byKey(const ValueKey('缓冲区'));
+    await tester.ensureVisible(buffer);
+    await tester.pumpAndSettle();
+    tester.binding.handlePointerEvent(
+      PointerScrollEvent(
+        position: tester.getCenter(buffer),
+        scrollDelta: const Offset(0, -20),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(controller.bufferSize, 512);
+    await tester.ensureVisible(buffer);
+    await tester.pumpAndSettle();
+    await click(buffer);
+    await click(find.text('1024 帧').last);
+    expect(controller.bufferSize, 1024);
+    await click(find.byKey(const ValueKey('采样率')));
+    await click(find.text('44100 Hz').last);
+    expect(controller.sampleRate, 44100);
+  });
+  testWidgets('monitor controls appear in sound card settings', (tester) async {
+    await openHome(tester);
+    await tester.tap(find.byTooltip('设置'));
+    await tester.pumpAndSettle();
+    expect(find.text('声卡设置'), findsOneWidget);
+    expect(find.text('监听'), findsOneWidget);
+    expect(find.text('监听音量'), findsOneWidget);
+    expect(
+      tester.getTopLeft(find.text('监听音量')).dy,
+      lessThan(tester.getTopLeft(find.text('音频设备类型')).dy),
+    );
+    expect(
+      tester.getTopLeft(find.text('输入通道')).dy,
+      greaterThan(tester.getTopLeft(find.text('音频设备类型')).dy),
+    );
+    final knob = find.byKey(const ValueKey('monitor-volume-knob'));
+    final before = controller.monitorVolume;
+    expect(knob.hitTestable(), findsOneWidget);
+    expect(find.text('检测门限').hitTestable(), findsOneWidget);
+    await tester.drag(knob, const Offset(0, -35));
+    await tester.pumpAndSettle();
+    expect(controller.monitorVolume, greaterThan(before));
+    await tester.tap(find.byKey(const ValueKey('timing-settings')));
+    await tester.pumpAndSettle();
+    expect(find.text('时序设置'), findsOneWidget);
+    expect(find.text('监听'), findsNothing);
+  });
 
   testWidgets(
     'sound card settings are grouped and timing settings open from the system settings dialog',
@@ -321,12 +396,38 @@ void main() {
       expect(find.text('训练模式'), findsNothing);
       await tester.tap(find.text('高级'));
       await tester.pumpAndSettle();
-      expect(find.text('随机空拍'), findsOneWidget);
+      expect(find.text('空拍模式'), findsOneWidget);
       expect(find.text('训练模式'), findsOneWidget);
       expect(
         tester.getRect(find.byKey(const ValueKey('metronome-advanced'))).left,
         greaterThan(tester.getRect(find.text('TAP')).right),
       );
+      controller.setClick(randomSilence: true);
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+      expect(find.text('固定响拍'), findsOneWidget);
+      expect(find.text('最大连续空拍').hitTestable(), findsOneWidget);
+      expect(find.text('允许整小节空拍').hitTestable(), findsOneWidget);
+      final firstBeat = find.byKey(const ValueKey('audible-beat-0'));
+      final fourthBeat = find.byKey(const ValueKey('audible-beat-3'));
+      expect(tester.getTopLeft(firstBeat).dy, tester.getTopLeft(fourthBeat).dy);
+      await tester.tap(firstBeat);
+      await tester.pumpAndSettle();
+      expect(controller.audibleBeatMask, 1);
+      expect(tester.takeException(), isNull);
+      controller.setClick(fixedSilence: true);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('编辑模式 · 1 小节'));
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+      await tester.tap(find.text('添加小节'));
+      await tester.pumpAndSettle();
+      expect(find.text('第 2 小节'), findsOneWidget);
+      await tester.tap(find.text('应用'));
+      await tester.pumpAndSettle();
+      expect(controller.fixedBars.length, 2);
+      controller.setClick(randomSilence: false);
+      await tester.pumpAndSettle();
       await tester.tap(find.text('高级'));
       await tester.pumpAndSettle();
       final bpmField = find.descendant(
@@ -385,22 +486,6 @@ void main() {
       expect(tester.getSize(settingsFrame).width, 480);
       expect(find.text('采样率'), findsOneWidget);
       expect(find.text('缓冲区'), findsOneWidget);
-      final bufferField = find.descendant(
-        of: find.widgetWithText(RhythmNumberField, '缓冲区'),
-        matching: find.byType(EditableText),
-      );
-      await tester.ensureVisible(bufferField);
-      await tester.enterText(bufferField, '700');
-      await tester.testTextInput.receiveAction(TextInputAction.done);
-      await tester.pumpAndSettle();
-      expect(controller.bufferSize, 512);
-      await tester.enterText(bufferField, '2048');
-      await tester.testTextInput.receiveAction(TextInputAction.done);
-      await tester.pumpAndSettle();
-      expect(controller.bufferSize, 2048);
-      await tester.tap(find.byKey(const ValueKey('缓冲区-减少')));
-      await tester.pumpAndSettle();
-      expect(controller.bufferSize, 1024);
       await tester.tap(find.byKey(const ValueKey('timing-settings')));
       await tester.pumpAndSettle();
       expect(find.text('时序设置'), findsOneWidget);
@@ -424,9 +509,9 @@ void main() {
       expect(find.text('本地存储格式'), findsOneWidget);
       await tester.tap(find.byKey(const ValueKey('recording-format')));
       await tester.pumpAndSettle();
-      await tester.tap(find.text(RecordingFormat.aac.label));
+      await tester.tap(find.text(RecordingFormat.mp3.label));
       await tester.pumpAndSettle();
-      expect(controller.recordingFormat, RecordingFormat.aac);
+      expect(controller.recordingFormat, RecordingFormat.mp3);
     },
   );
 

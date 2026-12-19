@@ -1,0 +1,61 @@
+# Load inside nginx's http block. Set the domain, certificates and admin network first.
+limit_req_zone $binary_remote_addr zone=beatpeck_releases:10m rate=2r/s;
+limit_conn_zone $binary_remote_addr zone=beatpeck_clients:10m;
+limit_conn_zone $server_name zone=beatpeck_total:1m;
+
+server {
+    listen 443 ssl;
+    server_name beatpeck.example.com;
+    ssl_certificate /etc/letsencrypt/live/beatpeck.example.com/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/beatpeck.example.com/privkey.pem;
+    ssl_protocols TLSv1.2 TLSv1.3;
+    add_header Strict-Transport-Security "max-age=31536000" always;
+
+    # Only /v1/ is public. Add the administrator's VPN subnet before deny all.
+    allow 127.0.0.1;
+    deny all;
+    root /var/www/beatpeck-admin;
+    client_max_body_size 64k;
+    proxy_http_version 1.1;
+    proxy_set_header Host $host;
+    proxy_set_header X-Forwarded-Proto https;
+    proxy_set_header X-Forwarded-Host $host;
+    proxy_set_header X-Forwarded-Port 443;
+    proxy_set_header X-Forwarded-For $remote_addr;
+    proxy_set_header Forwarded "";
+    proxy_request_buffering off;
+    proxy_read_timeout 120s;
+    limit_req_status 429;
+    limit_conn_status 429;
+
+    location ^~ /v1/releases/ {
+        allow all;
+        limit_except GET { deny all; }
+        limit_req zone=beatpeck_releases burst=8 nodelay;
+        limit_conn beatpeck_clients 4;
+        limit_conn beatpeck_total 32;
+        proxy_buffering off;
+        proxy_pass http://127.0.0.1:18083/v1/releases/;
+    }
+    location ^~ /v1/ {
+        allow all;
+        client_max_body_size 32m;
+        proxy_pass http://127.0.0.1:18083/v1/;
+    }
+    location ^~ /admin/api/releases/ {
+        client_max_body_size 512m;
+        proxy_pass http://127.0.0.1:18083/admin/api/releases/;
+    }
+    location /admin/ {
+        proxy_pass http://127.0.0.1:18083/admin/;
+    }
+    location = /login {
+        proxy_pass http://127.0.0.1:18083/login;
+    }
+    location = /logout {
+        proxy_pass http://127.0.0.1:18083/logout;
+    }
+    location / {
+        try_files $uri $uri/ =404;
+    }
+}

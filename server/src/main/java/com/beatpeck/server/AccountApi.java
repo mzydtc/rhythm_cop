@@ -15,9 +15,8 @@ class AccountApi {
         this.accounts = accounts;
     }
 
-    record Register(String channel, String contact) {}
+    record Register(String channel, String contact, String password) {}
     record Login(String channel, String identifier, String password) {}
-    record Activation(String code, String password) {}
     record Refresh(String refreshToken) {}
 
     @GetMapping("/healthz")
@@ -29,29 +28,7 @@ class AccountApi {
     @ResponseStatus(HttpStatus.ACCEPTED)
     Map<String, String> register(@RequestBody Register input, HttpServletRequest request) {
         accounts.limit("register:" + request.getRemoteAddr(), 10);
-        return accounts.register(input.channel(), input.contact());
-    }
-
-    @GetMapping("/v1/registrations/{id}")
-    Map<String, Object> registration(@PathVariable String id,
-            @RequestHeader(name = "Authorization", required = false) String authorization) {
-        Accounts.Registration row = accounts.registration(id, bearer(authorization));
-        return Map.of("id", row.id(), "state", row.state(), "contact", row.displayContact(),
-                "delivery", row.delivery(), "codeExpiresAt", row.codeExpires());
-    }
-
-    @PostMapping("/v1/registrations/{id}/ready")
-    @ResponseStatus(HttpStatus.NO_CONTENT)
-    void ready(@PathVariable String id,
-            @RequestHeader(name = "Authorization", required = false) String authorization) {
-        accounts.ready(id, bearer(authorization));
-    }
-
-    @PostMapping("/v1/registrations/{id}/activate")
-    @ResponseStatus(HttpStatus.NO_CONTENT)
-    void activate(@PathVariable String id, @RequestBody Activation input,
-            @RequestHeader(name = "Authorization", required = false) String authorization) {
-        accounts.activate(id, bearer(authorization), input.code(), input.password());
+        return accounts.register(input.channel(), input.contact(), input.password());
     }
 
     @PostMapping("/v1/sessions")

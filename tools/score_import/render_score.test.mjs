@@ -21,11 +21,13 @@ async function withScore(name, source, run) {
   }
 }
 
-function checkPng(page) {
-  const bytes = Buffer.from(page.png, 'base64');
-  assert.equal(bytes.subarray(0, 8).toString('hex'), '89504e470d0a1a0a');
-  assert.equal(bytes.readUInt32BE(16), page.width);
-  assert.equal(bytes.readUInt32BE(20), page.height);
+function checkSvg(page) {
+  assert.ok(page.svg.startsWith(`<svg xmlns="http://www.w3.org/2000/svg" width="${page.width}" height="${page.height}" viewBox="0 0 ${page.width} ${page.height}">`));
+  assert.ok(page.svg.endsWith('</svg>'));
+  assert.match(page.svg, /<path id="glyph-\d+" d="[^"]+"/);
+  assert.match(page.svg, /<use href="#glyph-\d+"/);
+  assert.doesNotMatch(page.svg, /class="at"|<image\b/);
+  assert.equal(page.png, undefined);
 }
 
 test('renders original Guitar Pro notation with standard, TAB, and combined layouts', async () => {
@@ -44,10 +46,10 @@ test('renders original Guitar Pro notation with standard, TAB, and combined layo
     for (const [result, mode] of [[standard, 'standard'], [tablature, 'tablature'], [combined, 'combined']]) {
       assert.equal(result.actualMode, mode);
       assert.equal(result.pages.length, 1);
-      checkPng(result.pages[0]);
+      checkSvg(result.pages[0]);
     }
     assert.ok(combined.pages[0].height > Math.max(standard.pages[0].height, tablature.pages[0].height));
-    assert.notEqual(standard.pages[0].png, tablature.pages[0].png);
+    assert.notEqual(standard.pages[0].svg, tablature.pages[0].svg);
   });
 });
 
@@ -64,7 +66,7 @@ test('renders plain MusicXML using standard notation when fingering is absent', 
     assert.equal(result.title, 'Warm-up');
     assert.deepEqual(result.tracks, [{ index: 0, name: 'Piano', hasTab: false }]);
     assert.equal(result.actualMode, 'standard');
-    checkPng(result.pages[0]);
+    checkSvg(result.pages[0]);
   });
 });
 
@@ -73,7 +75,7 @@ test('practice engraving hides the written tempo and keeps playback anchors', as
   await withScore('practice-tempo.gp', new exporter.Gp7Exporter().export(score), async path => {
     const preview = await renderScoreFile(path);
     const practice = await renderScoreFile(path, 0, 'combined', true, true);
-    assert.notEqual(practice.pages[0].png, preview.pages[0].png);
+    assert.notEqual(practice.pages[0].svg, preview.pages[0].svg);
     assert.deepEqual(practice.anchors.map(anchor => anchor.position), [0, 1, 2, 3]);
   });
 });
@@ -105,14 +107,14 @@ test('prepares only both preview variants for every track in a single invocation
         assert.equal(practice.actualMode, mode);
         assert.equal(written.actualMode, mode);
         assert.deepEqual(practice.anchors.map(anchor => anchor.position), [0, 1, 2, 3]);
-        checkPng(practice.pages[0]);
-        checkPng(written.pages[0]);
+        checkSvg(practice.pages[0]);
+        checkSvg(written.pages[0]);
       }
       const written = JSON.parse(await readFile(join(directory, 'track-0-combined-written.json'), 'utf8'));
       const original = await renderScoreFile(path);
-      assert.equal(written.pages[0].png, original.pages[0].png);
+      assert.equal(written.pages[0].svg, original.pages[0].svg);
       const practice = JSON.parse(await readFile(join(directory, 'track-0-combined.json'), 'utf8'));
-      assert.notEqual(practice.pages[0].png, written.pages[0].png);
+      assert.notEqual(practice.pages[0].svg, written.pages[0].svg);
     } finally {
       for (const file of await readdir(directory)) await rm(join(directory, file));
       await rmdir(directory);
@@ -138,7 +140,7 @@ test('renders both staves when MusicXML specifies guitar strings and frets', asy
     const combined = await renderScoreFile(path, 0, 'combined');
     assert.deepEqual(combined.tracks, [{ index: 0, name: 'Guitar', hasTab: true }]);
     assert.equal(combined.actualMode, 'combined');
-    checkPng(combined.pages[0]);
+    checkSvg(combined.pages[0]);
     assert.ok(combined.pages[0].height > standard.pages[0].height);
   });
 });
@@ -162,7 +164,7 @@ test('paginates a longer score without splitting systems', async () => {
       assert.ok(page.systems.some(system => system.top <= anchor.top && system.bottom >= anchor.bottom));
     }
     for (const page of result.pages) {
-      checkPng(page);
+      checkSvg(page);
       assert.ok(page.height <= 2264);
     }
   });
@@ -173,7 +175,7 @@ test('keeps engraved notes when a tremolo has additional scored attacks', async 
   score.tracks[0].staves[0].bars[0].voices[0].beats[0].tremoloSpeed = model.Duration.Sixteenth;
   await withScore('tremolo.gp', new exporter.Gp7Exporter().export(score), async path => {
     const { pages, anchors } = await renderScoreFile(path, 0, 'combined', true);
-    checkPng(pages[0]);
+    checkSvg(pages[0]);
     assert.deepEqual(anchors.map(anchor => anchor.position), [0, 1]);
   });
 });

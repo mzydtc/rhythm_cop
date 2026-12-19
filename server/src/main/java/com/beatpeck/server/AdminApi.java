@@ -2,7 +2,6 @@ package com.beatpeck.server;
 
 import java.security.Principal;
 import java.util.Map;
-import java.util.UUID;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpSession;
 import org.springframework.beans.factory.annotation.Value;
@@ -21,17 +20,19 @@ class AdminApi {
     private final AdminMfa mfa;
     private final JdbcClient db;
     private final boolean simulated;
+    private final boolean mfaEnabled;
 
     AdminApi(Accounts accounts, AdminMfa mfa, JdbcClient db,
-             @Value("${rhythm.simulated-delivery}") boolean simulated) {
+             @Value("${rhythm.simulated-delivery}") boolean simulated,
+             @Value("${rhythm.mfa.enabled:true}") boolean mfaEnabled) {
         this.accounts = accounts;
         this.mfa = mfa;
         this.db = db;
         this.simulated = simulated;
+        this.mfaEnabled = mfaEnabled;
     }
 
     record Review(boolean approve, String reason) {}
-    record Send(UUID operation) {}
     record Status(boolean enabled) {}
     record Rule(String capability, boolean enabled, int days) {}
     record Name(String name) {}
@@ -49,7 +50,7 @@ class AdminApi {
     @GetMapping("/mfa/status")
     Map<String, Boolean> mfaStatus(Principal user, HttpSession session) {
         return Map.of("enrolled", mfa.enrolled(user.getName()),
-                "verified", user.getName().equals(session.getAttribute("MFA_ADMIN")));
+                "verified", !mfaEnabled || user.getName().equals(session.getAttribute("MFA_ADMIN")));
     }
 
     @PostMapping("/mfa/enroll")
@@ -66,9 +67,8 @@ class AdminApi {
     @GetMapping("/api/dashboard")
     Map<String, Object> dashboard() {
         var registrations = accounts.registrations().stream().map(row -> Map.of(
-                "id", row.id(), "channel", row.channel(), "contact", row.displayContact(),
-                "state", row.state(), "delivery", row.delivery(), "createdAt", row.createdAt(),
-                "ready", row.readyUntil() > Accounts.now(), "codeExpires", row.codeExpires())).toList();
+                "id", row.id(), "channel", row.channel(), "contact", "EMAIL".equals(row.channel()) ? row.contact() : row.displayContact(),
+                "state", row.state(), "createdAt", row.createdAt())).toList();
         Map<String, String> members = new java.util.HashMap<>();
         db.sql("SELECT account_id,group_id FROM group_members").query((rs, i) -> {
             members.put(rs.getString(1), rs.getString(2));
@@ -86,14 +86,6 @@ class AdminApi {
     @PostMapping("/api/registrations/{id}/review")
     void review(@PathVariable String id, @RequestBody Review input, Principal admin) {
         accounts.review(id, input.approve(), input.reason(), admin.getName());
-    }
-
-    @PostMapping("/api/registrations/{id}/send-code")
-    Accounts.Delivery send(@PathVariable String id, @RequestBody Send input, Principal admin) {
-        if (input.operation() == null) {
-            throw Accounts.failure(HttpStatus.BAD_REQUEST, "INVALID_OPERATION");
-        }
-        return accounts.send(id, input.operation().toString(), admin.getName());
     }
 
     @PostMapping("/api/users/{id}/status")

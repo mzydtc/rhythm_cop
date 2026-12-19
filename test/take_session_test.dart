@@ -108,7 +108,9 @@ void main() {
   late AudioController c;
   late Directory directory;
   late LocalData storage;
+  late bool cloudPermission;
   setUp(() async {
+    cloudPermission = true;
     directory = await Directory.systemTemp.createTemp('rhythm-session-test-');
     b = FakeDuplex();
     storage = LocalData.memory();
@@ -118,7 +120,13 @@ void main() {
       backend: b,
       storage: storage,
       storageRoot: directory,
+      allows: (feature) => cloudPermission,
     );
+    expect(c.historyEnabled, isTrue);
+    expect(c.recordingFormat, RecordingFormat.aac);
+    expect(c.autoSyncRecordings, isFalse);
+    c.setHistoryEnabled(false);
+    c.setRecordingFormat(RecordingFormat.wav);
     await Future<void>.delayed(Duration.zero);
   });
   tearDown(() async {
@@ -128,6 +136,20 @@ void main() {
     storage.close();
     await directory.delete(recursive: true);
   });
+  test('auto sync requires cloud permission and local autosave does not', () {
+    cloudPermission = false;
+    c.setAutoSyncRecordings(true);
+    expect(c.autoSyncRecordings, isFalse);
+    c.setHistoryEnabled(true);
+    expect(c.historyEnabled, isTrue);
+    cloudPermission = true;
+    expect(c.autoSyncRecordings, isFalse);
+    c.setAutoSyncRecordings(true);
+    expect(c.autoSyncRecordings, isTrue);
+    cloudPermission = false;
+    expect(c.autoSyncRecordings, isFalse);
+  });
+
   Future<void> attack(double ms) async {
     b.events.add(DetectedOnset(timestampMs: ms));
     await Future<void>.delayed(Duration.zero);
@@ -670,7 +692,7 @@ void main() {
       await restart();
       expect(c.selectedDevice.value, 'Test input');
       expect(c.metronome.value.calibrationMs, 0);
-      expect(c.monitorOn, isFalse);
+      expect(c.monitorOn, isTrue);
       c.setPlaybackVolume(.6);
 
       b.deviceNames = ['Test input', preferred];

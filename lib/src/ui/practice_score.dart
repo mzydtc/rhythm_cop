@@ -19,6 +19,7 @@ import '../services/account_client.dart';
 import 'account_page.dart';
 import '../services/score_renderer.dart';
 import 'rhythm_editor.dart';
+import 'score_page_view.dart';
 
 class PracticeScore extends StatefulWidget {
   const PracticeScore({
@@ -49,7 +50,7 @@ class PracticeScore extends StatefulWidget {
   State<PracticeScore> createState() => PracticeScoreState();
 }
 
-typedef _PreviewPage = ({ImageProvider<Object> image, Size size, String label});
+typedef _PreviewPage = ({Widget content, Size size});
 
 typedef _PageAnchor = ({int index, double fraction});
 
@@ -146,9 +147,14 @@ class PracticeScoreState extends State<PracticeScore> {
   Future<_PreviewPage> _imagePage(File file, int index, {Size? size}) async {
     final bytes = await file.readAsBytes();
     return (
-      image: MemoryImage(bytes),
+      content: Image.memory(
+        bytes,
+        fit: BoxFit.contain,
+        filterQuality: FilterQuality.medium,
+        semanticLabel: '谱例图片 第 ${index + 1} 页',
+        errorBuilder: (_, _, _) => const Center(child: Text('无法显示这张谱例')),
+      ),
       size: size ?? await _imageSize(bytes),
-      label: '谱例图片 第 ${index + 1} 页',
     );
   }
 
@@ -156,9 +162,11 @@ class PracticeScoreState extends State<PracticeScore> {
     if (score != null)
       for (final (index, page) in score.pages.indexed)
         (
-          image: MemoryImage(page.bytes),
+          content: ScorePageView(
+            svg: page.svg,
+            label: '${score.title} 第 ${index + 1} 页',
+          ),
           size: Size(page.width, page.height),
-          label: '${score.title} 第 ${index + 1} 页',
         ),
   ];
 
@@ -216,8 +224,8 @@ class PracticeScoreState extends State<PracticeScore> {
     );
   }
 
-  String? _trackName(RenderedScore score, int trackIndex) {
-    for (final track in score.tracks) {
+  String? _trackName(List<ScoreRenderTrack> tracks, int trackIndex) {
+    for (final track in tracks) {
       if (track.index == trackIndex) return track.name;
     }
     return null;
@@ -265,7 +273,7 @@ class PracticeScoreState extends State<PracticeScore> {
         },
       );
       if (!mounted) return;
-      await _persist(stored, trackName: _trackName(score, 0));
+      await _persist(stored, trackName: _trackName(score.tracks, 0));
       _show(stored, score, 0);
     } else if (notationScoreExtensions.contains(extension)) {
       final draft = await _editableDraft(file);
@@ -281,7 +289,7 @@ class PracticeScoreState extends State<PracticeScore> {
       );
       await _persist(
         stored,
-        trackName: _trackName(score, 0),
+        trackName: _trackName(score.tracks, 0),
         notation: draft == null ? _notation : ScoreNotation.standard,
       );
       _show(stored, score, 0, draft: draft);
@@ -360,7 +368,7 @@ class PracticeScoreState extends State<PracticeScore> {
     await _persist(
       file,
       trackIndex: index,
-      trackName: _trackName(score, index),
+      trackName: _trackName(score.tracks, index),
     );
     _show(file, score, index, draft: _draft, preserveView: true);
   });
@@ -377,7 +385,7 @@ class PracticeScoreState extends State<PracticeScore> {
         await _persist(
           file,
           trackIndex: _trackIndex,
-          trackName: _trackName(score, _trackIndex),
+          trackName: _trackName(score.tracks, _trackIndex),
           notation: notation,
         );
         _notation = notation;
@@ -546,15 +554,16 @@ class PracticeScoreState extends State<PracticeScore> {
   ];
 
   Widget _toolbar(BuildContext context) {
-    final score = _score;
+    final tracks = _score?.tracks ?? const <ScoreRenderTrack>[];
+    final actualNotation = _score?.notation;
     final colors = Theme.of(context).colorScheme;
     final actions = Wrap(
       crossAxisAlignment: WrapCrossAlignment.center,
       children: [
         if (widget.editable) ..._entryActions(),
-        if (score != null && score.tracks.length > 1)
+        if (tracks.length > 1)
           PopupMenuButton<int>(
-            tooltip: '切换轨道 · ${_trackName(score, _trackIndex)}',
+            tooltip: '切换轨道 · ${_trackName(tracks, _trackIndex)}',
             icon: const Icon(Icons.layers_outlined, size: 19),
             padding: EdgeInsets.zero,
             enabled: !_working,
@@ -563,7 +572,7 @@ class PracticeScoreState extends State<PracticeScore> {
               if (index != _trackIndex) _selectTrack(index);
             },
             itemBuilder: (context) => [
-              for (final track in score.tracks)
+              for (final track in tracks)
                 CheckedPopupMenuItem(
                   value: track.index,
                   checked: track.index == _trackIndex,
@@ -572,10 +581,7 @@ class PracticeScoreState extends State<PracticeScore> {
             ],
           ),
         if (_draft == null &&
-            score != null &&
-            score.tracks.any(
-              (track) => track.index == _trackIndex && track.hasTab,
-            ))
+            tracks.any((track) => track.index == _trackIndex && track.hasTab))
           for (final notation in ScoreNotation.values)
             _tool(
               _notationIcon(notation),
@@ -583,9 +589,9 @@ class PracticeScoreState extends State<PracticeScore> {
               _working
                   ? null
                   : () {
-                      if (score.notation != notation) _selectNotation(notation);
+                      if (actualNotation != notation) _selectNotation(notation);
                     },
-              selected: score.notation == notation,
+              selected: actualNotation == notation,
             ),
       ],
     );
@@ -874,14 +880,7 @@ class _ScorePagesState extends State<_ScorePages> {
               for (var page = band.first; page < band.end; page++)
                 SizedBox.fromSize(
                   size: layout.rows[page].size,
-                  child: Image(
-                    image: layout.pages[page].image,
-                    fit: BoxFit.contain,
-                    filterQuality: FilterQuality.medium,
-                    semanticLabel: layout.pages[page].label,
-                    errorBuilder: (_, _, _) =>
-                        const Center(child: Text('无法显示这张谱例')),
-                  ),
+                  child: layout.pages[page].content,
                 ),
             ],
           ),

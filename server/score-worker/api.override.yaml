@@ -1,0 +1,9 @@
+services:
+  api:
+    environment:
+      RHYTHM_SCORE_WORKER_URL: http://score-worker:8081
+    networks: [default, score-private]
+networks:
+  score-private:
+    external: true
+    name: rhythm-score-private
