@@ -713,7 +713,7 @@ impl Drop for Apartment {
 impl Client {
     fn new() -> Result<Self, String> {
         let (commands, receiver) = mpsc::channel();
-        let (ready, initialized) = mpsc::channel();
+        let (ready, initialized) = mpsc::channel::<Result<(), String>>();
         std::thread::Builder::new()
             .name("beatpeck-audio".into())
             .spawn(move || {

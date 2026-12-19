@@ -27,12 +27,23 @@ class WindowsUpdate {
   final Directory directory;
   static final instance = WindowsUpdate(
     const AccountClient(),
-    File(Platform.resolvedExecutable).parent,
+    Platform.isMacOS
+        ? Directory(
+            '${Platform.environment['HOME']}/Library/Caches/BeatPeck/Updates',
+          )
+        : File(Platform.resolvedExecutable).parent,
   );
 
-  File get _helper => File('${directory.path}/Updater.exe');
-  File get _package => File('${directory.path}/.beatpeck-update.zip');
-  bool get supported => Platform.isWindows && _helper.existsSync();
+  File get _helper => Platform.isMacOS
+      ? File(
+          '${File(Platform.resolvedExecutable).parent.parent.path}/Helpers/BeatPeckUpdater',
+        )
+      : File('${directory.path}/Updater.exe');
+  File get _package => File(
+    '${directory.path}/.beatpeck-update.${Platform.isMacOS ? 'dmg' : 'zip'}',
+  );
+  bool get supported =>
+      (Platform.isWindows || Platform.isMacOS) && _helper.existsSync();
   late final Future<UpdateResult?> startupResult = _acknowledgeStartup();
   final progress = ValueNotifier<double>(0);
   Future<File>? _downloading;
@@ -97,6 +108,7 @@ class WindowsUpdate {
   }
 
   Future<File> _download(AppUpdate update) async {
+    if (Platform.isMacOS) await directory.create(recursive: true);
     progress.value = 0;
     final size = update.size!;
     final cache = _package;
@@ -150,6 +162,9 @@ class WindowsUpdate {
     required bool Function() canRestart,
   }) async {
     if (_installing) throw const UpdateFailure('已在准备更新。');
+    if (Platform.isMacOS && !supported) {
+      throw const UpdateFailure('请安装完整的 Mac 发行包。');
+    }
     if (!supported) throw const UpdateFailure('当前目录缺少 Updater.exe，请使用完整发行包。');
     _installing = true;
     Directory? job;
@@ -158,10 +173,17 @@ class WindowsUpdate {
     try {
       await download(update);
       job = await directory.createTemp('.beatpeck-update-');
-      final helper = await _helper.copy('${job.path}/Updater.exe');
+      final helper = Platform.isMacOS
+          ? _helper
+          : await _helper.copy('${job.path}/Updater.exe');
       await Process.start(
         helper.path,
-        ['$pid', update.version, update.sha256!],
+        [
+          '$pid',
+          update.version,
+          update.sha256!,
+          if (Platform.isMacOS) _package.path,
+        ],
         workingDirectory: job.path,
         mode: ProcessStartMode.detached,
       );
@@ -175,6 +197,7 @@ class WindowsUpdate {
           throw UpdateFailure(switch (reason) {
             'signature' => '更新包签名无效，请确认发布者和打包密钥。',
             'package' => '程序包不完整，或版本、架构与当前发布不符。',
+            'location' => '请先将 BeatPeck 拖入可写的应用程序目录，再检查更新。',
             'busy' => '另一个更新器正在运行，请稍后重试。',
             _ => '准备更新失败，请检查目录权限和磁盘空间。',
           });

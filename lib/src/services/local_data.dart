@@ -104,7 +104,16 @@ final class LocalData {
     }
     final home = Platform.environment['HOME'];
     if (Platform.isMacOS && home != null) {
-      return Directory('$home/Library/Application Support/BeatPeck');
+      final direct = Directory('$home/Library/Application Support/BeatPeck');
+      // Reuse the old database and recordings together, without moving user data.
+      final previous = Directory(
+        '$home/Library/Containers/com.example.beatpeck/Data/Library/Application Support/BeatPeck',
+      );
+      if (!File('${direct.path}/data/local.sqlite3').existsSync() &&
+          File('${previous.path}/data/local.sqlite3').existsSync()) {
+        return previous;
+      }
+      return direct;
     }
     throw const FileSystemException('无法定位系统应用数据目录。');
   }

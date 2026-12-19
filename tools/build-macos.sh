@@ -53,7 +53,17 @@ set -- flutter build macos --release --obfuscate "--split-debug-info=$symbols" \
 if [ -n "$api_base_url" ]; then
   set -- "$@" "--dart-define=RHYTHM_API_BASE_URL=$api_base_url"
 fi
-FLUTTER_XCODE_ARCHS="$architectures" "$@"
+export FLUTTER_XCODE_ARCHS="$architectures"
+if [ "${BEATPECK_DIRECT:-0}" = 1 ]; then
+  : "${BEATPECK_FFMPEG_PATH:?Set the universal FFmpeg path}"
+  "$@" --config-only
+  xcodebuild -workspace macos/Runner.xcworkspace -scheme Runner -configuration Release \
+    -derivedDataPath "$PWD/build/macos" -destination 'generic/platform=macOS' \
+    ARCHS="$architectures" ONLY_ACTIVE_ARCH=NO CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO
+  sh tools/sign-macos-direct.sh
+else
+  "$@"
+fi
 
 app='build/macos/Build/Products/Release/BeatPeck.app'
 for binary in "$app/Contents/MacOS/BeatPeck" "$app/Contents/Frameworks/libaudio_core.dylib"; do

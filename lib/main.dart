@@ -23,7 +23,7 @@ import 'src/ui/rhythm_theme.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
-  if (Platform.isWindows) {
+  if (Platform.isWindows || Platform.isMacOS) {
     WidgetsBinding.instance.addPostFrameCallback((_) {
       unawaited(WindowsUpdate.instance.startupResult);
     });

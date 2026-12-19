@@ -1,3 +1,4 @@
+import 'dart:io';
 import 'dart:async';
 
 import 'package:flutter/material.dart';
@@ -59,14 +60,8 @@ Future<void> showUpdateResult(BuildContext context, UpdateResult result) async {
   if (!context.mounted || _showing) return;
   final (title, message) = switch (result) {
     UpdateResult.installed => ('更新成功', 'BeatPeck 已更新到 $version。'),
-    UpdateResult.rolledBack => (
-      '更新失败',
-      '已恢复到 $version，可查看程序目录中的 .beatpeck-update.log。',
-    ),
-    UpdateResult.unconfirmed => (
-      '更新尚未确认',
-      '当前版本 $version，请查看程序目录中的 .beatpeck-update.log。',
-    ),
+    UpdateResult.rolledBack => ('更新失败', '已恢复到 $version，可查看更新日志。'),
+    UpdateResult.unconfirmed => ('更新尚未确认', '当前版本 $version，请查看更新日志。'),
   };
   _showing = true;
   try {
@@ -124,7 +119,9 @@ class _AppUpdateDialogState extends State<_AppUpdateDialog> {
   bool _installing = false;
   late String? _failure =
       widget.available.$2.sha256 != null && !WindowsUpdate.instance.supported
-      ? '当前目录缺少 Updater.exe，请使用完整发行包。'
+      ? Platform.isMacOS
+            ? '请使用完整的 Mac 发行包。'
+            : '当前目录缺少 Updater.exe，请使用完整发行包。'
       : null;
 
   Future<void> _restart(AppUpdate update) async {
@@ -168,7 +165,7 @@ class _AppUpdateDialogState extends State<_AppUpdateDialog> {
   Widget build(BuildContext context) {
     final (version, update) = widget.available;
     final url = update.downloadUrl;
-    final windows = update.sha256 != null;
+    final automatic = update.sha256 != null;
     final status = url == null
         ? '发现新版 ${update.version}，当前平台的发行包尚未提供。'
         : '发现新版 ${update.version}。';
@@ -181,14 +178,14 @@ class _AppUpdateDialogState extends State<_AppUpdateDialog> {
         actions: [
           ShadButton.ghost(
             onPressed: _installing ? null : () => Navigator.pop(context),
-            child: Text(windows && _failure == null ? '稍后' : '关闭'),
+            child: Text(automatic && _failure == null ? '稍后' : '关闭'),
           ),
-          if (windows && _failure == null)
+          if (automatic && _failure == null)
             ShadButton(
               onPressed: _installing ? null : () => _restart(update),
               child: Text(_installing ? '正在准备…' : '重启更新'),
             ),
-          if (url != null && !windows)
+          if (url != null && !automatic)
             ShadButton(
               onPressed: _opening ? null : () => _openDownload(url),
               child: const Text('在浏览器中下载'),
@@ -201,7 +198,7 @@ class _AppUpdateDialogState extends State<_AppUpdateDialog> {
           children: [
             Text('当前版本 $version'),
             Text(status),
-            if (windows) ...[
+            if (automatic) ...[
               if (update.notes.isNotEmpty)
                 ConstrainedBox(
                   constraints: const BoxConstraints(maxHeight: 100),
@@ -215,7 +212,7 @@ class _AppUpdateDialogState extends State<_AppUpdateDialog> {
               ] else
                 const Text('更新包已下载，重启后生效。'),
             ],
-            if (url != null && !windows)
+            if (url != null && !automatic)
               const Text('下载后，关闭 BeatPeck，打开 DMG 并将新版拖入「应用程序」。'),
             if (_openFailed) const Text('无法打开浏览器，请重试。'),
           ],

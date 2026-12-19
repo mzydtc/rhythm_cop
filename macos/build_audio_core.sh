@@ -61,7 +61,7 @@ cp "$library" "$frameworks_dir/libaudio_core.dylib"
 if [ -n "${BEATPECK_FFMPEG_PATH:-}" ]; then
   # The supplied standalone encoder must support every requested app slice.
   for arch in $ARCHS; do
-    xcrun lipo -verify_arch "$arch" "$BEATPECK_FFMPEG_PATH"
+    xcrun lipo "$BEATPECK_FFMPEG_PATH" -verify_arch "$arch"
   done
   helpers="$TARGET_BUILD_DIR/$CONTENTS_FOLDER_PATH/Helpers"
   mkdir -p "$helpers"

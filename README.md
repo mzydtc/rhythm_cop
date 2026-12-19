@@ -158,6 +158,10 @@ Windows ZIP 随包附带对应架构的 VC++ CRT。ARM64 使用 ARM64 Flutter SD
 可用 `-FfmpegDirectory` 指定随包发布的编码器目录，其中应包含对应架构的 `ffmpeg.exe` 及其发行文件。macOS 可在运行构建脚本前设置 `BEATPECK_FFMPEG_PATH`，指向支持目标架构的独立 FFmpeg 可执行文件。随应用发布 FFmpeg 时一并提供所选构建要求的许可和源代码材料。未随包提供编码器的构建需要系统安装 FFmpeg。
 
 ```sh
+# 官网直装版不启用 App Sandbox。使用双架构 FFmpeg 和包含 README.txt、许可证及源码的目录。
+export BEATPECK_DIRECT=1
+export BEATPECK_FFMPEG_PATH=/path/to/ffmpeg-universal
+export BEATPECK_FFMPEG_NOTICES=/path/to/FFmpeg
 sh tools/build-macos.sh universal 'https://你的后端域名'
 # 如需公开分发，先签署 BeatPeck.app，再生成并公证 DMG。
 sh tools/package-macos.sh
@@ -173,7 +177,11 @@ Windows 首次使用时，把新版打包脚本生成的 ZIP 完整解压到当�
 2. 打包脚本将发布公钥编入 `Updater.exe`，对完整 ZIP 和发布信息签名。首次打包自动创建 `%LOCALAPPDATA%\BeatPeckPublisher\windows.key`，私钥由 Windows 当前用户保护。后续请在同一台机器的同一 Windows 账号下复用该密钥。更换签名密钥后，已有客户端需要手动安装新发行包。
 3. 在管理台「程序包发布」中选择对应架构，填写 `1.2.3`，原样上传 ZIP 保存为草稿。核对版本和摘要，在发布记录中单独点击「发布」并确认后才开放下载与自动更新。重新压缩会丢失签名。客户端校验 SHA-256，点击「重启更新」后验证发布签名和版本，并在退出前再次确认该版本仍可用。更新器只替换发行清单中的文件。新版 60 秒内未报告首帧或启动失败时，更新器尝试恢复并重启旧版。用户录音、设置和数据库保存在程序目录外。
 
-macOS 启动时自动查询 [GitHub Releases](https://github.com/mzydtc/rhythm_cop/releases) 的最新正式版本，通过浏览器下载 `BeatPeck-macOS-Universal.dmg`。关闭程序后打开 DMG，将新版拖入「应用程序」。
+Windows 和 macOS 按功能共用 `pubspec.yaml` 的三段版本号，平台只决定安装包类型。macOS 官网直装版从 0.1.4 起使用相同的登录服务器。早期 1.0.x 测试包需要手动覆盖一次。首次请退出旧版，手动把新版拖入当前用户可写的应用程序文件夹。无法写入系统应用程序目录时，可安装到 `~/Applications`。直装版不使用 App Sandbox。如果系统询问是否允许访问旧容器数据，需允许访问才能沿用原数据库和录音。
+
+1. 构建机使用 `~/.beatpeck-signing/mac-update.key` 中的 Ed25519 私钥，妥善离线备份。只有从未签过发行包的新项目才运行 `swiftc -DSIGNER macos/updater/main.swift -o build/sign && build/sign init` 初始化。已有发行版必须沿用原密钥。不要把私钥放入仓库或安装包。
+2. 递增三段版本号，按上面的步骤生成通用 DMG。客户端检查服务器的 SHA-256、镜像内的独立签名、应用标识、版本和代码签名。安装包中的更新签名与 Apple Developer ID 签名及公证是独立的。打包后不要修改镜像内的应用或移除隐藏签名文件。
+3. 在管理台选择「macOS 通用版」，填写与应用一致的三段版本号，原样上传并按需发布。客户端从 `/v1/releases/macos-universal/latest` 查询并预下载。确认重启后，更新器在同一卷内交换新旧应用。新版启动失败或 60 秒内未确认首帧时尝试回滚。正式服务器没有已发布版本时不提示。
 
 ## 验证
 
